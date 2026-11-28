@@ -1024,6 +1024,7 @@ capability_requirements:
             "unify_opportunities",
             "kronos_forecast",
             "analyze_heatmap",
+            "analyze_concepts_multiscale",
         ] {
             assert!(text.contains(tool), "SMC doctrine never mentions {tool}");
         }

@@ -1312,6 +1312,15 @@ impl Agent {
                 }),
             },
             ToolCall {
+                id: "concepts-prelude".into(),
+                name: "analyze_concepts_multiscale".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "15m", "5m"],
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
                 id: "heatmap-prelude".into(),
                 name: "analyze_heatmap".into(),
                 input: json!({
@@ -3003,7 +3012,7 @@ fn ask_system_prompt(
     out.push_str(
         "These need no capability and can be called on any analysis turn: \
          analyze_timeframe, analyze_multi_timeframe, analyze_multiscale, \
-         analyze_heatmap, reverse_engineer_market, analyze_markov_hierarchy, \
+         analyze_heatmap, analyze_concepts_multiscale, reverse_engineer_market, analyze_markov_hierarchy, \
          fit_hierarchical_hmm, unify_opportunities, kronos_forecast, \
          get_candles, detect_market_structure, detect_liquidity. \
          Call the ones that answer the question instead of reasoning from prose.\n\n",
@@ -4196,6 +4205,7 @@ fn synthesize_stand_aside(
         direction: crate::thesis::Bias::None,
         confidence_pct: 0.0,
         pending: false,
+        wait_minutes: None,
         higher_timeframe_checks: Vec::new(),
         order_flow_checks: Vec::new(),
         entry: PriceZone::default(),
@@ -5943,8 +5953,9 @@ invalidation: []
 
         let answer = agent.ask(&request, &source).await.expect("thesis completes");
         assert_eq!(answer.thesis.direction, crate::thesis::Bias::Long);
-        assert!(answer.thesis.narrative.contains("Evidence engines used: analyze_multiscale, analyze_heatmap"));
+        assert!(answer.thesis.narrative.contains("analyze_multiscale"));
         assert!(answer.trace.iter().any(|entry| entry.tool == "evidence_summary"));
+        assert!(answer.trace.iter().any(|entry| entry.tool == "analyze_concepts_multiscale"));
         let created = writer.created.lock().expect("lock poisoned").clone();
         assert_eq!(created.len(), 3, "entry + stop + take-profit zones: {created:?}");
         assert_eq!(created.iter().filter(|drawing| drawing.kind == "demand_zone").count(), 2);

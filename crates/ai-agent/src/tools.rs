@@ -37,6 +37,7 @@ pub fn is_core_evidence_tool(name: &str) -> bool {
             | "unify_opportunities"
             | "kronos_forecast"
             | "analyze_heatmap"
+            | "analyze_concepts_multiscale"
     )
 }
 
@@ -682,6 +683,12 @@ impl ToolRegistry {
                     exposed_tool: None, // pure deterministic evidence: always available
                 },
                 ToolSpec {
+                    name: "analyze_concepts_multiscale".into(),
+                    description: ANALYZE_CONCEPTS_MULTISCALE.into(),
+                    input_schema: concept_multiscale_schema(),
+                    exposed_tool: None,
+                },
+                ToolSpec {
                     name: "analyze_heatmap".into(),
                     description: ANALYZE_HEATMAP.into(),
                     input_schema: multi_timeframe_schema(),
@@ -1194,6 +1201,7 @@ impl ToolRegistry {
             "reverse_engineer_market" => reverse_engineer_market(ctx, &call.input).await,
             "analyze_markov_hierarchy" => analyze_markov_hierarchy_tool(ctx, &call.input).await,
             "analyze_heatmap" => analyze_heatmap(ctx, &call.input).await,
+            "analyze_concepts_multiscale" => analyze_concepts_multiscale(ctx, &call.input).await,
             "unify_opportunities" => unify_opportunities_tool(ctx, &call.input).await,
             "kronos_forecast" => kronos_forecast(ctx, &call.input).await,
             "fit_hierarchical_hmm" => fit_hierarchical_hmm_tool(ctx, &call.input).await,
@@ -1375,6 +1383,16 @@ fn kronos_schema() -> Value {
         },
         "required": ["symbol", "timeframe"],
     })
+}
+
+fn concept_multiscale_schema() -> Value {
+    let mut schema = multi_timeframe_schema();
+    schema["properties"]["concepts"] = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Optional subset of indicator concept ids",
+    });
+    schema
 }
 
 fn opportunity_policy_schema() -> Value {
@@ -1846,6 +1864,8 @@ const ANALYZE_TIMEFRAME: &str = "Complete order-flow read of one symbol on one t
 const ANALYZE_MULTI_TIMEFRAME: &str = "Run analyze_timeframe across several timeframes at \
     once, ordered coarse to fine. Use it to check higher-timeframe context before \
     an entry trigger. Returns one state per timeframe.";
+
+const ANALYZE_CONCEPTS_MULTISCALE: &str = "Run the platform's indicator concepts independently on every requested timeframe and report their readings plus cross-frame agreement. Each concept computes its own values from that frame's completed candles.";
 
 const ANALYZE_HEATMAP: &str = "Compute the indicator heatmap from completed candles across the requested timeframes. Returns five families (volume, trend, momentum, volatility, statistical) and a consensus, all derived in Rust. No quote-tick activity is assumed on venues that do not supply it.";
 
@@ -2407,6 +2427,132 @@ async fn unify_opportunities_tool(
         tool: TOOL.into(),
         reason: e.to_string(),
     })
+}
+
+/// Run indicator concepts independently on every requested timeframe.
+async fn analyze_concepts_multiscale(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    const TOOL: &str = "analyze_concepts_multiscale";
+    const CONCEPTS: [&str; 6] = [
+        "indicators.rsi",
+        "indicators.adx",
+        "indicators.macd_family",
+        "indicators.atr_family",
+        "indicators.bollinger_percent",
+        "indicators.zscore",
+    ];
+    let symbol = string_arg(args, "symbol", TOOL)?;
+    let timeframes = timeframes_arg(args, TOOL)?;
+    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?);
+    let requested: Vec<String> = args
+        .get("concepts")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let concepts: Vec<&str> = if requested.is_empty() {
+        CONCEPTS.to_vec()
+    } else {
+        let selected: Vec<&str> = requested.iter().map(String::as_str).collect();
+        if selected.iter().any(|id| !CONCEPTS.contains(id)) {
+            return Err(AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "unknown indicator concept in `concepts`".into(),
+            });
+        }
+        selected
+    };
+
+    let mut frames = Vec::with_capacity(timeframes.len());
+    let mut readings: Vec<(String, String)> = Vec::new();
+    for timeframe in &timeframes {
+        let (candles, _) = load_window(ctx, &symbol, *timeframe, lookback).await?;
+        let mut concept_map = serde_json::Map::new();
+        for concept in &concepts {
+            let series = analytics_core::indicator_series::indicator_series_for_version(
+                concept,
+                "1.0.0",
+                &candles,
+                &std::collections::HashMap::new(),
+            );
+            let reading = series.and_then(|spec| {
+                let line = spec.lines.first()?;
+                let mut values: Vec<f64> = line.values.iter().rev().filter_map(|value| *value).take(2).collect();
+                values.reverse();
+                if values.is_empty() {
+                    return None;
+                }
+                let latest = values.last().copied()?;
+                let previous = values.get(values.len() - 2).copied().unwrap_or(latest);
+                let state = if latest > previous + 1e-9 {
+                    "rising"
+                } else if latest < previous - 1e-9 {
+                    "falling"
+                } else {
+                    "flat"
+                };
+                Some(json!({
+                    "label": spec.label,
+                    "latest": latest,
+                    "previous": previous,
+                    "state": state,
+                }))
+            });
+            if let Some(value) = reading {
+                let state = value["state"].as_str().unwrap_or("flat").to_string();
+                readings.push((concept.to_string(), state));
+                concept_map.insert(concept.to_string(), value);
+            }
+        }
+        frames.push(json!({
+            "timeframe": timeframe.to_string(),
+            "bars": candles.len(),
+            "concepts": concept_map,
+        }));
+    }
+
+    let mut cross_frame = Vec::new();
+    for concept in &concepts {
+        let states: Vec<&str> = readings
+            .iter()
+            .filter(|(id, _)| id == concept)
+            .map(|(_, state)| state.as_str())
+            .collect();
+        if states.is_empty() {
+            continue;
+        }
+        let majority = states
+            .iter()
+            .fold(std::collections::BTreeMap::new(), |mut acc, state| {
+                *acc.entry(*state).or_insert(0usize) += 1;
+                acc
+            })
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map_or("flat", |(state, _)| state);
+        let agreement = states.iter().filter(|state| **state == majority).count() as f64 / states.len() as f64;
+        cross_frame.push(json!({
+            "concept": concept,
+            "aligned_state": majority,
+            "agreement": agreement,
+            "frames": states.len(),
+        }));
+    }
+
+    Ok(json!({
+        "symbol": symbol,
+        "timeframes": timeframes.iter().map(Timeframe::to_string).collect::<Vec<_>>(),
+        "frames": frames,
+        "cross_frame": cross_frame,
+        "note": "each concept is computed in Rust from that frame's completed candles; agreement is descriptive, not a signal",
+    }))
 }
 
 /// Candle-derived indicator confluence across several timeframes.
@@ -6295,6 +6441,29 @@ mod tests {
         assert!(out["model"]["log_likelihood"].as_f64().is_some());
         assert_eq!(out["low_path"]["states"].as_array().unwrap().len(), 59);
         assert!(out["conditioning_effect"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_concepts_tool_runs_each_concept_on_every_timeframe() {
+        let fixture = Fixture::rising(300);
+        let ctx = ToolContext::new(&fixture);
+        let out = ToolRegistry::market_analysis()
+            .execute(
+                &call(
+                    "analyze_concepts_multiscale",
+                    json!({"symbol": "BTCUSDT", "timeframes": ["1h", "15m", "5m"], "lookback": 200}),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["frames"].as_array().unwrap().len(), 3);
+        assert!(out["frames"].as_array().unwrap().iter().all(|frame| {
+            frame["concepts"].as_object().is_some_and(|map| !map.is_empty())
+        }));
+        assert!(out["cross_frame"].as_array().unwrap().iter().all(|entry| {
+            entry["agreement"].as_f64().is_some_and(|value| (0.0..=1.0).contains(&value))
+        }));
     }
 
     #[tokio::test]

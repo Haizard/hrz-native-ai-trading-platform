@@ -62,7 +62,7 @@ they begin 15 minutes behind the current price area where the entry may be
 reached, and they run forward according to the decision timeframe (4h for 5m
 setups up to 21 days for daily/weekly), so a pending setup can mature hours or
 days later. A stand-aside thesis draws nothing. A **pending** thesis is allowed: it keeps its
-levels while price waits to reach the entry, and only its structural sanity is
+levels while price waits to reach the entry (optionally for a stated `wait_minutes`), and only its structural sanity is
 checked because its target may sit outside the candles read so far. Old setup
 zones are deleted when a new thesis supersedes them. Writes are best-effort and
 carry provenance with the thesis confidence. The SMC skill now names the new

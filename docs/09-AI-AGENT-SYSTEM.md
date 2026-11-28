@@ -30,6 +30,7 @@ analyze_timeframe(symbol, timeframe)          -> MarketState
 analyze_multi_timeframe(symbol, timeframes[]) -> per-timeframe MarketState + synthesis
 analyze_multiscale(symbol, timeframes[], discipline) -> top-down Core Analytics result
 analyze_heatmap(symbol, timeframes[])          -> five-family indicator confluence
+analyze_concepts_multiscale(symbol, timeframes[]) -> per-frame concept readings + agreement
 reverse_engineer_market(symbol, timeframes[])     -> six-engine research hypotheses
 backtest_strategy(strategy_doc, symbol, range) -> BacktestReport
 backtest_similar_setups(skill_ref, conditions) -> historical base-rate stats

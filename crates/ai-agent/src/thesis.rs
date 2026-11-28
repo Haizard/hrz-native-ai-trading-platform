@@ -249,6 +249,9 @@ pub struct TradeThesis {
     /// True when the setup is pending: wait for price to reach the entry.
     #[serde(default)]
     pub pending: bool,
+    /// Optional number of minutes the pending entry stays valid.
+    #[serde(default)]
+    pub wait_minutes: Option<u32>,
     /// Higher-timeframe context checks.
     pub higher_timeframe_checks: Vec<ConditionCheck>,
     /// Order-flow checks on the decision timeframe.
@@ -540,7 +543,12 @@ impl TradeThesis {
                 self.risk_reward
             ));
             if self.pending {
-                out.push_str("Pending setup: wait for price to reach the entry area; no immediate entry.\n");
+                match self.wait_minutes {
+                    Some(minutes) => out.push_str(&format!(
+                        "Pending setup: wait up to {minutes} minutes for price to reach the entry area; no immediate entry.\n"
+                    )),
+                    None => out.push_str("Pending setup: wait for price to reach the entry area; no immediate entry.\n"),
+                }
             }
         } else {
             out.push_str("No trade: the conditions for a setup were not met.\n");
@@ -751,7 +759,8 @@ pub fn submit_thesis_spec() -> ToolSpec {
             exactly once, after you have the tool results you need. All fields are \
             required, including confidence_pct: a number from 0 to 100. Set pending=true \
             (or status='pending') when the setup is not live yet and price must reach \
-            the entry first. Copy numbers \
+            the entry first; wait_minutes may say how long the pending entry stays valid. \
+            Copy numbers \
             verbatim from tool output -- never round, reformat or estimate them."
             .into(),
         input_schema: check_schema(),
@@ -769,6 +778,7 @@ fn check_schema() -> Value {
             "confidence_pct": {"type": "number", "minimum": 0, "maximum": 100},
             "pending": {"type": "boolean", "description": "true when the setup is waiting for price to reach the entry; target may be outside the observed window"},
             "status": {"type": "string", "enum": ["pending", "ready"], "description": "pending means wait for the entry"},
+            "wait_minutes": {"type": "integer", "minimum": 1, "description": "How long a pending entry stays valid, e.g. 20"},
             "entry": zone_schema(),
             "stop": zone_schema(),
             "target": zone_schema(),
@@ -974,8 +984,14 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
                 .is_some_and(|value| value.eq_ignore_ascii_case("pending"))
         });
 
+    let wait_minutes = args
+        .get("wait_minutes")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+
     Ok(TradeThesis {
         pending,
+        wait_minutes,
         symbol,
         timeframe,
         direction,
@@ -1081,6 +1097,7 @@ mod tests {
     fn thesis(direction: Bias, entry: f64, stop: f64, target: f64) -> TradeThesis {
         TradeThesis {
             pending: false,
+            wait_minutes: None,
             symbol: "BTCUSDT".into(),
             timeframe: "5m".into(),
             direction,
