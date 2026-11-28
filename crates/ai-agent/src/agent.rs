@@ -1295,52 +1295,103 @@ impl Agent {
         // (so the shell shows the tool was used) and handed to the model as a
         // tool result, so a provider that ignores its tool list cannot skip
         // the platform's own evidence.
-        let prelude_call = ToolCall {
-            id: "core-prelude".into(),
-            name: "analyze_multiscale".into(),
-            input: json!({
-                "symbol": request.symbol,
-                "timeframes": ["1h", "15m", "5m"],
-                "discipline": "structure",
-                "lookback": 120,
-            }),
-        };
-        if let Ok(result) = self.registry.execute(&prelude_call, &ctx).await {
-            trace.push(ToolTrace {
-                tool: "analyze_multiscale".into(),
-                args: prelude_call.input.clone(),
-                result: result.clone(),
-            });
-            messages.push(Message::tool_results(vec![ToolResult {
-                tool_use_id: "core-prelude".into(),
-                content: result,
-                is_error: false,
-            }]));
-        }
-
-        // The heatmap is the second deterministic prelude: five candle-derived
-        // indicator families and their consensus, so the model reads the same
-        // confluence the chart shows instead of guessing it from prose.
-        let heatmap_call = ToolCall {
-            id: "heatmap-prelude".into(),
-            name: "analyze_heatmap".into(),
-            input: json!({
-                "symbol": request.symbol,
-                "timeframes": ["1h", "15m", "5m"],
-                "lookback": 120,
-            }),
-        };
-        if let Ok(result) = self.registry.execute(&heatmap_call, &ctx).await {
-            trace.push(ToolTrace {
-                tool: "analyze_heatmap".into(),
-                args: heatmap_call.input.clone(),
-                result: result.clone(),
-            });
-            messages.push(Message::tool_results(vec![ToolResult {
-                tool_use_id: "heatmap-prelude".into(),
-                content: result,
-                is_error: false,
-            }]));
+        // Deterministic Core Analytics prelude. Every new evidence engine runs
+        // in Rust on this run's ladder before the model speaks. Each call is
+        // traced (success or failure) and successful results are handed to the
+        // model as tool results, so a provider that ignores its tool list
+        // cannot silently skip the platform's own evidence.
+        let prelude_calls: Vec<ToolCall> = vec![
+            ToolCall {
+                id: "core-prelude".into(),
+                name: "analyze_multiscale".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "15m", "5m"],
+                    "discipline": "structure",
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
+                id: "heatmap-prelude".into(),
+                name: "analyze_heatmap".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "15m", "5m"],
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
+                id: "markov-prelude".into(),
+                name: "analyze_markov_hierarchy".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "5m"],
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
+                id: "hmm-prelude".into(),
+                name: "fit_hierarchical_hmm".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "5m"],
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
+                id: "lab-prelude".into(),
+                name: "reverse_engineer_market".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "15m", "5m"],
+                    "lookback": 120,
+                }),
+            },
+            ToolCall {
+                id: "kronos-prelude".into(),
+                name: "kronos_forecast".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframe": "5m",
+                    "lookback": 64,
+                    "horizon": 2,
+                }),
+            },
+            ToolCall {
+                id: "unify-prelude".into(),
+                name: "unify_opportunities".into(),
+                input: json!({
+                    "symbol": request.symbol,
+                    "timeframes": ["1h", "15m", "5m"],
+                    "policy": "Contextual",
+                    "lookback": 120,
+                }),
+            },
+        ];
+        for call in prelude_calls {
+            let tool = call.name.clone();
+            let args = call.input.clone();
+            match self.registry.execute(&call, &ctx).await {
+                Ok(result) => {
+                    trace.push(ToolTrace {
+                        tool,
+                        args,
+                        result: result.clone(),
+                    });
+                    messages.push(Message::tool_results(vec![ToolResult {
+                        tool_use_id: call.id,
+                        content: result,
+                        is_error: false,
+                    }]));
+                }
+                Err(error) => {
+                    trace.push(ToolTrace {
+                        tool,
+                        args,
+                        result: json!({"stored": false, "error": error.to_string()}),
+                    });
+                }
+            }
         }
 
         // The memory tools get the same grant the loop already holds, so the
@@ -4391,8 +4442,7 @@ mod tests {
         assert!(!answer.trace.is_empty());
         assert!(answer.trace.iter().all(|t| {
             t.tool == "analyze_timeframe"
-                || t.tool == "analyze_multiscale"
-                || t.tool == "analyze_heatmap"
+                || crate::tools::is_core_evidence_tool(&t.tool)
                 || t.tool == "evidence_summary"
         }));
         assert!(!answer.thesis.narrative.is_empty());

@@ -74,9 +74,11 @@ The zones have a fixed width — six decision-timeframe bars behind and twenty-f
 Confidence is robust to provider formatting: any nested field whose name
 contains "confidence" is accepted as a number or percentage string, and when no
 value is supplied Rust derives one from the cited check statuses instead of
-rejecting the thesis. The Core Analytics prelude runs `analyze_multiscale` in
-Rust on every run before the model speaks, so the platform's own evidence is
-always present in the trace and handed to the model as a tool result. The
+rejecting the thesis. The Core Analytics prelude runs `analyze_multiscale`,
+`analyze_heatmap`, `analyze_markov_hierarchy`, `fit_hierarchical_hmm`,
+`reverse_engineer_market`, `kronos_forecast` and `unify_opportunities` in Rust
+on every run before the model speaks, so the platform's own evidence is always
+present in the trace and handed to the model as a tool result. The
 accepted thesis's narrative names the evidence engines used and an
 `evidence_summary` trace entry records them, so the shell's step log shows the
 work.
