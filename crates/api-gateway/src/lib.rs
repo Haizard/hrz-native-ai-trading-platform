@@ -45,6 +45,7 @@ use observability::QueueSink;
 use crate::auth::AuthConfig;
 
 pub mod agent_routes;
+pub mod auto_thesis;
 pub mod analytics_routes;
 pub mod auth;
 pub mod auth_routes;
@@ -397,6 +398,7 @@ pub fn router(state: AppState) -> Router {
         .route("/scan", get(scan_routes::scan))
         .route("/kronos/forecast", get(kronos_routes::forecast))
         .route("/scan/multiscale", get(multiscale_routes::scan_multiscale))
+        .route("/auto-setups", get(auto_thesis::list_auto_setups).post(auto_thesis::refresh_auto_setups))
         .route("/footprint", get(footprint_routes::footprint))
         .route("/footprint/coverage", get(footprint_routes::coverage))
         .route("/bar-delta-stats", get(orderflow_routes::bar_delta_stats))

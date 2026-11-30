@@ -1,0 +1,12 @@
+[package]
+name = "auto-thesis"
+description = "Deterministic, AI-free thesis generation and lifecycle for watchlist symbols."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+analytics-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

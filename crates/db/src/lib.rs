@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 pub mod agent_memory;
+pub mod auto_setups;
 pub mod bots;
 pub mod broker_accounts;
 pub mod chart_sessions;
@@ -56,6 +57,11 @@ pub use markov_evidence::{
     MarkovEvidenceRow, NewMarkovEvidence, Settlement,
 };
 
+pub use auto_setups::{
+    delete_setup as delete_auto_setup, insert_setup as insert_auto_setup,
+    list_active_setups as list_active_auto_setups, list_setups as list_auto_setups,
+    settle_setup as settle_auto_setup, AutoSetupRow, NewAutoSetup,
+};
 pub use agent_memory::{
     forget as forget_memory, recall as recall_memories, remember, MemoryRow, NewMemory,
     MAX_MEMORIES as AGENT_MEMORY_CAP,

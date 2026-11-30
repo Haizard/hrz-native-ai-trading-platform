@@ -83,6 +83,16 @@ accepted thesis's narrative names the evidence engines used and an
 `evidence_summary` trace entry records them, so the shell's step log shows the
 work.
 
+## Automatic watchlist thesis engine (no AI)
+
+A background task in `api-gateway/src/auto_thesis.rs` scans every enabled watch
+monitor every 60 seconds using only closed candles already in memory, generates
+pending setups with `crates/auto-thesis`, stores them in migration `0026`, draws
+their zones for the owning user, settles them as price reaches the entry/stop/
+target or the pending window expires, and removes their zones when the use is
+over. `GET/POST /auto-setups` lists or forces a scan; the watchlist pane shows
+the pending setups. No LLM is involved.
+
 ## Not implemented (deliberate)
 
 - **Training neural networks locally.** The choice was to use pretrained

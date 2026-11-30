@@ -27,6 +27,7 @@
 //! would end the turn and leave the user with nothing. So failures come back as
 //! `is_error` results and the loop continues.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use analytics_core::MarketStateConfig;
@@ -902,6 +903,8 @@ pub struct Agent {
     registry: ToolRegistry,
     skills: SkillLibrary,
     config: AgentConfig,
+    /// Prelude results keyed by engine, symbol and newest candle time.
+    prelude_cache: std::sync::Mutex<HashMap<String, (i64, serde_json::Value)>>,
 }
 
 impl Agent {
@@ -913,6 +916,7 @@ impl Agent {
             registry: ToolRegistry::market_analysis(),
             skills,
             config,
+            prelude_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -938,6 +942,9 @@ impl Agent {
             registry: ToolRegistry::market_analysis(),
             skills,
             config: self.config.clone(),
+            prelude_cache: std::sync::Mutex::new(
+                self.prelude_cache.lock().map(|cache| cache.clone()).unwrap_or_default()
+            ),
         }
     }
 
@@ -1377,11 +1384,44 @@ impl Agent {
                 }),
             },
         ];
+        // One newest-bar timestamp per symbol so a cached prelude result is
+        // reused only while the underlying candles are unchanged.
+        let newest_ns = data
+            .latest_candle_time(&request.symbol, analytics_core::Timeframe::M5)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         for call in prelude_calls {
             let tool = call.name.clone();
             let args = call.input.clone();
-            match self.registry.execute(&call, &ctx).await {
+            let started = std::time::Instant::now();
+            let cache_key = format!("{}:{}:{}", tool, request.symbol, newest_ns);
+            let cached = self
+                .prelude_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).cloned());
+            let (result, was_cached) = match cached {
+                Some((_, value)) => (Ok(value), true),
+                None => (self.registry.execute(&call, &ctx).await, false),
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            trace.push(ToolTrace {
+                tool: "prelude_timing".into(),
+                args: json!({"tool": tool, "symbol": request.symbol, "cache_key": newest_ns}),
+                result: json!({"elapsed_ms": elapsed_ms, "cached": was_cached}),
+            });
+            match result {
                 Ok(result) => {
+                    if !was_cached {
+                        if let Ok(mut cache) = self.prelude_cache.lock() {
+                            if cache.len() > 128 {
+                                cache.clear();
+                            }
+                            cache.insert(cache_key, (newest_ns, result.clone()));
+                        }
+                    }
                     trace.push(ToolTrace {
                         tool,
                         args,
@@ -4230,7 +4270,8 @@ mod tests {
     use crate::tools::MarketDataSource;
     use analytics_core::types::{Candle, Trade};
     use analytics_core::Timeframe;
-    use async_trait::async_trait;
+    use std::collections::HashMap;
+use async_trait::async_trait;
 
     /// Serves candles on every timeframe, counting back from a fixed "now".
     struct Fixture {

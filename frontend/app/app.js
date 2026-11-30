@@ -10118,6 +10118,30 @@ function thesisHtml(t) {
     )
     .join("");
 
+  // The thesis carries its provenance: every deterministic engine that ran.
+  // Show the engine names and a short headline from each result so the user
+  // can see why the bias was formed instead of trusting a bare percentage.
+  const evidence = (t.provenance || [])
+    .filter((entry) => entry && entry.tool && entry.tool !== "analyze_timeframe")
+    .map((entry) => {
+      const result = entry.result || {};
+      const timing = (t.provenance || []).find(
+        (item) => item.tool === "prelude_timing" && item.result?.tool === entry.tool
+      );
+      const headline =
+        result.consensus?.signal ||
+        (typeof result.conditioned_bias === "number" ? `bias ${result.conditioned_bias.toFixed(2)}` : "") ||
+        (result.frames ? `${result.frames.length} frames` : "") ||
+        (result.stored === false ? result.error || "failed" : "used");
+      const ms = timing?.result?.elapsed_ms;
+      return `<li>
+        <span class="status pass">used</span>
+        <span><strong>${escapeHtml(entry.tool)}</strong><br />
+        <span class="muted">${escapeHtml(String(headline))}${ms !== undefined ? ` · ${ms}ms` : ""}</span></span>
+      </li>`;
+    })
+    .join("");
+
   return `
     <dl class="kv">
       <dt>direction</dt><dd>${t.direction}</dd>
@@ -10128,6 +10152,7 @@ function thesisHtml(t) {
       <dt>R:R</dt><dd>${t.risk_reward.toFixed(2)}</dd>
       <dt>skill</dt><dd>${escapeHtml(t.skill_used || "—")}</dd>
     </dl>
+    ${evidence ? `<h2>Evidence engines</h2><ul class="checks">${evidence}</ul>` : ""}
     <h2>Checks</h2>
     <ul class="checks">${checks}</ul>
     <h2>Invalidation</h2>
@@ -11163,13 +11188,41 @@ async function loadWatchEvents(announce) {
   }
 }
 
+/// Pending deterministic setups from the watchlist engine.
+async function loadAutoSetups() {
+  if (!token()) return;
+  const host = el("autoSetups");
+  if (!host) return;
+  try {
+    const res = await api("/auto-setups?active=true&limit=30");
+    const setups = res.setups || [];
+    host.innerHTML = setups.length
+      ? setups
+          .map(
+            (setup) => `<div class="watchRow" style="flex-direction:column;align-items:flex-start">
+              <div class="watchRowMain"><span class="wlSym">${escapeHtml(setup.symbol)}</span>
+                <span class="status pass">${escapeHtml(setup.status)}</span>
+                <span class="muted">${escapeHtml(setup.direction)} · ${setup.timeframe}</span></div>
+              <span class="muted">entry ${Number(setup.entry_low).toFixed(2)}–${Number(setup.entry_high).toFixed(2)}
+                · stop ${Number(setup.stop_low).toFixed(2)} · target ${Number(setup.target_high).toFixed(2)}</span>
+            </div>`
+          )
+          .join("")
+      : `<p class="empty">No pending setups. The engine scans your watchlist every minute.</p>`;
+  } catch {
+    host.innerHTML = `<p class="muted">Auto setups unavailable.</p>`;
+  }
+}
+
 function startWatchPolling() {
   if (watchPollTimer) return;
   loadWatchMonitors();
   loadWatchEvents(false);
+  loadAutoSetups();
   watchPollTimer = setInterval(() => {
     loadWatchMonitors();
     loadWatchEvents(true);
+    loadAutoSetups();
   }, 60000);
 }
 
