@@ -174,6 +174,8 @@ pub enum DrawingKind {
     DemandZone,
     /// A full-width pink supply/stop zone: two prices, one filled band.
     SupplyZone,
+    /// A full-width yellow take-profit zone: two prices, one filled band.
+    TakeProfitZone,
     /// Two parallel lines whose edges start and end independently.
     ///
     /// Four points, not two: the whole point of the disjoint channel is that a
@@ -362,7 +364,7 @@ impl DrawingKind {
     /// The order is the flyout order, so a kind listed here in the wrong block is
     /// a tool that sits in the wrong menu -- and a kind missing is one the toolbar
     /// cannot offer at all.
-    pub const ALL: [Self; 79] = [
+    pub const ALL: [Self; 80] = [
         // Lines.
         Self::Trendline,
         Self::Ray,
@@ -390,6 +392,7 @@ impl DrawingKind {
         Self::Rect,
         Self::DemandZone,
         Self::SupplyZone,
+        Self::TakeProfitZone,
         Self::Triangle,
         Self::Circle,
         Self::Arc,
@@ -478,6 +481,7 @@ impl DrawingKind {
             Self::Rect => "rect",
             Self::DemandZone => "demand_zone",
             Self::SupplyZone => "supply_zone",
+            Self::TakeProfitZone => "take_profit_zone",
             Self::DisjointChannel => "disjoint_channel",
             Self::FlatTopBottom => "flat_top_bottom",
             Self::Pitchfork => "pitchfork",
@@ -595,6 +599,7 @@ impl DrawingKind {
             | Self::Rect
             | Self::DemandZone
             | Self::SupplyZone
+            | Self::TakeProfitZone
             | Self::Fib
             | Self::FibExtension
             | Self::FibTimeZone
@@ -753,7 +758,7 @@ pub struct ToolSpec {
 /// The cursor is deliberately absent: it is not an object the engine can draw,
 /// it is the shell's "select and pan" state, and a registry of *objects*
 /// pretending to contain it would be one more thing to filter out.
-pub const REGISTRY: [ToolSpec; 79] = [
+pub const REGISTRY: [ToolSpec; 80] = [
     ToolSpec {
         kind: DrawingKind::Trendline,
         label: "Trend",
@@ -870,6 +875,14 @@ pub const REGISTRY: [ToolSpec; 79] = [
         kind: DrawingKind::SupplyZone,
         label: "Supply zone",
         title: "Two prices: a pink stop/supply band spanning the chart",
+        group: ToolGroup::Shapes,
+        group_label: "Shapes",
+        anchors: AnchorCount::fixed(2),
+    },
+    ToolSpec {
+        kind: DrawingKind::TakeProfitZone,
+        label: "Take-profit zone",
+        title: "Two prices: a yellow take-profit band spanning the chart",
         group: ToolGroup::Shapes,
         group_label: "Shapes",
         anchors: AnchorCount::fixed(2),

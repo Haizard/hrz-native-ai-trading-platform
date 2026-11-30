@@ -258,7 +258,8 @@ async fn draw_setup_zones(
     remove_setup_zones(state, user_id, symbol).await;
     let writer = crate::market_data::DbDrawingWriter::new(Arc::clone(database));
     let now_ms = crate::now_ns() as f64 / 1_000_000.0;
-    let past = now_ms - 6.0 * 300.0 * 1000.0;
+    // Start at the current bar so the zone contains no already-traded candles.
+    let past = now_ms;
     let future = now_ms + 24.0 * 300.0 * 1000.0;
     let (aligned, opposite) = if setup.direction == "Bullish" {
         ("demand_zone", "supply_zone")
@@ -268,7 +269,7 @@ async fn draw_setup_zones(
     for (kind, low, high, label) in [
         (opposite, setup.stop_low, setup.stop_high, "auto stop zone"),
         (aligned, setup.entry_low, setup.entry_high, "auto entry zone"),
-        (aligned, setup.target_low, setup.target_high, "auto target zone"),
+        ("take_profit_zone", setup.target_low, setup.target_high, "auto target zone"),
     ] {
         let drawing = ai_agent::user_drawings::NewAgentDrawing {
             kind: kind.into(),

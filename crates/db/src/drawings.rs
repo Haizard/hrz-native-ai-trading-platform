@@ -75,7 +75,7 @@ use crate::repositories::dt_to_ns;
 /// runs one way, a cross, an info line, a regression fit, arrows) and the two
 /// families that draw a *band* rather than a line: the disjoint and flat-top/bottom
 /// channels, and the four pitchfork templates.
-pub const KINDS: [&str; 79] = [
+pub const KINDS: [&str; 80] = [
     "trendline",
     "hline",
     "vline",
@@ -91,6 +91,7 @@ pub const KINDS: [&str; 79] = [
     "rect",
     "demand_zone",
     "supply_zone",
+    "take_profit_zone",
     "fib",
     "fib_extension",
     "trend_fib_extension",

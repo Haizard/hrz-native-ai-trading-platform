@@ -426,7 +426,7 @@ pub fn parts(kind: DrawingKind, selected: bool, geometry: Geometry<'_>) -> Vec<D
         // Setup zones are bounded in time: they start where price is expected
         // to reach the entry and run to the projected target time, rather than
         // covering the whole chart's width.
-        DrawingKind::DemandZone | DrawingKind::SupplyZone => shapes::rect(geometry),
+        DrawingKind::DemandZone | DrawingKind::SupplyZone | DrawingKind::TakeProfitZone => shapes::rect(geometry),
         DrawingKind::DateRange => measurement::time_band(geometry),
         DrawingKind::Forecast => measurement::forecast(geometry),
         DrawingKind::FixedRangeVP => measurement::fixed_vp(geometry),

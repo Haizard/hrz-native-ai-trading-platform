@@ -631,6 +631,7 @@ const CHART_PALETTE_DARK = {
   rect: "#9564e2",
   demand_zone: "#2ebd85",
   supply_zone: "#f6465d",
+  take_profit_zone: "#eab308",
   fib: "#4caf8e",
   fib_extension: "#26a69a",
   // The rest of the Fibonacci group. One hue for the whole family, because
@@ -792,6 +793,7 @@ const CHART_PALETTE_LIGHT = {
   rect: "#7c3aed",
   demand_zone: "#067a4d",
   supply_zone: "#c0394b",
+  take_profit_zone: "#a16207",
   fib: "#0f7b6c",
   fib_extension: "#0f766e",
   // The rest of the Fibonacci group, one hue for the family and the ruler's blue
@@ -14482,6 +14484,78 @@ function ensureCoverage(symbol) {
   return true;
 }
 
+/// Enable or pause the deterministic watcher for one symbol.
+async function setSymbolWatch(symbol, enabled) {
+  const sym = String(symbol || "").trim().toUpperCase();
+  if (!sym) return;
+  const existing = (watchMonitors || []).find((m) => m.symbol === sym);
+  const tf = existing?.timeframe || activePane?.timeframe() || "5m";
+  try {
+    if (enabled && existing) {
+      await api(`/watch-monitors/${existing.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      });
+    } else if (enabled) {
+      await api("/watch-monitors", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ symbol: sym, timeframe: tf }),
+      });
+    } else if (existing) {
+      await api(`/watch-monitors/${existing.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+    }
+    await loadWatchMonitors();
+    renderWatchlistPanel();
+    pageToast(enabled ? `Watching ${sym} ${tf}` : `Watcher paused for ${sym}`);
+  } catch (e) {
+    pageToast(e.message);
+  }
+}
+
+/// The panel version of the watchlist: search venue symbols and watch them.
+let watchPanelQuery = "";
+async function renderWatchlistPanel() {
+  const host = el("watchlistHost");
+  if (!host) return;
+  let symbols;
+  if (watchPanelQuery) {
+    try {
+      const res = await api(`/symbols/search?q=${encodeURIComponent(watchPanelQuery)}&limit=25`);
+      symbols = (res.results || []).map((item) => item.symbol);
+    } catch {
+      symbols = [];
+    }
+  } else {
+    const monitored = (watchMonitors || []).map((monitor) => monitor.symbol);
+    symbols = [...new Set([...watchlistFavorites(), ...monitored])].slice(0, 60);
+  }
+  const rows = symbols.map((symbol) => {
+    const monitor = (watchMonitors || []).find((item) => item.symbol === symbol);
+    const watching = Boolean(monitor?.enabled);
+    return `<div class="watchRow">
+      <button type="button" class="wlSym hrz-btn hrz-btn--ghost" data-watch-symbol="${escapeHtml(symbol)}"
+              title="Open ${escapeHtml(symbol)} on the chart">${escapeHtml(symbol)}</button>
+      <button type="button" class="hrz-btn hrz-btn--sm ${watching ? "hrz-btn--ghost" : "primary"}"
+              data-watch-toggle="${escapeHtml(symbol)}" aria-pressed="${watching}">
+        ${watching ? "Watching" : "Watch"}
+      </button>
+    </div>`;
+  }).join("");
+  host.innerHTML = `
+    <div class="row wlSearch">
+      <input id="wlPanelSearch" class="hrz-input" aria-label="Search symbols"
+             placeholder="Search a symbol to watch" value="${escapeHtml(watchPanelQuery)}" />
+    </div>
+    <p class="muted">Watched symbols feed the deterministic setup engine. No AI call is needed.</p>
+    ${rows || `<p class="empty">${watchPanelQuery ? "No symbols matched." : "Star symbols or search to add them."}</p>`}`;
+}
+
 /// Chart a watchlist row on the active pane.
 function chartFromWatchlist(symbol) {
   if (!activePane) return;
@@ -14543,6 +14617,38 @@ function wireWatchlist() {
       body.hidden = !opening;
       libToggle.setAttribute("aria-expanded", String(opening));
       libToggle.classList.toggle("is-collapsed", !opening);
+    });
+  }
+
+  // Panel watchlist: searching and watching are delegated because the rows are
+  // rebuilt on every render.
+  // The work-panel tab renders its own watchlist body; it does not move the
+  // left rail's pane into the panel (that would break the rail's ids).
+  el("panelTab-watchlist")?.addEventListener("click", () => {
+    renderWatchlistPanel();
+    loadAutoSetups();
+  });
+  const watchlistHost = el("watchlistHost");
+  if (watchlistHost) {
+    watchlistHost.addEventListener("input", (event) => {
+      if (event.target.id === "wlPanelSearch") {
+        watchPanelQuery = event.target.value;
+        clearTimeout(watchlistHost._searchTimer);
+        watchlistHost._searchTimer = setTimeout(renderWatchlistPanel, 250);
+      }
+    });
+    watchlistHost.addEventListener("click", (event) => {
+      const watchButton = event.target.closest("[data-watch-toggle]");
+      if (watchButton) {
+        const symbol = watchButton.dataset.watchToggle;
+        setSymbolWatch(symbol, watchButton.getAttribute("aria-pressed") !== "true");
+        return;
+      }
+      const symbolButton = event.target.closest("[data-watch-symbol]");
+      if (symbolButton) {
+        if (!activePane) { pageToast("Open a chart first"); return; }
+        activePane.fillSeries(symbolButton.dataset.watchSymbol, "5m");
+      }
     });
   }
 }
@@ -17072,7 +17178,7 @@ async function loadConceptPanel() {
 /// A panel floats over Charts, so its content arriving is not the user leaving
 /// the page: the rail underneath keeps its clock. Every other named pane is a
 /// pane in a page that replaced the chart column, and stops it.
-const PANEL_PANES = new Set(["community", "bots", "concepts", "billing", "brokers", "aimodel"]);
+const PANEL_PANES = new Set(["community", "bots", "concepts", "billing", "brokers", "aimodel", "watchlist"]);
 
 /// Read a pane's data when it is opened. Panels that can be changed from
 /// elsewhere (the API, another tab) read on open rather than cache at boot, so
@@ -17089,6 +17195,7 @@ function runPaneLoaders(name) {
   if (name === "billing") loadBilling();
   if (name === "community") loadCommunity();
   if (name === "concepts") loadConceptPanel();
+  if (name === "watchlist") { renderWatchlistPanel(); loadAutoSetups(); }
   if (name === "skills") loadSkills();
   if (name === "strategy") loadLibrary();
   // The dock panels return before the watchlist branch: they are panels on

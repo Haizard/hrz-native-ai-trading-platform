@@ -39,6 +39,7 @@
     { id: "bots", kind: "panel", label: "Bots", width: "wide" },
     { id: "concepts", kind: "panel", label: "Indicators", width: "wide", view: "charts" },
     { id: "account", kind: "panel", label: "Account", width: "medium" },
+    { id: "watchlist", kind: "panel", label: "Watchlist", width: "wide", view: "charts" },
   ];
   const NAV_BY_ID = new Map(NAV.map((entry) => [entry.id, entry]));
   const PAGES = NAV.filter((entry) => entry.kind === "page").map((entry) => entry.id);

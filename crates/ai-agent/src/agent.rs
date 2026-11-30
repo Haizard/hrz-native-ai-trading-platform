@@ -3642,8 +3642,10 @@ async fn auto_draw_thesis_setup(
     // Fixed width: six bars behind and twenty-four ahead, in the decision
     // timeframe's own bars. The zones begin at the current price area where
     // the entry may be reached and never expand into a long forecast ribbon.
-    let (lookback_ms, forward_ms) = setup_window_ms(&thesis.timeframe);
-    let past = now_ms - lookback_ms;
+    let (_, forward_ms) = setup_window_ms(&thesis.timeframe);
+    // Start at the current bar: a zone must not contain candles that were
+    // already traded before the setup was published.
+    let past = now_ms;
     let future = now_ms + forward_ms;
 
     let entry_low = thesis.entry.low.min(thesis.entry.high);
@@ -3690,7 +3692,7 @@ async fn auto_draw_thesis_setup(
     for (kind, (low, high), label) in [
         (opposite, stop_band, "thesis stop zone"),
         (aligned, entry_band, "thesis entry zone"),
-        (aligned, target_band, "thesis take-profit zone"),
+        ("take_profit_zone", target_band, "thesis take-profit zone"),
     ] {
         try_draw(
             writer,
@@ -4494,6 +4496,7 @@ use async_trait::async_trait;
         assert!(answer.trace.iter().all(|t| {
             t.tool == "analyze_timeframe"
                 || crate::tools::is_core_evidence_tool(&t.tool)
+                || t.tool == "prelude_timing"
                 || t.tool == "evidence_summary"
         }));
         assert!(!answer.thesis.narrative.is_empty());
@@ -5999,12 +6002,13 @@ invalidation: []
         assert!(answer.trace.iter().any(|entry| entry.tool == "analyze_concepts_multiscale"));
         let created = writer.created.lock().expect("lock poisoned").clone();
         assert_eq!(created.len(), 3, "entry + stop + take-profit zones: {created:?}");
-        assert_eq!(created.iter().filter(|drawing| drawing.kind == "demand_zone").count(), 2);
+        assert_eq!(created.iter().filter(|drawing| drawing.kind == "demand_zone").count(), 1);
         assert_eq!(created.iter().filter(|drawing| drawing.kind == "supply_zone").count(), 1);
+        assert_eq!(created.iter().filter(|drawing| drawing.kind == "take_profit_zone").count(), 1);
         assert!(created.iter().all(|drawing| drawing.points.len() == 2));
-        // Six bars behind plus twenty-four ahead on a 5m decision: fixed width.
+        // Twenty-four 5m bars ahead from the current bar: fixed width.
         assert!(created.iter().all(|drawing| {
-            (drawing.points[1].time_ms - drawing.points[0].time_ms - 9_000_000.0).abs() < 1.0
+            (drawing.points[1].time_ms - drawing.points[0].time_ms - 7_200_000.0).abs() < 1.0
         }));
         let bands: Vec<(String, f64, f64)> = created
             .iter()
