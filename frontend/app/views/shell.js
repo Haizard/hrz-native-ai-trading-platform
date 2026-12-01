@@ -1103,9 +1103,17 @@
     }
     if (INSPECTOR_TABS.includes(saved.inspectorTab)) state.inspectorTab = saved.inspectorTab;
     else if (legacy && TAB_FROM_LEGACY[legacy]) state.inspectorTab = TAB_FROM_LEGACY[legacy];
-    if (typeof saved.inspectorOpen === "boolean") state.inspectorOpen = saved.inspectorOpen;
+    // A saved desktop session must not reopen both bottom sheets on a phone:
+    // the inspector and watchlist are full-width sheets there, and together
+    // they cover the chart the user came to see. The user can still open
+    // either deliberately with the panel toggles.
+    const wideInspector = !window.matchMedia || window.matchMedia("(min-width: 1024px)").matches;
+    const wideWatchlist = !window.matchMedia || window.matchMedia("(min-width: 1280px)").matches;
+    if (typeof saved.inspectorOpen === "boolean") {
+      state.inspectorOpen = saved.inspectorOpen && wideInspector;
+    }
     if (typeof saved.watchlistCollapsed === "boolean") {
-      state.watchlistCollapsed = saved.watchlistCollapsed;
+      state.watchlistCollapsed = saved.watchlistCollapsed || !wideWatchlist;
     }
     if (typeof saved.dockOpen === "boolean") {
       state.dockOpen = restoringWorkspace ? false : saved.dockOpen;
