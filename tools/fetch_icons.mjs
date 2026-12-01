@@ -92,6 +92,35 @@ const MAP = {
   square: "square",
   "trending-up": "trending-up",
   "undo-2": "undo-2",
+  // Chart tool groups. The rail must show a real glyph for every group;
+  // a missing sprite used to fall back to a letter and read as a bug.
+  "align-horizontal-justify-center": "align-center-horizontal",
+  "git-branch": "git-branch",
+  diamond: "diamond",
+  repeat: "repeat",
+  "sticky-note": "sticky-note",
+  "pencil-ruler": "pencil-ruler",
+  star: "star",
+  // Pane toolbar: the icons behind individual drawing tools, not only their
+  // group signs. The flyout keeps its words; the collapsed bar is icon-only.
+  type: "type",
+  highlighter: "highlighter",
+  "pen-line": "pen-line",
+  brush: "brush",
+  triangle: "triangle",
+  "calendar-days": "calendar-days",
+  waves: "waves",
+  tag: "tag",
+  flag: "flag",
+  "move-vertical": "move-vertical",
+  "move-horizontal": "move-horizontal",
+  "move-right": "move-right",
+  "arrow-right": "arrow-right",
+  "rectangle-horizontal": "rectangle-horizontal",
+  target: "target",
+  "trending-down": "trending-down",
+  "rotate-ccw": "rotate-ccw",
+  "rotate-cw": "rotate-cw",
 };
 
 const missing = [];

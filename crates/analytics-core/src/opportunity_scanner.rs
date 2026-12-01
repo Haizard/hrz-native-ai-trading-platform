@@ -39,6 +39,162 @@ pub struct InstrumentProfile {
     pub min_data_quality: f64,
     /// Minimum evidence strength for a candidate.
     pub min_evidence_strength: f64,
+    /// Data requirements for this instrument.
+    pub required_data: RequiredData,
+    /// Market-specific execution cost assumptions in basis points.
+    pub execution_cost: ExecutionCost,
+}
+
+/// Additional market data that a profile may require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredData {
+    /// OHLC candles are required.
+    pub ohlc: bool,
+    /// Aggressor/trade data are required.
+    pub trades: bool,
+    /// Level-2 order-book data are required.
+    pub order_book: bool,
+}
+
+impl Default for RequiredData {
+    fn default() -> Self {
+        Self {
+            ohlc: true,
+            trades: false,
+            order_book: false,
+        }
+    }
+}
+
+/// Explicit execution-cost assumptions used by setup rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionCost {
+    /// Spread cost in basis points per side or round-trip as caller-defined.
+    pub spread_bps: f64,
+    /// Commission cost in basis points.
+    pub commission_bps: f64,
+    /// Slippage cost in basis points.
+    pub slippage_bps: f64,
+}
+
+/// A data-driven instrument intelligence profile registry entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstrumentIntelligenceProfile {
+    /// Uppercase instrument symbol.
+    pub symbol: String,
+    /// Instrument category, for example precious metal or synthetic.
+    pub market_category: String,
+    /// Scanner and timeframe profile.
+    pub profile: InstrumentProfile,
+    /// Explicit strategy identifiers compatible with this instrument.
+    pub strategy_ids: Vec<String>,
+    /// Minimum data requirements.
+    pub data_requirements: RequiredData,
+}
+
+/// Registry for known instrument categories; new instruments can be supplied
+/// by callers and are never assigned a strategy without an explicit entry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InstrumentRegistry {
+    profiles: Vec<InstrumentIntelligenceProfile>,
+}
+
+impl InstrumentRegistry {
+    /// Create a registry containing conservative presets.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut registry = Self::default();
+        registry.register_preset(
+            "XAUUSD",
+            "precious_metal",
+            vec![Timeframe::M5, Timeframe::M15, Timeframe::H1, Timeframe::H4],
+            vec!["candle_range_theory"],
+            ExecutionCost { spread_bps: 3.0, commission_bps: 0.0, slippage_bps: 3.0 },
+        );
+        registry.register_preset(
+            "BTCUSDT",
+            "crypto",
+            vec![Timeframe::M1, Timeframe::M5, Timeframe::M15, Timeframe::H1],
+            vec!["configurable_smc", "order_flow"],
+            ExecutionCost { spread_bps: 2.0, commission_bps: 2.0, slippage_bps: 2.0 },
+        );
+        registry.register_preset(
+            "BOOM1000",
+            "synthetic_jump",
+            vec![Timeframe::M1, Timeframe::M5, Timeframe::M15],
+            vec!["jump_event_research"],
+            ExecutionCost { spread_bps: 5.0, commission_bps: 0.0, slippage_bps: 5.0 },
+        );
+        registry.register_preset(
+            "VOLATILITY70",
+            "synthetic",
+            vec![Timeframe::M1, Timeframe::M5, Timeframe::M15],
+            vec!["msnr"],
+            ExecutionCost { spread_bps: 3.0, commission_bps: 0.0, slippage_bps: 3.0 },
+        );
+        registry
+    }
+
+    fn register_preset(
+        &mut self,
+        symbol: &str,
+        category: &str,
+        timeframes: Vec<Timeframe>,
+        strategies: Vec<&str>,
+        costs: ExecutionCost,
+    ) {
+        let mut profile = InstrumentProfile::new(symbol, timeframes);
+        profile.execution_cost = costs;
+        self.profiles.push(InstrumentIntelligenceProfile {
+            symbol: symbol.to_string(),
+            market_category: category.to_string(),
+            profile,
+            strategy_ids: strategies.into_iter().map(str::to_string).collect(),
+            data_requirements: RequiredData::default(),
+        });
+    }
+
+    /// Register or replace an instrument profile.
+    pub fn register(&mut self, profile: InstrumentIntelligenceProfile) {
+        self.profiles
+            .retain(|existing| existing.symbol != profile.symbol);
+        self.profiles.push(profile);
+    }
+
+    /// Look up an instrument profile by uppercase or mixed-case symbol.
+    #[must_use]
+    pub fn get(&self, symbol: &str) -> Option<&InstrumentIntelligenceProfile> {
+        let symbol = symbol.to_ascii_uppercase();
+        self.profiles
+            .iter()
+            .find(|profile| profile.symbol.eq_ignore_ascii_case(&symbol))
+    }
+
+    /// Return every registered instrument profile.
+    #[must_use]
+    pub fn all(&self) -> &[InstrumentIntelligenceProfile] {
+        &self.profiles
+    }
+}
+
+impl Default for ExecutionCost {
+    fn default() -> Self {
+        Self {
+            spread_bps: 2.0,
+            commission_bps: 2.0,
+            slippage_bps: 2.0,
+        }
+    }
+}
+
+impl ExecutionCost {
+    /// Sum all cost assumptions into round-trip basis points.
+    pub fn round_trip_bps(self) -> f64 {
+        (self.spread_bps.max(0.0)
+            + self.commission_bps.max(0.0)
+            + self.slippage_bps.max(0.0))
+            .max(0.0)
+    }
 }
 
 impl InstrumentProfile {
@@ -50,8 +206,42 @@ impl InstrumentProfile {
             timeframes,
             min_data_quality: 0.7,
             min_evidence_strength: 0.5,
+            required_data: RequiredData::default(),
+            execution_cost: ExecutionCost::default(),
         }
     }
+}
+
+/// Lifecycle state of a setup proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SetupLifecycle {
+    /// Waiting for entry.
+    Pending,
+    /// Entry reached.
+    Triggered,
+    /// Stop or invalidation reached.
+    Invalidated,
+    /// A target reached.
+    Targeted,
+    /// The pending window elapsed.
+    Expired,
+}
+
+/// Cost-aware expected-value estimate for a setup.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SetupExpectedValue {
+    /// Caller-supplied empirical or assumed win probability.
+    pub win_probability: f64,
+    /// Expected gain fraction.
+    pub average_gain_fraction: f64,
+    /// Expected loss fraction.
+    pub average_loss_fraction: f64,
+    /// Round-trip execution cost fraction.
+    pub round_trip_cost_fraction: f64,
+    /// Net expected value per unit.
+    pub expected_value_fraction: f64,
+    /// Whether win probability came from an empirical calibration.
+    pub probability_calibrated: bool,
 }
 
 /// Outcome of scanning one instrument.
@@ -107,6 +297,84 @@ pub struct SetupProposal {
     pub evidence: Vec<String>,
     /// Ranking score in `[0, 1]`. Not a probability.
     pub quality: f64,
+    /// Cost-aware expected value. Win probability is caller-supplied and
+    /// remains uncalibrated unless this system is explicitly validated.
+    pub expected_value: Option<SetupExpectedValue>,
+    /// Current lifecycle state.
+    pub lifecycle: SetupLifecycle,
+}
+
+/// Compute expected value from an externally supplied win probability.
+///
+/// This function does not estimate or calibrate probability. A caller may pass
+/// only an empirical out-of-sample frequency; otherwise it should use 0.5 and
+/// preserve `probability_calibrated = false`.
+#[must_use]
+pub fn expected_value(
+    win_probability: f64,
+    average_gain_fraction: f64,
+    average_loss_fraction: f64,
+    costs: ExecutionCost,
+    probability_calibrated: bool,
+) -> Option<SetupExpectedValue> {
+    if !win_probability.is_finite()
+        || !(0.0..=1.0).contains(&win_probability)
+        || !average_gain_fraction.is_finite()
+        || !average_loss_fraction.is_finite()
+        || average_gain_fraction <= 0.0
+        || average_loss_fraction <= 0.0
+    {
+        return None;
+    }
+    let cost = costs.round_trip_bps() / 10_000.0;
+    let ev = win_probability * average_gain_fraction
+        - (1.0 - win_probability) * average_loss_fraction
+        - cost;
+    Some(SetupExpectedValue {
+        win_probability: win_probability.clamp(0.0, 1.0),
+        average_gain_fraction,
+        average_loss_fraction,
+        round_trip_cost_fraction: cost,
+        expected_value_fraction: ev,
+        probability_calibrated,
+    })
+}
+
+/// Advance a setup lifecycle using the latest close.
+#[must_use]
+pub fn monitor_setup(
+    setup: &SetupProposal,
+    latest_close: f64,
+    _now_ns: i64,
+) -> SetupLifecycle {
+    if !latest_close.is_finite() {
+        return setup.lifecycle;
+    }
+    match setup.direction {
+        Direction::Bullish => {
+            if latest_close <= setup.stop {
+                SetupLifecycle::Invalidated
+            } else if setup.targets.iter().any(|target| latest_close >= *target) {
+                SetupLifecycle::Targeted
+            } else if latest_close >= setup.entry_low && latest_close <= setup.entry_high {
+                SetupLifecycle::Triggered
+            } else {
+                setup.lifecycle
+            }
+        }
+        Direction::Bearish => {
+            if latest_close >= setup.stop {
+                SetupLifecycle::Invalidated
+            } else if setup.targets.iter().any(|target| latest_close <= *target) {
+                SetupLifecycle::Targeted
+            } else if latest_close >= setup.entry_low && latest_close <= setup.entry_high {
+                SetupLifecycle::Triggered
+            } else {
+                setup.lifecycle
+            }
+        }
+        Direction::Neutral => SetupLifecycle::Invalidated,
+    }
 }
 
 fn build_setup(
@@ -166,6 +434,21 @@ fn build_setup(
         candidate.timeframe
     ));
 
+    let midpoint = (entry_low + entry_high) / 2.0;
+    let gain = match candidate.direction {
+        Direction::Bullish => (targets[0] - midpoint).abs() / midpoint.max(f64::EPSILON),
+        Direction::Bearish => (midpoint - targets[0]).abs() / midpoint.max(f64::EPSILON),
+        Direction::Neutral => 0.0,
+    };
+    let loss = (stop - midpoint).abs() / midpoint.max(f64::EPSILON);
+    let expected_value = expected_value(
+        0.5,
+        gain,
+        loss,
+        profile.execution_cost,
+        false,
+    );
+
     Some(SetupProposal {
         symbol: profile.symbol.clone(),
         timeframe: candidate.timeframe,
@@ -177,6 +460,8 @@ fn build_setup(
         invalidation,
         evidence,
         quality,
+        expected_value,
+        lifecycle: SetupLifecycle::Pending,
     })
 }
 
@@ -432,5 +717,39 @@ mod tests {
             .is_none());
         let serialized = serde_json::to_string(&verdict).unwrap();
         assert!(serialized.contains("\"probability_distribution\":null"));
+    }
+
+    #[test]
+    fn execution_cost_is_charged_to_expected_value() {
+        let costs = ExecutionCost {
+            spread_bps: 3.0,
+            commission_bps: 2.0,
+            slippage_bps: 5.0,
+        };
+        let ev = expected_value(0.55, 0.02, 0.01, costs, false).unwrap();
+        assert!((ev.round_trip_cost_fraction - 0.001).abs() < 1e-12);
+        assert!((ev.expected_value_fraction - 0.0055).abs() < 1e-12);
+        assert!(!ev.probability_calibrated);
+    }
+
+    #[test]
+    fn setup_lifecycle_tracks_trigger_stop_and_target() {
+        let setup = SetupProposal {
+            symbol: "BTCUSDT".to_string(),
+            timeframe: Timeframe::M5,
+            direction: Direction::Bullish,
+            entry_low: 100.0,
+            entry_high: 101.0,
+            stop: 98.0,
+            targets: vec![103.0, 104.0],
+            invalidation: "close below stop".to_string(),
+            evidence: vec![],
+            quality: 0.8,
+            expected_value: None,
+            lifecycle: SetupLifecycle::Pending,
+        };
+        assert_eq!(monitor_setup(&setup, 100.5, 1), SetupLifecycle::Triggered);
+        assert_eq!(monitor_setup(&setup, 97.9, 2), SetupLifecycle::Invalidated);
+        assert_eq!(monitor_setup(&setup, 103.0, 3), SetupLifecycle::Targeted);
     }
 }

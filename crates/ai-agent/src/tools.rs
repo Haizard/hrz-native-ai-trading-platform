@@ -34,6 +34,9 @@ pub fn is_core_evidence_tool(name: &str) -> bool {
             | "reverse_engineer_market"
             | "analyze_markov_hierarchy"
             | "fit_hierarchical_hmm"
+            | "analyze_jump_process"
+            | "calibrate_probability"
+            | "analyze_specialized_strategy"
             | "unify_opportunities"
             | "kronos_forecast"
             | "analyze_heatmap"
@@ -52,9 +55,11 @@ use analytics_core::{
     calculate_cvd_by_size, calculate_volume_profile_from_candles, calculate_vpin_series,
     delta_by_size_per_candle, detect_absorption, detect_imbalances_with,
     detect_liquidity_levels_with, detect_market_structure, run_lab, ChartIntelligenceConfig,
-    InstrumentProfile, LabConfig, MarketState, MarketStateConfig, MultiTimeframeObservation,
-    OpportunityCandidate, ScanVerdict, SetupProposal, SizeClass, SizeClassConfig, StrategyPolicy,
-    VpinConfig,
+    InstrumentProfile, LabConfig, MarketState, MarketStateConfig,
+    MultiTimeframeObservation, OpportunityCandidate, ScanVerdict, SetupProposal, SizeClass,
+    SizeClassConfig, StrategyPolicy, VpinConfig,
+    CalibrationObservation, boom_crash, candle_range_theory, empirical_calibration,
+    jump_process, msnr,
 };
 
 use analytics_core::opportunity_scanner::scan_instrument;
@@ -725,6 +730,24 @@ impl ToolRegistry {
                     exposed_tool: None,
                 },
                 ToolSpec {
+                    name: "analyze_jump_process".into(),
+                    description: ANALYZE_JUMP_PROCESS.into(),
+                    input_schema: jump_process_schema(),
+                    exposed_tool: None,
+                },
+                ToolSpec {
+                    name: "calibrate_probability".into(),
+                    description: CALIBRATE_PROBABILITY.into(),
+                    input_schema: calibration_schema(),
+                    exposed_tool: None,
+                },
+                ToolSpec {
+                    name: "analyze_specialized_strategy".into(),
+                    description: ANALYZE_SPECIALIZED_STRATEGY.into(),
+                    input_schema: specialized_strategy_schema(),
+                    exposed_tool: None,
+                },
+                ToolSpec {
                     name: "get_candles".into(),
                     description: GET_CANDLES.into(),
                     input_schema: symbol_timeframe_schema(Some("limit")),
@@ -1205,6 +1228,9 @@ impl ToolRegistry {
             "unify_opportunities" => unify_opportunities_tool(ctx, &call.input).await,
             "kronos_forecast" => kronos_forecast(ctx, &call.input).await,
             "fit_hierarchical_hmm" => fit_hierarchical_hmm_tool(ctx, &call.input).await,
+            "analyze_jump_process" => analyze_jump_process_tool(ctx, &call.input).await,
+            "calibrate_probability" => calibrate_probability_tool(ctx, &call.input).await,
+            "analyze_specialized_strategy" => analyze_specialized_strategy_tool(ctx, &call.input).await,
             "get_candles" => get_candles(ctx, &call.input).await,
             "get_volume_profile" => get_volume_profile(ctx, &call.input).await,
             "get_footprint" => get_footprint(ctx, &call.input).await,
@@ -1416,6 +1442,56 @@ fn multiscale_schema() -> Value {
     });
     schema["required"] = json!(["symbol", "timeframes", "discipline"]);
     schema
+}
+
+fn jump_process_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string"},
+            "timeframe": {"type": "string", "enum": timeframe_enum()},
+            "lookback": {"type": "integer", "minimum": 10},
+            "threshold_fraction": {"type": "number", "minimum": 0.000001, "description": "Minimum absolute log return treated as a jump"},
+            "tail_quantile": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0},
+        },
+        "required": ["symbol", "timeframe"],
+    })
+}
+
+fn calibration_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "observations": {
+                "type": "array",
+                "minItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "outcome": {"type": "boolean"},
+                    },
+                    "required": ["score", "outcome"],
+                },
+            },
+            "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "bins": {"type": "integer", "minimum": 2, "maximum": 100},
+        },
+        "required": ["observations", "score"],
+    })
+}
+
+fn specialized_strategy_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string"},
+            "timeframe": {"type": "string", "enum": timeframe_enum()},
+            "strategy": {"type": "string", "enum": ["candle_range_theory", "msnr", "boom_crash"]},
+            "lookback": {"type": "integer", "minimum": 30},
+        },
+        "required": ["symbol", "timeframe", "strategy"],
+    })
 }
 
 /// Indicator tool schema: symbol + timeframe + lookback, with per-tool knobs
@@ -1883,6 +1959,12 @@ const UNIFY_OPPORTUNITIES: &str = "Apply a per-chart top-down policy to Core Ana
 const KRONOS_FORECAST: &str = "Run pretrained Kronos-mini inference on completed candles and return a deterministic OHLC forecast cone. No training is performed; the MIT-licensed weights are loaded from models/kronos. This is research output, not a trading signal.";
 
 const FIT_HIERARCHICAL_HMM: &str = "Fit a genuine two-level hidden Markov model with Baum-Welch: the higher timeframe's hidden state conditions the lower timeframe's transition matrix. Returns fitted parameters and decoded paths, not a trade instruction.";
+
+const ANALYZE_JUMP_PROCESS: &str = "Measure deterministic jump intensity, inter-arrival times and tail magnitude from completed candles. It does not fit a distribution or claim future jump probability.";
+
+const CALIBRATE_PROBABILITY: &str = "Calibrate an existing settled score/outcome history. Returns empirical probability, Brier score and calibration error. It refuses tiny samples.";
+
+const ANALYZE_SPECIALIZED_STRATEGY: &str = "Run a deterministic instrument-specific CRT, MSNR or Boom/Crash profile and return its setup geometry and reasons. It does not validate edge or place an order.";
 
 const REVERSE_ENGINEER_MARKET: &str = "Run the six-engine market reverse-engineering lab: \
     structural discovery, participant aggressor heuristics, hidden state, cross-scale \
@@ -2659,6 +2741,124 @@ async fn fit_hierarchical_hmm_tool(
     })
 }
 
+/// Measure jump arrivals and extreme magnitudes from completed candles.
+async fn analyze_jump_process_tool(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    const TOOL: &str = "analyze_jump_process";
+    let symbol = string_arg(args, "symbol", TOOL)?;
+    let timeframe = timeframe_arg(args, TOOL)?;
+    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?).max(10);
+    let threshold = optional_f64(args, "threshold_fraction", TOOL)?.unwrap_or(0.002);
+    let quantile = optional_f64(args, "tail_quantile", TOOL)?.unwrap_or(0.95);
+    let (candles, _) = load_window(ctx, &symbol, timeframe, lookback).await?;
+    let report = jump_process(&candles, threshold, quantile).ok_or_else(|| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: "not enough completed candles or finite returns to measure jumps".into(),
+    })?;
+    serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: error.to_string(),
+    })
+}
+
+fn optional_f64(args: &Value, key: &str, tool: &str) -> Result<Option<f64>, AgentError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_f64().map(Some).ok_or_else(|| AgentError::InvalidToolArgs {
+            tool: tool.into(),
+            reason: format!("`{key}` must be a finite number"),
+        }),
+    }
+}
+
+/// Calibrate a score from settled historical observations.
+async fn calibrate_probability_tool(
+    _ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    const TOOL: &str = "calibrate_probability";
+    let score = args
+        .get("score")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "`score` is required and must be a number".into(),
+        })?;
+    let observations = args
+        .get("observations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "`observations` is required as an array".into(),
+        })?;
+    let mut parsed = Vec::with_capacity(observations.len());
+    for observation in observations {
+        let observation_score = observation
+            .get("score")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "every observation needs a numeric `score`".into(),
+            })?;
+        let outcome = observation
+            .get("outcome")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "every observation needs a boolean `outcome`".into(),
+            })?;
+        parsed.push(CalibrationObservation {
+            score: observation_score,
+            outcome,
+        });
+    }
+    let bins = args
+        .get("bins")
+        .and_then(Value::as_u64)
+        .map_or(10, |value| value.clamp(2, 100) as usize);
+    let report =
+        empirical_calibration(&parsed, score, bins).ok_or_else(|| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: "calibration needs at least 20 valid settled observations".into(),
+        })?;
+    serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: error.to_string(),
+    })
+}
+
+/// Run a deterministic instrument-specific strategy profile.
+async fn analyze_specialized_strategy_tool(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    const TOOL: &str = "analyze_specialized_strategy";
+    let symbol = string_arg(args, "symbol", TOOL)?;
+    let timeframe = timeframe_arg(args, TOOL)?;
+    let strategy = string_arg(args, "strategy", TOOL)?;
+    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?).max(30);
+    let (candles, _) = load_window(ctx, &symbol, timeframe, lookback).await?;
+    let setup = match strategy.as_str() {
+        "candle_range_theory" => candle_range_theory(&candles),
+        "msnr" => msnr(&candles),
+        "boom_crash" => boom_crash(&candles, timeframe),
+        _ => {
+            return Err(AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "strategy must be candle_range_theory, msnr or boom_crash".into(),
+            });
+        }
+    };
+    setup
+        .map(|value| serde_json::to_value(value).unwrap_or_else(|_| json!({ "error": "serialization failed" })))
+        .ok_or_else(|| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: "the specialized profile found no candidate from completed data".into(),
+        })
+}
+
 /// Pretrained Kronos inference: load one candle window and generate a forecast.
 async fn kronos_forecast(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, AgentError> {
     const TOOL: &str = "kronos_forecast";
@@ -3307,18 +3507,6 @@ async fn detect_market_structure_tool(
 // analytics core -- the model cites readings, it never computes them.
 // ---------------------------------------------------------------------------
 
-fn optional_f64(args: &Value, key: &str, tool: &str) -> Result<Option<f64>, AgentError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| AgentError::InvalidToolArgs {
-                tool: tool.into(),
-                reason: format!("`{key}` must be a number"),
-            }),
-    }
-}
 
 /// The closes of a loaded window, in order.
 fn closes_of(candles: &[Candle]) -> Vec<f64> {

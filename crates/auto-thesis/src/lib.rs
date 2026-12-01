@@ -9,6 +9,10 @@
 use analytics_core::events::{detect_events, EventConfig};
 use analytics_core::multiscale::MultiTimeframeObservation;
 use analytics_core::opportunity_scanner::{scan_instrument, InstrumentProfile};
+use analytics_core::opportunity_scanner::InstrumentRegistry;
+use analytics_core::specialized_strategies::{
+    boom_crash, candle_range_theory, msnr, SpecializedStrategy,
+};
 use analytics_core::types::{Candle, Timeframe};
 use market_data::concepts::concept_evidence_lines;
 use serde::{Deserialize, Serialize};
@@ -168,8 +172,13 @@ pub fn generate_setup(
         2,
     )
     .ok()?;
+    let registry = InstrumentRegistry::new();
+    let profile = registry
+        .get(symbol)
+        .map(|entry| entry.profile.clone())
+        .unwrap_or_else(|| InstrumentProfile::new(symbol, ladder.clone()));
     let verdict = scan_instrument(
-        &InstrumentProfile::new(symbol, ladder.clone()),
+        &profile,
         &observation,
         "statistical",
     );
@@ -185,6 +194,30 @@ pub fn generate_setup(
     // override the scanner's geometry or turn a pending setup into an entry.
     let mut evidence = verdict.reasons;
     evidence.extend(concept_evidence(symbol, series));
+    if let Some(finest) = series.last().map(|(_, candles)| candles.as_slice()) {
+        let specialized = if symbol.to_ascii_uppercase().contains("BOOM")
+            || symbol.to_ascii_uppercase().contains("CRASH")
+        {
+            boom_crash(finest, setup.timeframe)
+                .map(|setup| (SpecializedStrategy::BoomCrash, setup.reasons))
+        } else if symbol.to_ascii_uppercase().contains("VOLATILITY70")
+            || symbol.to_ascii_uppercase().contains("VOLAT")
+        {
+            msnr(finest)
+                .map(|setup| (SpecializedStrategy::Msnr, setup.reasons))
+        } else if symbol.to_ascii_uppercase().contains("XAU")
+            || symbol.to_ascii_uppercase().contains("GOLD")
+        {
+            candle_range_theory(finest)
+                .map(|setup| (SpecializedStrategy::CandleRangeTheory, setup.reasons))
+        } else {
+            None
+        };
+        if let Some((strategy, reasons)) = specialized {
+            evidence.push(format!("specialized strategy: {}", strategy.id()));
+            evidence.extend(reasons);
+        }
+    }
 
     let expires = observed_at_ns.saturating_add(
         config.wait_minutes.clamp(1, 1440).saturating_mul(60_000_000_000),

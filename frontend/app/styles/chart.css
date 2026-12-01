@@ -1,0 +1,990 @@
+/* =========================================================================
+   Chart surface production layer.
+
+   This is the terminal's working face: a quiet instrument bar, a real icon
+   rail, a readable watchlist and a composed inspector. Every selector and
+   data-attribute used by the shell is left alone; this file only paints.
+   ========================================================================= */
+
+/* ---- Chart column and instrument bar ------------------------------------ */
+
+#chartColumn {
+  min-width: 0;
+  min-height: 0;
+}
+
+#instrumentBar {
+  height: 46px;
+  flex: 0 0 46px;
+  gap: 0;
+  padding: 0 var(--space-2);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--line);
+}
+
+#instrumentBar .barGroup {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 var(--space-3);
+  border-right: 1px solid var(--line);
+}
+
+#instrumentBar .barGroup:first-child {
+  padding-left: var(--space-1);
+}
+
+#instrumentBar .barGroup[data-bar-group="chrome"] {
+  padding-right: var(--space-1);
+  border-right: 0;
+}
+
+#instrumentBar .barSpacer {
+  flex: 1 1 auto;
+}
+
+.barSymbol {
+  height: 30px;
+  padding: 0 var(--space-3);
+  border-color: var(--line-strong);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+  color: var(--text-1);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.barSymbol:hover {
+  border-color: var(--control-line);
+  background: var(--bg-raised);
+}
+
+.barSymbolName {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+#barFrames .hrz-seg__item {
+  font-family: var(--font-mono);
+}
+
+#barAttach {
+  border-color: var(--text-1);
+  border-radius: 999px;
+  background: var(--text-1);
+  color: var(--bg-canvas);
+  font-weight: 700;
+}
+
+#barAttach:hover {
+  background: var(--text-2);
+  color: var(--bg-canvas);
+}
+
+#split {
+  border-color: var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+#split:hover {
+  border-color: var(--control-line);
+  background: var(--bg-raised);
+}
+
+#instrumentBar select {
+  height: 28px;
+  border-color: var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+  font-family: var(--font-ui);
+  font-weight: 500;
+}
+
+/* ---- Drawing rail -------------------------------------------------------- */
+
+.globalTools {
+  flex: none;
+  width: 44px;
+  height: 100%;
+  gap: 2px;
+  padding: 8px 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--bg-canvas);
+  border-right-color: var(--line);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.globalTools::-webkit-scrollbar {
+  width: 4px;
+}
+
+.globalTools::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 2px;
+}
+
+.globalTools > button,
+.globalTools .toolGroupTrigger {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-2);
+  color: var(--text-2);
+}
+
+.globalTools > button svg,
+.globalTools .toolGroupTrigger svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.7;
+}
+
+.globalTools > button:hover,
+.globalTools .toolGroupTrigger:hover {
+  color: var(--text-1);
+  background: var(--bg-raised);
+}
+
+.globalTools > button[aria-pressed="true"],
+.globalTools .toolFlyout button[aria-pressed="true"] {
+  color: var(--text-1);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.globalTools .toolGroupTrigger[aria-expanded="true"] {
+  color: var(--text-1);
+  background: var(--bg-overlay);
+  border-color: var(--line-strong);
+}
+
+/* The rail is scrollable, so its hover tooltip must live outside the rail. */
+.globalTools > button::after,
+.globalTools .toolGroupTrigger::after {
+  display: none;
+}
+
+#globalTooltip {
+  position: fixed;
+  z-index: 9999;
+  padding: 5px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-2);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-1);
+  color: var(--text-1);
+  font: 500 var(--text-2xs)/1.35 var(--font-ui);
+  width: max-content;
+  max-width: 220px;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-6px, -50%);
+  transition: opacity var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+
+#globalTooltip.visible {
+  opacity: 1;
+  transform: translate(0, -50%);
+}
+
+.railSep {
+  width: 22px;
+  margin: 6px 0;
+  background: var(--line-strong);
+}
+
+/* The destructive pair at the foot of the rail. Red only on hover: a rail where
+   two icons shout all day teaches the eye to ignore red everywhere else. */
+.globalTools > button.railDanger:hover {
+  color: var(--down);
+  background: color-mix(in srgb, var(--down) 12%, transparent);
+}
+
+.globalTools > button.railDanger:disabled {
+  color: var(--text-3);
+  opacity: 0.45;
+}
+
+.globalTools .toolFlyout {
+  left: calc(100% + 8px);
+  min-width: 180px;
+  padding: var(--space-1);
+  border-color: var(--line-strong);
+  border-radius: var(--radius-3);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-2);
+}
+
+.globalTools .toolFlyout button {
+  min-height: 30px;
+  padding: 5px 10px;
+  border-color: transparent;
+  border-radius: var(--radius-2);
+  font-size: var(--text-xs);
+}
+
+.globalTools .toolFlyout button:hover {
+  background: var(--bg-raised);
+}
+
+/* ---- Pane toolbar: hosted only, never an on-chart overlay --------------- */
+/*
+  There used to be two drawing toolbars: this in-pane strip floating over the
+  candles, and the left rail. Two surfaces for one state is two places to look
+  and two chances to disagree -- and on a narrow chart the strip covered the
+  very candles it drew on.
+
+  The rail is now the single drawing toolbar. This row still exists because it
+  is the right-click menu's *host*: `openMenu` moves it into `#chartMenu`, and
+  `closeMenu` files it back into `.chartWrap`. As an overlay it is therefore
+  never shown -- `display: none` while it is a child of `.chartWrap`, and laid
+  out as a plain menu section once it is not.
+
+  `:not(#chartMenu .tools)` is what makes the distinction: the menu state is
+  the one state where these nodes are allowed a visible, readable layout.
+*/
+.chartWrap > .tools {
+  display: none;
+}
+
+.chartWrap > .tools > button,
+.chartWrap > .tools > .toolGroup > .toolGroupTrigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.chartWrap > .tools button svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.7;
+}
+
+.chartWrap > .tools .toolLabel {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.chartWrap > .tools button:hover {
+  border-color: var(--line);
+  background: var(--bg-raised);
+  color: var(--text-1);
+}
+
+.chartWrap > .tools button[aria-pressed="true"],
+.chartWrap > .tools > .toolGroup > .toolGroupTrigger[aria-expanded="true"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.chartWrap > .tools button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.chartWrap > .tools .clearDrawings {
+  position: relative;
+  margin-left: 7px;
+}
+
+.chartWrap > .tools .clearDrawings::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 5px;
+  bottom: 5px;
+  width: 1px;
+  background: var(--line-strong);
+}
+
+.chartWrap > .tools .danger:hover {
+  color: var(--down);
+}
+
+/* Icon-only controls owe the user a name on hover. The browser's own title
+   is too slow and appears far from the glyph; this sits under the button. */
+.chartWrap > .tools > button::after,
+.chartWrap > .tools > .toolGroup > .toolGroupTrigger::after {
+  content: attr(title);
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  z-index: 60;
+  width: max-content;
+  max-width: 220px;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-2);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-2);
+  color: var(--text-1);
+  font: 500 var(--text-2xs)/1.35 var(--font-ui);
+  text-align: center;
+  white-space: normal;
+  opacity: 0;
+  transform: translate(-50%, -4px);
+  pointer-events: none;
+  transition: opacity var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+
+.chartWrap > .tools > button:hover::after,
+.chartWrap > .tools > .toolGroup > .toolGroupTrigger:hover::after {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.chartWrap > .tools .toolFlyout {
+  top: calc(100% + 8px);
+  left: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  min-width: 220px;
+  padding: 6px;
+  border-color: var(--line-strong);
+  border-radius: 10px;
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-2);
+}
+
+/* The display rule above outranks the generic `[hidden]` reset, so the
+   scoped reset has to be equally specific or every flyout opens at once. */
+.chartWrap > .tools .toolFlyout[hidden] {
+  display: none;
+}
+
+.chartWrap > .tools .toolFlyout button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-color: transparent;
+  border-radius: var(--radius-2);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  text-align: left;
+}
+
+.chartWrap > .tools .toolFlyout button svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+}
+
+.chartWrap > .tools .toolFlyout .toolLabel {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  white-space: nowrap;
+}
+
+.chartWrap > .tools .toolFlyout button[aria-pressed="true"] svg {
+  color: var(--text-1);
+}
+
+/* The hosted copy lives in the right-click menu, where there is room for
+   words. Keep the new icon beside each word rather than hiding the word. */
+#chartMenu .tools button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#chartMenu .tools button svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+/* ---- Chart panes --------------------------------------------------------- */
+
+.chartPane {
+  border-radius: var(--radius-3);
+  background: var(--bg-canvas);
+}
+
+.paneHead {
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  background: var(--bg-panel);
+}
+
+.paneTitle {
+  color: var(--text-1);
+  font: 700 var(--text-xs)/1 var(--font-ui);
+  letter-spacing: -0.01em;
+}
+
+.profileQuick,
+.vwapQuick {
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.profileQuick select,
+.vwapQuick select {
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: 500 var(--text-2xs)/1 var(--font-ui);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.paneBtns {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.paneBtns button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--text-3);
+}
+
+.paneBtns button:hover {
+  border-color: var(--line);
+  background: var(--bg-raised);
+  color: var(--text-1);
+}
+
+.paneBtns .danger:hover {
+  color: var(--down);
+}
+
+.chartCoach {
+  left: calc(44px + var(--space-4));
+  border-color: var(--line-strong);
+  border-radius: var(--radius-3);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-2);
+}
+
+/* ---- Watchlist rail ------------------------------------------------------ */
+
+#sideWatch {
+  background: var(--bg-canvas);
+}
+
+#sideWatch .wlSearch {
+  position: relative;
+  margin-bottom: var(--space-2);
+}
+
+.wlSearch__icon {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.wlSearch input {
+  width: 100%;
+  height: 32px;
+  padding-left: 30px;
+  border-color: var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-panel);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+}
+
+.wlSearch input:focus {
+  border-color: var(--control-line);
+  background: var(--bg-canvas);
+}
+
+.wlHead {
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+#wlCount {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#wlSource {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+/* The rail's collapse control belongs with the list's meta row, not floating
+   over the search field where it masked the search's own clear button. */
+#sideWatch .railHide {
+  position: static;
+  z-index: auto;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-color: var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+  color: var(--text-3);
+}
+
+#sideWatch .railHide:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-raised);
+  color: var(--text-1);
+}
+
+#sideWatch .railHide svg {
+  width: 13px;
+  height: 13px;
+}
+
+.wlSectionTitle {
+  margin: var(--space-5) 0 var(--space-1);
+  color: var(--text-3);
+  font: 600 var(--text-2xs)/1 var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+.watchRow {
+  margin-bottom: 2px;
+  border-left-width: 2px;
+  border-radius: var(--radius-2);
+}
+
+.watchRow:hover {
+  background: var(--bg-raised);
+}
+
+.watchRow.active {
+  background: var(--accent-soft);
+}
+
+.watchRowMain {
+  height: 32px;
+}
+
+.watchRow .muted {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+
+.watchRow .star {
+  width: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.watchRow .star svg {
+  fill: transparent;
+  transition: fill var(--dur-1) var(--ease);
+}
+
+.watchRow .star[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
+.wlSym {
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.libCard {
+  border-top-color: var(--line);
+  background: var(--bg-panel);
+}
+
+.libToggle {
+  height: 36px;
+  padding: 0 var(--space-3);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.libToggle__title {
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.libFilters button {
+  border-color: var(--line);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+}
+
+.libFilters button.on {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.libRow {
+  border-bottom-color: var(--line);
+}
+
+/* ---- Inspector and dock -------------------------------------------------- */
+
+#inspectorTabs {
+  height: 38px;
+  padding: 0 var(--space-2);
+  border-bottom-color: var(--line);
+  background: var(--bg-panel);
+}
+
+#inspectorTabs .hrz-tab {
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.chat-head {
+  padding: var(--space-2) var(--space-3);
+  border-bottom-color: var(--line);
+}
+
+.chat-head button {
+  border-color: var(--line);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font-size: var(--text-2xs);
+}
+
+.chat-compose {
+  border-top-color: var(--line);
+  background: var(--bg-panel);
+}
+
+.chat-compose textarea {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-canvas);
+  color: var(--text-1);
+  font-family: var(--font-ui);
+}
+
+.chat-compose textarea:focus {
+  border-color: var(--control-line);
+}
+
+#chatSend {
+  border-radius: var(--radius-2);
+  background: var(--text-1);
+  color: var(--bg-canvas);
+  font-weight: 700;
+}
+
+#chatSend:hover {
+  background: var(--text-2);
+  color: var(--bg-canvas);
+}
+
+.dock {
+  border-top-color: var(--line);
+  background: var(--bg-panel);
+}
+
+.dock [role="tab"] {
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+/* ---- Pine Editor (TradingView-style bottom panel) ------------------------ */
+
+.ws-code-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.pineHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  height: 38px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+
+.pineHead__left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-1);
+  font: 600 var(--text-xs)/1 var(--font-ui);
+}
+
+.pineHead__left svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.pineHead__meta {
+  color: var(--text-3);
+  font-weight: 400;
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pineHead__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.pineHead__actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pineHead__actions button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ws-code-layout {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+}
+
+.pineFiles {
+  flex: none;
+  width: 180px;
+  padding: var(--space-2);
+  border-right: 1px solid var(--line);
+  background: var(--bg-canvas);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.pineFiles .empty {
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+}
+
+.pineFile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--text-2);
+  font: 500 var(--text-xs)/1.3 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pineFile::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.pineFile:hover {
+  color: var(--text-1);
+  background: var(--bg-raised);
+}
+
+.pineFile.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.pineFile.active::before {
+  background: var(--accent);
+}
+
+.pineFile__rev {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: var(--text-3xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.pineEditor {
+  flex: 1 1 auto;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-canvas);
+}
+
+.pineEditor__gutter {
+  flex: none;
+  width: 44px;
+  padding: 10px 0;
+  border-right: 1px solid var(--line);
+  background: var(--bg-panel);
+  color: var(--text-3);
+  font: 500 12px/1.5 var(--font-mono);
+  text-align: right;
+  user-select: none;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.pineEditor__area {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-canvas);
+  color: var(--text-1);
+  font: 500 13px/1.5 var(--font-mono);
+  resize: none;
+  outline: none;
+  tab-size: 2;
+}
+
+.pineEditor__area::placeholder {
+  color: var(--text-3);
+}
+
+.pineEditor__area:read-only {
+  background: var(--bg-panel);
+}
+
+.pineFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  height: 28px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+
+.pineFoot__file {
+  color: var(--text-2);
+  font: 500 var(--text-2xs)/1 var(--font-ui);
+}
+
+.pineFoot__status {
+  font: 500 var(--text-2xs)/1 var(--font-ui);
+}
+
+.pineFoot__status:empty::before {
+  content: "Ready";
+  color: var(--text-3);
+}
+
+@media (max-width: 900px) {
+  #instrumentBar {
+    height: auto;
+    flex-basis: auto;
+    flex-wrap: wrap;
+    padding: var(--space-1);
+  }
+
+  #instrumentBar .barGroup {
+    height: 30px;
+    padding: 0 var(--space-2);
+  }
+
+  .globalTools {
+    flex-basis: 38px;
+    width: 38px;
+  }
+
+  .globalTools > button,
+  .globalTools .toolGroupTrigger {
+    width: 28px;
+    height: 28px;
+  }
+
+  .chartWrap > .tools > button,
+  .chartWrap > .tools > .toolGroup > .toolGroupTrigger {
+    width: 26px;
+    height: 26px;
+  }
+
+  .chartWrap > .tools .toolFlyout {
+    min-width: 180px;
+    grid-template-columns: 1fr;
+  }
+
+  .chartCoach {
+    left: calc(38px + var(--space-2));
+  }
+}

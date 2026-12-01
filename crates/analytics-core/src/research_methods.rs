@@ -83,6 +83,70 @@ pub fn transfer_entropy(source: &[f64], target: &[f64], bins: usize) -> Option<f
     Some((h_y_given_past - h_y_given_past_and_source).max(0.0))
 }
 
+/// Result of a deterministic permutation test for information flow.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InformationSignificance {
+    /// Observed transfer entropy or conditional dependence in bits.
+    pub observed: f64,
+    /// Mean value across deterministic permutations.
+    pub permuted_mean: f64,
+    /// One-sided permutation p-value.
+    pub p_value: f64,
+    /// Number of permutations used.
+    pub permutations: usize,
+}
+
+fn shuffled(values: &[f64], seed: u64) -> Vec<f64> {
+    let mut out = values.to_vec();
+    let mut state = seed;
+    for index in (1..out.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let swap = (state as usize) % (index + 1);
+        out.swap(index, swap);
+    }
+    out
+}
+
+/// Permutation-test transfer entropy without a random generator.
+///
+/// This breaks source/target temporal pairing while keeping target order and
+/// the observed marginal distributions fixed. It is an empirical significance
+/// guard, not a claim of causality.
+#[must_use]
+pub fn permutation_transfer_entropy(
+    source: &[f64],
+    target: &[f64],
+    bins: usize,
+    permutations: usize,
+    seed: u64,
+) -> Option<InformationSignificance> {
+    if permutations == 0 {
+        return None;
+    }
+    let observed = transfer_entropy(source, target, bins)?;
+    let mut permuted = Vec::with_capacity(permutations);
+    for permutation in 0..permutations {
+        let permuted_source = shuffled(source, seed.wrapping_add(permutation as u64 * 0x9E37_79B9));
+        if let Some(value) = transfer_entropy(&permuted_source, target, bins) {
+            permuted.push(value);
+        }
+    }
+    if permuted.is_empty() {
+        return None;
+    }
+    let permuted_mean = permuted.iter().sum::<f64>() / permuted.len() as f64;
+    let extremes = permuted.iter().filter(|value| **value >= observed).count();
+    let p_value = ((extremes + 1) as f64 / (permuted.len() + 1) as f64).clamp(0.0, 1.0);
+    Some(InformationSignificance {
+        observed,
+        permuted_mean,
+        p_value,
+        permutations: permuted.len(),
+    })
+}
+
 fn bounds(values: &[f64]) -> Option<(f64, f64)> {
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
@@ -105,6 +169,124 @@ fn collapse3(
         *out.entry(key(k)).or_default() += *count;
     }
     out
+}
+
+/// Categorical conditional mutual information in bits:
+/// I(source; target | condition).
+#[must_use]
+pub fn conditional_mutual_information(
+    source: &[f64],
+    target: &[f64],
+    condition: &[f64],
+    bins: usize,
+) -> Option<f64> {
+    let n = source.len().min(target.len()).min(condition.len());
+    if n < 30 || bins < 2 {
+        return None;
+    }
+    let mut bounds_values = Vec::new();
+    for values in [source, target, condition] {
+        bounds_values.push(bounds(values)?);
+    }
+    let mut yz = BTreeMap::new();
+    let mut xz = BTreeMap::new();
+    let mut z = BTreeMap::new();
+    let mut xyz = BTreeMap::new();
+    for i in 0..n {
+        if !source[i].is_finite() || !target[i].is_finite() || !condition[i].is_finite() {
+            return None;
+        }
+        let x = bin(source[i], bounds_values[0].0, bounds_values[0].1, bins);
+        let y = bin(target[i], bounds_values[1].0, bounds_values[1].1, bins);
+        let z_state = bin(condition[i], bounds_values[2].0, bounds_values[2].1, bins);
+        *yz.entry((y, z_state)).or_insert(0usize) += 1;
+        *xz.entry((x, z_state)).or_insert(0usize) += 1;
+        *z.entry(z_state).or_insert(0usize) += 1;
+        *xyz.entry((x, y, z_state)).or_insert(0usize) += 1;
+    }
+    let mut cmi = 0.0;
+    let n = n as f64;
+    for (&(x, y, z_state), &count) in &xyz {
+        let p_xyz = count as f64 / n;
+        let p_yz = yz[&(y, z_state)] as f64 / n;
+        let p_xz = xz[&(x, z_state)] as f64 / n;
+        let p_z = z[&z_state] as f64 / n;
+        cmi += p_xyz * (p_xyz * p_z / (p_xz * p_yz)).ln();
+    }
+    Some((cmi / 2.0_f64.ln()).max(0.0))
+}
+
+/// Fixed, deterministic summary of jump arrivals and magnitudes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct JumpProcessReport {
+    /// Number of bars classified as jumps.
+    pub jump_count: usize,
+    /// Mean bar interval between jumps, in nanoseconds.
+    pub mean_inter_arrival_ns: Option<i64>,
+    /// Estimated jump intensity per bar.
+    pub intensity_per_bar: f64,
+    /// Mean positive absolute jump magnitude.
+    pub mean_jump_magnitude: f64,
+    /// Largest observed jump magnitude.
+    pub max_jump_magnitude: f64,
+    /// Tail threshold from the caller supplied quantile.
+    pub tail_threshold: f64,
+}
+
+/// Analyze candle jumps using a caller-supplied threshold.
+///
+/// No distribution is fitted. The report is a reproducible point-process
+/// summary that can be evaluated against future observations.
+#[must_use]
+pub fn jump_process(
+    candles: &[crate::types::Candle],
+    threshold_fraction: f64,
+    tail_quantile: f64,
+) -> Option<JumpProcessReport> {
+    if candles.len() < 10
+        || !threshold_fraction.is_finite()
+        || threshold_fraction <= 0.0
+        || !tail_quantile.is_finite()
+        || !(0.0..1.0).contains(&tail_quantile)
+    {
+        return None;
+    }
+    let mut magnitudes = Vec::new();
+    let mut arrivals = Vec::new();
+    let mut previous: Option<i64> = None;
+    for candle in candles {
+        if candle.open <= 0.0 || !candle.close.is_finite() || !candle.open.is_finite() {
+            continue;
+        }
+        let magnitude = ((candle.close / candle.open).ln()).abs();
+        if magnitude >= threshold_fraction {
+            magnitudes.push(magnitude);
+            if let Some(last) = previous {
+                arrivals.push(candle.open_time.saturating_sub(last).max(0));
+            }
+            previous = Some(candle.open_time);
+        }
+    }
+    if magnitudes.is_empty() {
+        return None;
+    }
+    magnitudes.sort_by(f64::total_cmp);
+    let tail_index =
+        (tail_quantile * (magnitudes.len() - 1) as f64).round() as usize;
+    let tail_threshold = magnitudes[tail_index.min(magnitudes.len() - 1)];
+    let mean_inter_arrival = if arrivals.is_empty() {
+        None
+    } else {
+        Some(arrivals.iter().sum::<i64>() / arrivals.len() as i64)
+    };
+    Some(JumpProcessReport {
+        jump_count: magnitudes.len(),
+        mean_inter_arrival_ns: mean_inter_arrival,
+        intensity_per_bar: magnitudes.len() as f64 / candles.len() as f64,
+        mean_jump_magnitude: magnitudes.iter().sum::<f64>() / magnitudes.len() as f64,
+        max_jump_magnitude: magnitudes[magnitudes.len() - 1],
+        tail_threshold,
+    })
 }
 
 fn variance(values: &[f64]) -> f64 {
@@ -418,6 +600,26 @@ mod tests {
         observations.extend(vec![110.0; 40]);
         let runs = bocpd(&observations, 0.05, 1.0).unwrap();
         assert!(runs.last().copied().unwrap_or(0) < 15, "{runs:?}");
+    }
+
+    #[test]
+    fn permutation_test_is_deterministic_and_reports_significance() {
+        let source: Vec<f64> = (0..80).map(|i| (i % 7) as f64).collect();
+        let target: Vec<f64> = (0..80).map(|i| ((i + 1) % 7) as f64).collect();
+        let first = permutation_transfer_entropy(&source, &target, 4, 20, 42).unwrap();
+        let second = permutation_transfer_entropy(&source, &target, 4, 20, 42).unwrap();
+        assert_eq!(first, second);
+        assert!(first.p_value >= 0.0 && first.p_value <= 1.0);
+        assert!(first.permutations > 0);
+    }
+
+    #[test]
+    fn conditional_mutual_information_is_bounded() {
+        let source: Vec<f64> = (0..80).map(|i| (i % 5) as f64).collect();
+        let target: Vec<f64> = (0..80).map(|i| ((i + 1) % 5) as f64).collect();
+        let condition: Vec<f64> = (0..80).map(|i| (i % 3) as f64).collect();
+        let cmi = conditional_mutual_information(&source, &target, &condition, 4).unwrap();
+        assert!(cmi >= 0.0);
     }
 
     #[test]

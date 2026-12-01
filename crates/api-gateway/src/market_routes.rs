@@ -539,7 +539,9 @@ pub async fn search_symbols(
     }
     results.truncate(limit);
 
-    let indexed = state.symbols.len() + ::market_data::deriv::DERIV_INSTRUMENTS.len();
+    let venue_indexed = state.symbols.len();
+    let static_indexed = ::market_data::deriv::DERIV_INSTRUMENTS.len();
+    let indexed = venue_indexed + static_indexed;
     let fetched_at = state.symbols.fetched_at();
 
     Ok(Json(SearchResponse {
@@ -548,25 +550,35 @@ pub async fn search_symbols(
         indexed,
         fetched_at,
         stale: state.symbols.is_stale(crate::now_ns()),
-        note: index_note(indexed, fetched_at.is_some()),
+        note: index_note(venue_indexed, static_indexed, fetched_at.is_some()),
     }))
 }
 
-/// What to say when the index is empty or never fetched.
+/// What to say when the venue listing is missing or partial.
+///
+/// There are two catalogs now: the fetched crypto listing and Deriv's built-in
+/// instruments. "Nothing to search" is only true when *both* are empty; with a
+/// cold crypto index the search still sees Deriv, so the note must say what the
+/// result is limited to rather than claim there is no catalog at all.
 ///
 /// `None` when there is nothing to explain: a note on every healthy response is
 /// noise, and noise is what makes a real warning invisible.
-fn index_note(indexed: usize, fetched: bool) -> Option<String> {
-    if fetched && indexed > 0 {
+fn index_note(venue_indexed: usize, static_indexed: usize, fetched: bool) -> Option<String> {
+    if fetched && venue_indexed > 0 {
         return None;
     }
-    Some(
-        "the instrument listing has not been fetched from the venue yet, so this \
-         search result is empty because the platform has nothing to search -- not \
-         because the symbol does not exist. Charts still work: asking for a symbol \
-         fetches its history directly."
-            .to_string(),
-    )
+    let scope = if venue_indexed == 0 && static_indexed == 0 {
+        "the platform has nothing to search"
+    } else if venue_indexed == 0 {
+        "this search can only see the built-in instrument catalog"
+    } else {
+        "this search can only see the part of the listing already held"
+    };
+    Some(format!(
+        "the live venue listing has not been fetched yet, so {scope} -- not because \
+         the symbol does not exist. Charts still work: asking for a symbol fetches \
+         its history directly."
+    ))
 }
 
 /// Query parameters for `GET /symbols/{symbol}`.

@@ -723,6 +723,35 @@ mod completeness_gate {
     }
 
     #[test]
+    fn a_setup_band_keeps_a_visible_width_on_a_wide_window() {
+        // A thesis drawn on 5m stores a bar-count width; on a 200-bar window
+        // that span is one pixel. The band must still be readable without the
+        // trader having to zoom in, and must never spill into the price axis.
+        let stage = Stage::ramp(200, 100.0, 0.1);
+        let options = crate::drawing::DrawingOptions::default();
+        let start = stage.ms(199);
+        let points = [(start, 110.0), (start + BAR_NS as f64 / 1_000_000.0, 108.0)];
+        let geometry = crate::draw::Geometry {
+            text: Some("thesis ENTRY"),
+            ..stage.geometry(&points, &options)
+        };
+        let parts = parts(DrawingKind::DemandZone, false, geometry);
+        let rect = parts
+            .iter()
+            .find_map(|part| match part {
+                DrawingPart::Rect { .. } => Some(part),
+                _ => None,
+            })
+            .expect("a setup band is a filled rect");
+        let DrawingPart::Rect { x, w, .. } = rect else {
+            unreachable!()
+        };
+        let plot = stage.frame.plot;
+        assert!(*w >= (plot.w * 0.12).max(72.0), "band collapsed to {w}px");
+        assert!(*x >= plot.x && *x + *w <= plot.x + plot.w, "band left the plot");
+    }
+
+    #[test]
     fn a_rect_is_a_zone_that_carries_its_own_edge_prices_and_a_name() {
         // 20 M5 bars closing 100.00 -> 119.00, so the band 101..103 is traded
         // through: bar 3 (close 103, low 102.75) is the last touch inside the

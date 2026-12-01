@@ -7,7 +7,8 @@
 use analytics_core::hierarchy::Direction;
 use analytics_core::validation::ForwardOutcome;
 use analytics_core::{
-    detect_drift, evaluate_promotion, DriftConfig, OutcomeLog, PredictionRecord, Timeframe,
+    detect_drift, empirical_calibration, evaluate_promotion, CalibrationObservation, DriftConfig,
+    OutcomeLog, PredictionRecord, Timeframe,
 };
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -400,10 +401,20 @@ pub async fn drift_report(
         &DriftConfig::default(),
         query.operator_authorized.unwrap_or(false),
     );
+    let observations: Vec<CalibrationObservation> = rows
+        .iter()
+        .filter(|row| row.realized_return.is_some() && row.realized_direction.is_some())
+        .map(|row| CalibrationObservation {
+            score: row.evidence_strength,
+            outcome: row.hit.unwrap_or(false),
+        })
+        .collect();
+    let calibration = empirical_calibration(&observations, 0.5, 10);
     Ok(Json(json!({
         "drift": drift,
         "promotion": promotion,
         "settled": log.settled().len(),
+        "calibration": calibration,
         "note": "a promotion is a recommendation only: an untouched holdout and risk review remain mandatory"
     })))
 }

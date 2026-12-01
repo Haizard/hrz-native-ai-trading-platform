@@ -1,0 +1,523 @@
+/* =========================================================================
+   Production workstation layer.
+
+   The terminal keeps its dense layout and every JS hook. This file only
+   sharpens hierarchy: quiet chrome, deliberate accents, real empty states and
+   a composed analyst workspace. Loaded after production.css.
+   ========================================================================= */
+
+/* ---- Shell chrome -------------------------------------------------------- */
+
+#topbar {
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--text-1) 4%, transparent);
+}
+
+#topbar .brandWord {
+  font-size: var(--text-base);
+}
+
+.topNav__btn[aria-current="page"] {
+  color: var(--text-1);
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.paletteBtn {
+  height: 30px;
+  border-radius: var(--radius-2);
+  background: var(--bg-panel);
+}
+
+.paletteBtn:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-raised);
+}
+
+#signinToggle.hrz-btn {
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--text-1) 12%, transparent);
+}
+
+#statusbar {
+  background: var(--bg-panel);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+}
+
+.sbSep {
+  color: var(--line-strong);
+}
+
+/* ---- Dashboard ----------------------------------------------------------- */
+
+.dashTitle {
+  font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.035em;
+}
+
+.dashSub {
+  color: var(--text-2);
+}
+
+.dashQuick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-3);
+  background:
+    radial-gradient(520px 140px at 88% 0%, var(--ai-soft), transparent 70%),
+    var(--bg-panel);
+}
+
+.dashQuick__intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dashQuick__badge {
+  color: var(--accent);
+  font: 600 var(--text-2xs)/1 var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+}
+
+.dashQuick__intro strong {
+  color: var(--text-1);
+  font-size: var(--text-md);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.dashQuick__intro > span:last-child {
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+
+.dashQuick__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex: none;
+}
+
+.dashQuick__actions .hrz-btn {
+  height: 32px;
+  border-color: var(--line-strong);
+  border-radius: var(--radius-3);
+  background: var(--bg-canvas);
+}
+
+.dashQuick__actions .hrz-btn:hover {
+  border-color: var(--control-line);
+  background: var(--bg-raised);
+}
+
+.pulseCard {
+  position: relative;
+  gap: var(--space-1);
+  min-height: 124px;
+  padding: var(--space-4);
+  overflow: hidden;
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+}
+
+.pulseCard::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: var(--line-strong);
+}
+
+.pulseCard[data-pulse="market"]::before { background: var(--up); }
+.pulseCard[data-pulse="watchlist"]::before { background: var(--ai); }
+.pulseCard[data-pulse="automation"]::before { background: var(--accent); }
+.pulseCard[data-pulse="plan"]::before { background: var(--text-3); }
+
+.pulseCard__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-bottom: var(--space-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-raised);
+  color: var(--text-2);
+}
+
+.pulseCard[data-pulse="market"] .pulseCard__icon { color: var(--up); }
+.pulseCard[data-pulse="watchlist"] .pulseCard__icon { color: var(--ai); }
+.pulseCard[data-pulse="automation"] .pulseCard__icon { color: var(--accent); }
+
+.pulseCard__title {
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.pulseValue {
+  font-size: 25px;
+  letter-spacing: -0.04em;
+}
+
+.pulseNote {
+  color: var(--text-2);
+}
+
+.dashSectionLabel {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  grid-column: 1 / -1;
+  margin-top: var(--space-2);
+  color: var(--text-3);
+  font: 600 var(--text-2xs)/1 var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+}
+
+.dashSectionLabel i {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--line);
+}
+
+.heatCard {
+  min-height: 300px;
+  overflow: hidden;
+}
+
+/* ---- Charts: rail, toolbar, inspector ----------------------------------- */
+
+#sideWatch {
+  background: var(--bg-panel);
+  border-color: var(--line);
+}
+
+#sideWatch .pane {
+  padding: var(--space-3);
+}
+
+#sideWatch .section,
+#sideWatch .hrz-panel__title {
+  color: var(--text-2);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.tools button[aria-pressed="true"],
+.globalTools button[aria-pressed="true"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.chartPane {
+  overflow: hidden;
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+}
+
+.paneHead {
+  border-bottom-color: var(--line);
+  background: var(--bg-panel);
+}
+
+#inspectorHost {
+  background: var(--bg-panel);
+}
+
+.hrz-tab[aria-selected="true"] {
+  color: var(--text-1);
+  font-weight: 700;
+}
+
+.chatSuggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) 0;
+}
+
+.chatSuggest--hidden {
+  display: none;
+}
+
+.chatSuggest button {
+  padding: 5px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font: 500 var(--text-2xs)/1 var(--font-ui);
+}
+
+.chatSuggest button:hover {
+  border-color: var(--control-line);
+  color: var(--text-1);
+  background: var(--bg-raised);
+}
+
+/* ---- Indicator workspace ------------------------------------------------- */
+
+.wsListView {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  padding: var(--space-3) 0 var(--space-6);
+}
+
+.wsIntro {
+  position: relative;
+  flex: none;
+  overflow: hidden;
+  padding: clamp(24px, 3vw, 38px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-3);
+  background:
+    radial-gradient(680px 240px at 84% -20%, var(--ai-soft), transparent 68%),
+    var(--bg-panel);
+}
+
+.wsIntro__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font: 600 var(--text-2xs)/1 var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+}
+
+.wsIntro__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ai);
+  box-shadow: 0 0 0 4px var(--ai-soft);
+}
+
+.wsIntro h2 {
+  margin: var(--space-3) 0 var(--space-2);
+  color: var(--text-1);
+  font-size: clamp(26px, 2.8vw, 36px);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+  text-transform: none;
+  overflow-wrap: anywhere;
+}
+
+.wsIntro p {
+  max-width: 64ch;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+
+.wsIntro .aiChips {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+
+.wsIntro .aiChip {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font: 500 var(--text-xs)/1 var(--font-ui);
+}
+
+.wsIntro .aiChip:hover {
+  border-color: var(--control-line);
+  color: var(--text-1);
+  background: var(--bg-raised);
+}
+
+.wsIntro .aiChip span {
+  color: var(--accent);
+}
+
+.wsWorkbench {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.8fr) minmax(240px, 0.8fr);
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+
+.wsWorkbench__main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.wsComposerCard,
+.wsChatsCard,
+.wsContext {
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.wsCardTitle {
+  margin: 0 0 var(--space-3);
+  color: var(--text-1);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ws-new {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ws-new input {
+  height: 36px;
+  background: var(--bg-canvas);
+}
+
+.ws-new #wsCreate {
+  height: 36px;
+  border-radius: var(--radius-2);
+  background: var(--text-1);
+  color: var(--bg-canvas);
+  font-weight: 700;
+}
+
+.wsChatsCard__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.wsChatsCard__meta {
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+}
+
+#wsList {
+  display: grid;
+  gap: var(--space-2);
+}
+
+#wsList .ws-item {
+  display: grid;
+  gap: 3px;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+  cursor: pointer;
+}
+
+#wsList .ws-item:hover {
+  border-color: var(--control-line);
+  background: var(--bg-raised);
+}
+
+#wsList .ws-item strong {
+  color: var(--text-1);
+  font-size: var(--text-xs);
+}
+
+#wsList .ws-item .muted {
+  font-size: var(--text-2xs);
+}
+
+.wsContext {
+  align-self: start;
+}
+
+.wsContext__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-xs);
+}
+
+.wsContext__row span {
+  color: var(--text-3);
+}
+
+.wsContext__row strong {
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-weight: 500;
+  text-align: right;
+}
+
+.wsContext__note {
+  display: flex;
+  gap: var(--space-2);
+  margin: var(--space-4) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.wsContext__note [data-icon] {
+  flex: none;
+  color: var(--accent);
+}
+
+.wsContext__link {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+/* ---- Responsive ---------------------------------------------------------- */
+
+@media (max-width: 1100px) {
+  .dashQuick {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .wsWorkbench {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 767px) {
+  .dashQuick {
+    padding: var(--space-3);
+  }
+
+  .dashQuick__actions .hrz-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .wsIntro {
+    padding: var(--space-4);
+  }
+}

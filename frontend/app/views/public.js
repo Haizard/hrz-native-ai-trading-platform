@@ -429,6 +429,22 @@
       table.appendChild(row);
     }
     if (meta) meta.textContent = `Updated ${new Date().toLocaleTimeString()} · ${tickers.length} symbols · Source: Binance`;
+
+    // The snapshot cards above the table read the same feed. Keeping them in
+    // this renderer means the headline numbers and the table never disagree.
+    const snap = el("mktSnapshotGrid");
+    if (snap) {
+      snap.innerHTML = tickers.slice(0, 4).map((t) => {
+        const up = t.price_change_percent >= 0;
+        const symbol = t.symbol.replace("USDT", "");
+        return `<article class="mktSnapshotCard">
+          <div class="mktSnapshotCard__head"><span>${symbol}<em> / USDT</em></span><span class="liveBadge">Live</span></div>
+          <span class="mktSnapshotCard__price">${fmtPrice(t.last_price)}</span>
+          <span class="mktSnapshotCard__change ${up ? "up" : "down"}">${up ? "+" : ""}${t.price_change_percent.toFixed(2)}% · 24h</span>
+          ${sparkline(t, up)}
+        </article>`;
+      }).join("");
+    }
   }
 
   function fetchTickers() {
@@ -537,6 +553,77 @@
     }
   }
 
+  /* ---- Product tour tabs -------------------------------------------------- */
+
+  function wireProductTour() {
+    const tabs = [...document.querySelectorAll("[data-prod-tab]")];
+    if (!tabs.length) return;
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const name = tab.dataset.prodTab;
+        for (const t of tabs) {
+          const on = t === tab;
+          t.classList.toggle("prodTab--active", on);
+          t.setAttribute("aria-selected", String(on));
+        }
+        for (const shot of document.querySelectorAll("[data-prod-shot]")) {
+          shot.hidden = shot.dataset.prodShot !== name;
+          shot.classList.toggle("prodShot--active", !shot.hidden);
+        }
+      });
+    });
+  }
+
+  /* ---- Community library filtering ---------------------------------------- */
+
+  function wireCommunity() {
+    const cards = [...document.querySelectorAll("#commFeed .commCard")];
+    if (!cards.length) return;
+    const search = document.querySelector(".commSearch__input");
+    const cats = [...document.querySelectorAll("[data-comm-cat]")];
+    const count = document.querySelector(".commFeedCount");
+    let active = "featured";
+
+    const categoryOf = (card) => {
+      const label = (card.querySelector(".commCard__cat")?.textContent || "").toLowerCase();
+      if (label.includes("smart")) return "smc";
+      if (label.includes("order")) return "orderflow";
+      if (label.includes("volume")) return "vp";
+      if (label.includes("price")) return "pa";
+      if (label.includes("session")) return "sessions";
+      if (label.includes("fib")) return "fibonacci";
+      return "indicators";
+    };
+
+    const apply = () => {
+      const query = (search?.value || "").trim().toLowerCase();
+      let shown = 0;
+      for (const card of cards) {
+        const inCategory = active === "featured" || categoryOf(card) === active;
+        const matches = !query || (card.textContent || "").toLowerCase().includes(query);
+        card.hidden = !(inCategory && matches);
+        if (!card.hidden) shown += 1;
+      }
+      if (count) {
+        count.innerHTML = `Showing ${shown} of ${cards.length} featured scripts · <button class="pubTextLink--inline" type="button" data-public-auth>sign in to publish</button>`;
+      }
+    };
+
+    for (const button of cats) {
+      button.addEventListener("click", () => {
+        active = button.dataset.commCat || "featured";
+        for (const b of cats) {
+          const on = b === button;
+          b.classList.toggle("commCat--active", on);
+          b.setAttribute("aria-pressed", String(on));
+        }
+        apply();
+      });
+    }
+    search?.addEventListener("input", apply);
+    apply();
+  }
+
   /* ---- Wiring ------------------------------------------------------------- */
 
   function wire() {
@@ -578,6 +665,9 @@
         paintCycle();
       });
     }
+
+    wireProductTour();
+    wireCommunity();
 
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && menuOpen) {

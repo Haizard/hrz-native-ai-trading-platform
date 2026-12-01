@@ -66,9 +66,30 @@ pub fn setup_band(geometry: Geometry<'_>) -> Vec<DrawingPart> {
     let Some((x, y, w, h)) = corners(geometry) else {
         return Vec::new();
     };
-    let mut parts = vec![DrawingPart::Rect { x, y, w, h, filled: true }];
+    let plot = geometry.frame.plot;
+    // A setup is anchored at the bar that was current when it was accepted.
+    // Its stored width is a number of bars on the *decision* timeframe, so on
+    // a wider chart window it collapses to a sliver the trader never sees
+    // until they zoom in. Give the band a minimum footprint in pixels while
+    // keeping its left edge on that bar, and never let it bleed into the price
+    // axis. Zooming in still shows the full time span.
+    let left = x.max(plot.x);
+    let min_w = (plot.w * 0.12).max(72.0);
+    let right = (x + w).max(left + min_w).min(plot.x + plot.w);
+    let width = right - left;
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let mut parts = vec![DrawingPart::Rect { x: left, y, w: width, h, filled: true }];
     if let Some(label) = geometry.text {
-        parts.push(DrawingPart::Text { x: x + 6.0, y: y - 6.0, text: label.to_string() });
+        // Monospace 10px is ~6px per glyph. Pull the name back inside the band
+        // when the band ends at the right edge, so a setup near "now" is not
+        // cut off by the canvas.
+        let label_w = label.chars().count() as f64 * 6.0;
+        let tx = (left + 6.0)
+            .min(right - label_w - 4.0)
+            .max(plot.x + 2.0);
+        parts.push(DrawingPart::Text { x: tx, y: y - 6.0, text: label.to_string() });
     }
     parts
 }

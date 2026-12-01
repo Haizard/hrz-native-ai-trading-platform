@@ -135,7 +135,9 @@ function paintAiHero() {
   if (!value) { greeting.textContent = "Welcome"; return; }
   try {
     const payload = JSON.parse(atob(value.split(".")[1] || ""));
-    const email = payload.sub || payload.email || "";
+    // The claim this UI wants is the human-readable email; `sub` is a UUID
+    // and reads like an error code in a greeting.
+    const email = payload.email || payload.sub || "";
     const name = email.includes("@") ? email.split("@")[0] : email;
     greeting.textContent = name ? `Welcome back, ${name}` : "Welcome back";
   } catch {
@@ -5699,6 +5701,9 @@ function createChartPane(root, hooks = {}) {
   function select(id) {
     if (selectedDrawing === id) return;
     selectedDrawing = id;
+    // Delete is only live with a selection, and this is the one place the
+    // selection changes from the chart itself.
+    if (typeof refreshGlobalTools === "function" && globalTools.built) refreshGlobalTools();
     scheduleRender();
   }
 
@@ -5731,8 +5736,14 @@ function createChartPane(root, hooks = {}) {
       const base = trigger.dataset.groupLabel;
       if (!base) continue;
       const pressed = groupPressedLabel(trigger.dataset.group);
-      trigger.textContent = pressed ? `${base} · ${pressed}` : base;
-      trigger.title = pressed ? `${base}: ${pressed} is armed` : trigger.title;
+      const label = pressed ? `${base} · ${pressed}` : base;
+      // Only the word changes. Replacing the whole trigger would drop the
+      // icon we put beside it and leave a text button on an icon-only bar.
+      const word = trigger.querySelector(".toolLabel");
+      if (word) word.textContent = label;
+      else trigger.textContent = label;
+      trigger.title = label;
+      trigger.setAttribute("aria-label", label);
     }
   }
 
@@ -5801,6 +5812,13 @@ function createChartPane(root, hooks = {}) {
     const controls = [
       ...toolbar.querySelectorAll("button[data-magnet], button[data-ai-layer], button[data-zones-only], button[data-undo], button[data-redo], .deleteDrawing, .clearDrawings"),
     ];
+    // These controls are state, not tools, but they share the icon-only bar.
+    for (const control of controls) {
+      const selector = Object.keys(CONTROL_ICONS).find((key) => control.matches(key));
+      if (selector) {
+        labelledToolButton(control, CONTROL_ICONS[selector], control.textContent.trim());
+      }
+    }
 
     // One flyout per group, in the engine's order. The trigger carries the
     // group's label; the flyout is a plain list of buttons, so the harness's
@@ -5823,7 +5841,7 @@ function createChartPane(root, hooks = {}) {
     // not an object the engine draws -- so it stays the first, hand-written one.
     const cursor = document.createElement("button");
     cursor.dataset.tool = "cursor";
-    cursor.textContent = "Cursor";
+    labelledToolButton(cursor, "mouse-pointer-2", "Cursor");
     cursor.title = "Select a drawing, move its anchors, or pan the chart";
     cursor.setAttribute("aria-pressed", String(tool === "cursor"));
     frag.appendChild(cursor);
@@ -5833,8 +5851,11 @@ function createChartPane(root, hooks = {}) {
       wrap.className = "toolGroup";
       const trigger = document.createElement("button");
       trigger.className = "toolGroupTrigger";
-      trigger.textContent = group.label;
-      trigger.title = group.tools.map((t) => t.label).join(", ");
+      labelledToolButton(trigger, TOOL_GROUP_ICONS[group.name] || "chart", group.label);
+      // The flyout carries the family's tools; a collapsed 28px trigger only
+      // needs the family's name. A list of twelve tools made the tooltip wider
+      // than the chart itself.
+      trigger.title = group.label;
       // What `refreshGroupTriggers` needs to relabel the trigger later: which
       // group it opens, and what its resting word is.
       trigger.dataset.group = group.name;
@@ -5847,7 +5868,7 @@ function createChartPane(root, hooks = {}) {
       for (const entry of group.tools) {
         const button = document.createElement("button");
         button.dataset.tool = entry.kind;
-        button.textContent = entry.label;
+        labelledToolButton(button, TOOL_ICONS[entry.kind] || TOOL_GROUP_ICONS[group.name] || "chart", entry.label);
         button.title = entry.title || entry.label;
         button.setAttribute("aria-pressed", String(tool === entry.kind));
         flyout.appendChild(button);
@@ -8282,6 +8303,12 @@ function createChartPane(root, hooks = {}) {
     canUndo: () => undoStack.length > 0,
     canRedo: () => redoStack.length > 0,
     deleteSelected,
+    /// Whether a drawing is selected -- the rail's Delete button is only live
+    /// while this is true, so a click can never mean "nothing happened".
+    selectedDrawing: () => selectedDrawing,
+    /// The rail's "Clear all" reaches the pane's own handler, so the two-click
+    /// confirmation and the toast stay in one place.
+    clearAll: clearDrawings,
     /// Undo/redo for the page's Ctrl+Z / Ctrl+Y routing. Takes the direction
     /// as a string because the router has no reason to hold two references.
     history(direction) {
@@ -8984,6 +9011,11 @@ function paintChartSummary(pane) {
 /// still has to be labelled with its own series.
 function notifyPane(pane) {
   paintChartSummary(pane || activePane);
+  // The rail's controls read the active pane's state, and selection is one of
+  // those states: picking a drawing, placing one, or deleting it has to light
+  // Delete up or put it away. Every selection change already asks the pane to
+  // notify, so one refresh here covers all of them.
+  if (typeof refreshGlobalTools === "function" && globalTools.built) refreshGlobalTools();
   document.dispatchEvent(new CustomEvent("hrz:pane", { detail: { pane: activePane } }));
 }
 
@@ -9041,7 +9073,7 @@ const TOOL_GROUP_ICONS = {
   channels: "align-horizontal-justify-center",
   pitchforks: "git-branch",
   shapes: "shapes",
-  fibonacci: "layers",
+  fibonacci: "pencil-ruler",
   gann: "grid",
   patterns: "diamond",
   elliott: "activity",
@@ -9060,6 +9092,118 @@ function railIcon(name) {
   span.setAttribute("aria-hidden", "true");
   span.textContent = name.slice(0, 1).toUpperCase();
   return span;
+}
+
+/// The pane toolbar is icon-only, but the flyout still needs to say what each
+/// glyph draws. A tool the engine adds later falls back to its group's sign,
+/// which is honest: it reads as a member of that family rather than a random
+/// square. The words stay in the DOM as a visually hidden span, so the label
+/// is still selectable, searchable and available to assistive technology.
+const TOOL_ICONS = {
+  cursor: "mouse-pointer-2",
+  trendline: "trending-up",
+  ray: "move-up-right",
+  extended: "move-horizontal",
+  hline: "minus",
+  hray: "move-right",
+  vline: "move-vertical",
+  crossline: "crosshair",
+  infoline: "info",
+  regression: "activity",
+  arrow: "arrow-up-right",
+  arrow_mark_up: "arrow-up-right",
+  arrow_mark_down: "arrow-down-right",
+  angle: "trending-up",
+  rect: "square",
+  demand_zone: "rectangle-horizontal",
+  supply_zone: "rectangle-horizontal",
+  take_profit_zone: "target",
+  arc: "circle",
+  circle: "circle",
+  triangle: "triangle",
+  rotated_rect: "square",
+  ellipse: "circle",
+  polyline: "pen-line",
+  curve: "pen-line",
+  double_curve: "waves",
+  brush: "brush",
+  highlighter: "highlighter",
+  fib: "pencil-ruler",
+  fib_extension: "pencil-ruler",
+  trend_fib_extension: "pencil-ruler",
+  trend_fib_time: "pencil-ruler",
+  fib_time_zone: "calendar-days",
+  fib_channel: "pencil-ruler",
+  fib_fan: "pencil-ruler",
+  pitchfan: "pencil-ruler",
+  fib_arcs: "pencil-ruler",
+  fib_circles: "circle",
+  fib_spiral: "pencil-ruler",
+  fib_wedge: "pencil-ruler",
+  gann_box: "grid",
+  gann_fan: "grid",
+  gann_square: "grid",
+  gann_square_fixed: "grid",
+  xabcd: "diamond",
+  abcd_pattern: "diamond",
+  cypher: "diamond",
+  head_shoulders: "activity",
+  three_drives: "activity",
+  triangle_pattern: "triangle",
+  elliott_impulse: "activity",
+  elliott_correction: "activity",
+  elliott_triangle: "triangle",
+  elliott_double_combo: "activity",
+  elliott_triple_combo: "activity",
+  cyclic_lines: "repeat",
+  time_cycles: "calendar-days",
+  sine_line: "waves",
+  price_range: "ruler",
+  date_range: "calendar-days",
+  forecast: "trending-up",
+  fixed_range_vp: "layers",
+  anchored_vp: "layers",
+  anchored_vwap: "activity",
+  measure: "ruler",
+  dateprice_range: "ruler",
+  channel: "align-horizontal-justify-center",
+  disjoint_channel: "align-horizontal-justify-center",
+  flat_top_bottom: "align-horizontal-justify-center",
+  pitchfork: "git-branch",
+  schiff_pitchfork: "git-branch",
+  modified_schiff_pitchfork: "git-branch",
+  inside_pitchfork: "git-branch",
+  position_long: "arrow-up-right",
+  position_short: "arrow-down-right",
+  text_note: "type",
+  sticky_note: "sticky-note",
+  callout: "info",
+  price_label: "tag",
+  flag_mark: "flag",
+  icon_mark: "star",
+};
+
+const CONTROL_ICONS = {
+  "button[data-magnet]": "magnet",
+  "button[data-ai-layer]": "sparkles",
+  "button[data-zones-only]": "layers",
+  "button[data-profile-anchor]": "panel-left",
+  "button[data-undo]": "undo-2",
+  "button[data-redo]": "redo-2",
+  ".deleteDrawing": "trash",
+  ".clearDrawings": "x-circle",
+};
+
+/// Icon followed by a real word. The word is hidden by CSS in the collapsed
+/// bar and shown again in the flyout and the right-click menu, so there is one
+/// button per tool and no text-only fallback to keep in step.
+function labelledToolButton(button, iconName, label, labelClass = "toolLabel") {
+  const word = document.createElement("span");
+  word.className = labelClass;
+  word.textContent = label;
+  button.replaceChildren(railIcon(iconName || "chart"), word);
+  if (!button.getAttribute("aria-label")) button.setAttribute("aria-label", label);
+  return button;
 }
 
 const globalTools = {
@@ -9119,7 +9263,7 @@ const globalTools = {
       for (const entry of group.tools) {
         const button = document.createElement("button");
         button.dataset.tool = entry.kind;
-        button.textContent = entry.label;
+        labelledToolButton(button, TOOL_ICONS[entry.kind] || TOOL_GROUP_ICONS[group.name] || "chart", entry.label);
         button.title = entry.title || entry.label;
         flyout.appendChild(button);
       }
@@ -9172,6 +9316,31 @@ const globalTools = {
       frag.appendChild(button);
     }
 
+    // The destructive pair. They live at the foot of the rail, after their own
+    // hairline, because the rail is now the *only* drawing surface: without
+    // them the two controls that exist on the pane row would have no home at
+    // all, and a selected drawing could not be removed from the toolbar.
+    // "Delete" is one click (it only ever removes the selection); "Clear all"
+    // keeps the pane's two-click confirmation, which is a property of the
+    // pane's handler, not of the button that reaches it.
+    const tailSep = document.createElement("span");
+    tailSep.className = "railSep";
+    tailSep.setAttribute("aria-hidden", "true");
+    frag.appendChild(tailSep);
+    const destructive = [
+      ["data-rail-delete", "Delete the selected drawing", "trash-2"],
+      ["data-rail-clear", "Delete every drawing on this symbol — click twice to confirm", "eraser"],
+    ];
+    for (const [attr, title, iconName] of destructive) {
+      const button = document.createElement("button");
+      button.className = "railDanger";
+      button.setAttribute(attr, "");
+      button.appendChild(railIcon(iconName));
+      button.setAttribute("aria-label", title);
+      button.title = title;
+      frag.appendChild(button);
+    }
+
     node.replaceChildren(frag);
     // One delegated listener for the whole row, at the row: buttons are
     // generated, so binding each would be a rebuild away from drifting.
@@ -9203,6 +9372,10 @@ const globalTools = {
         activePane.history("undo");
       } else if (button.hasAttribute("data-redo")) {
         activePane.history("redo");
+      } else if (button.hasAttribute("data-rail-delete")) {
+        activePane.deleteSelected();
+      } else if (button.hasAttribute("data-rail-clear")) {
+        activePane.clearAll();
       }
     });
     this.built = true;
@@ -9385,6 +9558,11 @@ function refreshGlobalTools() {
   if (undo) undo.disabled = !activePane.canUndo();
   const redo = node.querySelector("[data-redo]");
   if (redo) redo.disabled = !activePane.canRedo();
+  // Delete removes the *selection*, so it is dead until there is one. The pane
+  // row had the same rule; leaving it enabled here would offer a click that
+  // does nothing.
+  const railDelete = node.querySelector("[data-rail-delete]");
+  if (railDelete) railDelete.disabled = !activePane.selectedDrawing();
 }
 
 // ---------------------------------------------------------------------------
@@ -14449,7 +14627,7 @@ function renderWatchlist() {
   el("wlCount").textContent = watchlistSearch
     ? `${rows.length} of ${watchlistSearch.indexed} listed symbols`
     : `${rows.length} instrument${rows.length === 1 ? "" : "s"}` +
-      (watchlistUniverse.length ? " · whole venue" : "");
+      (watchlistUniverse.length ? " · venue" : "");
   // "Prices 2s ago" -- the age is the honest part. A watchlist whose clock
   // stopped showing an age has silently stopped ticking, and the number going
   // stale is how that is discovered.
@@ -14470,7 +14648,10 @@ function renderWatchlist() {
     star.type = "button";
     star.className = "star";
     star.setAttribute("aria-pressed", String(favoriteSet.has(row.symbol)));
-    star.textContent = favoriteSet.has(row.symbol) ? "★" : "☆";
+    // A real glyph, styled by `aria-pressed` below, so the rail reads the same
+    // as every other icon control instead of mixing in two Unicode star chars.
+    if (window.HRZUI && HRZUI.icon) star.appendChild(HRZUI.icon("star", { size: 14 }));
+    else star.textContent = favoriteSet.has(row.symbol) ? "★" : "☆";
     star.title = favoriteSet.has(row.symbol) ? "remove from favorites" : "add to favorites";
     // Not a click on the row: charting and favoriting are different intents
     // about the same row, so one must not trigger the other.
@@ -19028,15 +19209,22 @@ function renderCodeFiles() {
   if (!wsRevisions.length) {
     host.innerHTML = `<p class="empty">No revisions yet.</p>`;
     const editor = el("wsCodeEditor");
-    if (editor) editor.hidden = true;
+    if (editor) {
+      editor.hidden = true;
+      editor.classList.remove("pineEditor--active");
+    }
     return;
   }
   const activeId = (wsWorkspaces.find((w) => w.id === wsActiveId) || {}).active_revision_id;
-  host.innerHTML = wsRevisions.map((r) => `
-    <div class="row" style="padding:2px 0;border-bottom:1px solid var(--line)">
-      <button type="button" class="ws-code-file" data-revision="${r.id}" title="Open in the Pine Editor">${escapeHtml(r.summary || "indicator")}</button>
-      <span class="muted" style="font-size:11px">rev #${r.revision_number}${r.id === activeId ? " · active" : ""}</span>
-    </div>`).join("");
+  const currentId = wsCodeFile ? wsCodeFile.revisionId : null;
+  host.innerHTML = wsRevisions.map((r) => {
+    const isActive = currentId ? r.id === currentId : r.id === activeId;
+    return `
+    <button type="button" class="pineFile${isActive ? " active" : ""}" data-revision="${r.id}" title="Open in the Pine Editor">
+      <span class="pineFile__name">${escapeHtml(r.summary || "indicator")}</span>
+      <span class="pineFile__rev">rev #${r.revision_number}${r.id === activeId ? " · active" : ""}</span>
+    </button>`;
+  }).join("");
 }
 
 /// Open one revision's source in the Pine Editor dock.
@@ -19077,6 +19265,7 @@ function paintCodeEditor(readOnlyView) {
   const title = el("wsCodeTitle");
   const msg = el("wsCodeMsg");
   if (!editor || !source || !title) return;
+  editor.classList.add("pineEditor--active");
   editor.hidden = false;
   title.textContent = wsCodeFile.fresh ? "new file (unsaved)" : wsCodeFile.name;
   source.value = wsCodeFile.source;
@@ -19157,7 +19346,7 @@ function wireCodePanel() {
   const files = el("wsCodeFiles");
   if (files && !files.dataset.wired) {
     files.addEventListener("click", (e) => {
-      const file = e.target.closest(".ws-code-file");
+      const file = e.target.closest(".pineFile");
       if (file && file.dataset.revision && wsActiveId) openCodeFile(wsActiveId, file.dataset.revision);
     });
     files.dataset.wired = "1";
@@ -19183,7 +19372,7 @@ function wireCodePanel() {
     edit.onclick = () => paintCodeEditor(false);
     edit.dataset.wired = "1";
   }
-  const fresh = el("wsCodeNew");
+  const fresh = el("wsCodeNew") || el("wsCodeAdd");
   if (fresh && !fresh.dataset.wired) {
     fresh.onclick = newCodeFile;
     fresh.dataset.wired = "1";

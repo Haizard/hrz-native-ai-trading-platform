@@ -1,0 +1,318 @@
+/* =========================================================================
+   LuxAlgo-inspired skin for HRZ.
+
+   This file is deliberately additive. The architecture stays vanilla JS +
+   Rust/WASM; every colour still comes from tokens.css, and no behaviour or
+   markup is changed. The reference design contributes:
+
+     - near-black canvas with paper-white, tight-tracked headings
+     - white pill primary actions, quiet outlined secondary actions
+     - hairline borders, rounded 12px product cards
+     - large numeric proof points instead of decorative copy
+     - a cyan signal accent reserved for the AI analyst
+
+   Loaded last so it wins over the older marketing stylesheets.
+   ========================================================================= */
+
+/* ---- Header -------------------------------------------------------------- */
+
+#topbar {
+  background: var(--bg-canvas);
+  border-bottom-color: var(--line);
+}
+
+.brandMark {
+  width: 16px;
+  height: 16px;
+  border-radius: 0;
+  background: linear-gradient(140deg, var(--text-1), var(--text-3));
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+
+.brandWord {
+  font-size: var(--text-md);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.publicNav a {
+  border-radius: 999px;
+  font-weight: 500;
+}
+
+.publicNav a[aria-current="page"] {
+  color: var(--text-1);
+  background: var(--bg-raised);
+}
+
+#signinToggle.hrz-btn {
+  height: 30px;
+  padding: 0 15px;
+  border-color: transparent;
+  border-radius: 999px;
+  background: var(--text-1);
+  color: var(--bg-canvas);
+  font-weight: 700;
+}
+
+#signinToggle.hrz-btn:hover {
+  background: var(--text-2);
+}
+
+#themeToggle.hrz-btn {
+  border-radius: 999px;
+  color: var(--text-2);
+}
+
+/* ---- Public site frame --------------------------------------------------- */
+
+.publicSite {
+  background:
+    radial-gradient(900px 440px at 88% -12%, var(--ai-soft), transparent 68%),
+    var(--bg-canvas);
+}
+
+[data-theme="light"] .publicSite {
+  background: var(--bg-canvas);
+}
+
+.pubGrad {
+  background: linear-gradient(100deg, var(--text-1), var(--text-1));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.pubEyebrow {
+  border-color: var(--line);
+  background: var(--bg-panel);
+}
+
+.pubKicker {
+  color: var(--accent);
+  letter-spacing: 0.14em;
+}
+
+/* ---- Hero --------------------------------------------------------------- */
+
+.hero {
+  padding-top: clamp(56px, 7vw, 104px);
+  padding-bottom: clamp(48px, 6vw, 80px);
+}
+
+.heroCopy h1 {
+  font-size: clamp(42px, 4.8vw, 68px);
+  font-weight: 700;
+  line-height: 1.02;
+  letter-spacing: -0.05em;
+}
+
+.heroCopy .pubLede {
+  max-width: 56ch;
+  font-size: var(--text-md);
+  line-height: 1.6;
+}
+
+.heroCta {
+  margin-top: var(--space-7);
+}
+
+.pubBtn,
+.pubBtn--lg {
+  border-radius: 999px;
+}
+
+.pubBtn--lg {
+  min-height: 46px;
+  padding: 0 var(--space-7);
+  font-weight: 700;
+}
+
+.heroCta .pubBtn--primary,
+.pubBtn--primary {
+  border-color: var(--text-1);
+  background: var(--text-1);
+  color: var(--bg-canvas);
+  font-weight: 700;
+}
+
+.heroCta .pubBtn--primary:hover,
+.pubBtn--primary:hover {
+  border-color: var(--text-2);
+  background: var(--text-2);
+  filter: none;
+}
+
+.heroCta .pubBtn:not(.pubBtn--primary) {
+  border-color: var(--line-strong);
+  background: transparent;
+  color: var(--text-1);
+}
+
+.heroCta .pubBtn:not(.pubBtn--primary):hover {
+  border-color: var(--control-line);
+  background: var(--bg-raised);
+}
+
+.heroCta__fine {
+  color: var(--text-3);
+}
+
+.heroProof {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+  margin-top: var(--space-7);
+  padding-top: var(--space-5);
+  border-top-color: var(--line);
+}
+
+.heroProof div {
+  position: relative;
+  padding-left: var(--space-4);
+}
+
+.heroProof div + div::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  width: 1px;
+  background: var(--line);
+}
+
+.heroProof strong {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+
+.heroProof span {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+}
+
+/* ---- Product mock ------------------------------------------------------- */
+
+.heroGlow {
+  background:
+    radial-gradient(58% 58% at 70% 18%, var(--ai-soft), transparent 72%),
+    radial-gradient(50% 50% at 24% 78%, var(--accent-soft), transparent 72%);
+  filter: blur(34px);
+}
+
+.mock,
+.mock:hover {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  box-shadow: var(--shadow-2);
+  transform: none;
+}
+
+/* ---- Marketing sections ------------------------------------------------- */
+
+.pubSectionHead h2 {
+  color: var(--text-1);
+  font-size: clamp(32px, 4vw, 52px);
+  font-weight: 700;
+  line-height: 1.04;
+  letter-spacing: -0.04em;
+}
+
+.pubFeatureRow {
+  border-top: 1px solid var(--line);
+}
+
+.featureCard,
+.teaseCard,
+.marketBlock {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.featureCard:hover,
+.teaseCard:hover {
+  border-color: var(--line-strong);
+}
+
+.teaseCard--featured {
+  border-color: var(--accent-line);
+}
+
+.teaseCard__price {
+  color: var(--text-1);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+
+/* ---- Workstation chrome ------------------------------------------------- */
+
+body {
+  font-family: var(--font-ui);
+}
+
+.hrz-seg {
+  border-radius: 999px;
+}
+
+.hrz-seg__item[aria-pressed="true"] {
+  border-radius: 999px;
+  background: var(--text-1);
+  color: var(--bg-canvas);
+}
+
+.hrz-tab[aria-selected="true"]::after {
+  background: var(--text-1);
+}
+
+.hrz-btn--primary,
+button.primary {
+  border-color: var(--text-1);
+  background: var(--text-1);
+  color: var(--bg-canvas);
+}
+
+.hrz-btn--primary:hover,
+button.primary:hover {
+  background: var(--text-2);
+  color: var(--bg-canvas);
+}
+
+.hrz-panel,
+.profileCard {
+  background: var(--bg-panel);
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+}
+
+.topNav__btn[aria-current="page"] {
+  color: var(--text-1);
+}
+
+.topNav__btn[aria-expanded="true"],
+.topNav__btn[aria-current="page"] {
+  background: var(--bg-raised);
+}
+
+/* ---- Narrow screens ----------------------------------------------------- */
+
+@media (max-width: 900px) {
+  .heroCopy h1 {
+    font-size: clamp(38px, 9vw, 58px);
+  }
+
+  .heroProof {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+
+  .heroProof div {
+    padding-left: var(--space-2);
+  }
+
+  .heroProof strong {
+    font-size: 20px;
+  }
+}

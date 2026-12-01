@@ -1,0 +1,521 @@
+/* =========================================================================
+   Production page layer.
+
+   Builds on the LuxAlgo-inspired token skin with the information density of
+   a real trading product: tabbed product tours, live market cards, a plan
+   comparison matrix and a working library feed. Loaded last.
+   ========================================================================= */
+
+/* ---- Page framing -------------------------------------------------------- */
+
+.pageHero {
+  padding-top: clamp(64px, 7vw, 112px);
+  padding-bottom: clamp(40px, 5vw, 68px);
+}
+
+.pageHero h1 {
+  font-size: clamp(40px, 5vw, 68px);
+  font-weight: 700;
+  line-height: 1.03;
+  letter-spacing: -0.045em;
+}
+
+.pageHero .pubLede {
+  max-width: 62ch;
+  font-size: var(--text-md);
+  line-height: 1.6;
+}
+
+.pubSection {
+  padding-top: clamp(56px, 6vw, 88px);
+  padding-bottom: clamp(56px, 6vw, 88px);
+}
+
+.pubSectionHead--row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-6);
+  max-width: none;
+}
+
+.pubSectionHead--row > div:first-child {
+  max-width: 680px;
+}
+
+.pubSectionHead--row h2 {
+  font-size: clamp(28px, 3vw, 40px);
+}
+
+/* ---- Tabbed product tour ------------------------------------------------- */
+
+.prodTabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  flex: none;
+}
+
+.prodTab {
+  height: 30px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font: 600 var(--text-xs)/1 var(--font-ui);
+}
+
+.prodTab:hover {
+  color: var(--text-1);
+  background: transparent;
+}
+
+.prodTab--active {
+  background: var(--text-1);
+  color: var(--bg-canvas);
+}
+
+.prodTab--active:hover {
+  background: var(--text-1);
+  color: var(--bg-canvas);
+}
+
+.prodStage {
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-2);
+}
+
+.prodShot {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+
+.prodShot[hidden] {
+  display: none;
+}
+
+.prodShot img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  object-position: top left;
+  border-bottom: 1px solid var(--line);
+}
+
+.prodShot figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+
+.prodShot figcaption strong {
+  color: var(--text-1);
+  font-size: var(--text-sm);
+}
+
+.prodStats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.prodStats div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-4) var(--space-5) 0 0;
+}
+
+.prodStats div + div {
+  padding-left: var(--space-5);
+  border-left: 1px solid var(--line);
+}
+
+.prodStats strong {
+  color: var(--text-1);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+.prodStats span {
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+/* ---- Split product hero (features page) ---------------------------------- */
+
+.prodSplit {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  align-items: center;
+  gap: clamp(32px, 5vw, 72px);
+  width: min(1200px, 100% - 2 * var(--space-6));
+  margin: 0 auto;
+  padding-bottom: clamp(48px, 5vw, 72px);
+}
+
+.prodSplit__copy h2 {
+  margin: 0 0 var(--space-4);
+  font-size: clamp(32px, 3.6vw, 50px);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.04em;
+}
+
+.prodSplit__lede {
+  max-width: 52ch;
+  color: var(--text-2);
+  font-size: var(--text-md);
+  line-height: 1.6;
+}
+
+.prodSplit__stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  margin: var(--space-6) 0;
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.prodSplit__stats div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prodSplit__stats strong {
+  color: var(--text-1);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+
+.prodSplit__stats span {
+  color: var(--text-3);
+  font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.prodSplit__media {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-2);
+}
+
+.prodSplit__media img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  object-position: top left;
+}
+
+.prodSplit__caption {
+  position: absolute;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-overlay);
+  color: var(--text-2);
+  font: 500 var(--text-2xs)/1 var(--font-ui);
+}
+
+/* ---- Live market snapshot (markets page) --------------------------------- */
+
+.mktSnapshot {
+  width: min(1200px, 100% - 2 * var(--space-6));
+  margin: 0 auto;
+}
+
+.mktSnapshotGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.mktSnapshotCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 132px;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.mktSnapshotCard__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font: 600 var(--text-xs)/1 var(--font-ui);
+}
+
+.mktSnapshotCard__head em {
+  color: var(--text-3);
+  font-style: normal;
+  font-weight: 400;
+}
+
+.liveBadge {
+  padding: 3px 7px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: 600 10px/1 var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.mktSnapshotCard__price {
+  color: var(--text-1);
+  font: 700 22px/1.1 var(--font-mono);
+  letter-spacing: -0.03em;
+}
+
+.mktSnapshotCard__change {
+  font: 600 var(--text-xs)/1 var(--font-mono);
+}
+
+.mktSnapshotCard .sparkSvg {
+  align-self: flex-end;
+  margin-top: auto;
+}
+
+.mktSnapshotCard--skeleton span {
+  display: block;
+  height: 12px;
+  border-radius: 4px;
+  background: var(--bg-raised);
+}
+
+.mktSnapshotCard--skeleton span:nth-child(2) {
+  width: 60%;
+  height: 20px;
+}
+
+.mktSnapshotCard--skeleton span:nth-child(3) {
+  width: 40%;
+}
+
+/* ---- Pricing: continuous card wall + comparison matrix ------------------- */
+
+.priceGrid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0;
+  overflow: hidden;
+  padding-top: 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-3);
+}
+
+.priceCard {
+  position: relative;
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.priceCard:last-child {
+  border-right: 0;
+}
+
+.priceCard--featured {
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-panel));
+}
+
+.planCompareWrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-3);
+}
+
+.planCompare {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font: var(--text-xs)/1.4 var(--font-ui);
+}
+
+.planCompare th,
+.planCompare td {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.planCompare thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-raised);
+  color: var(--text-1);
+  font-weight: 700;
+}
+
+.planCompare tbody th {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.planCompare td {
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.planCompare tbody tr:last-child th,
+.planCompare tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* ---- Community: real filtering and denser cards -------------------------- */
+
+.commSearch {
+  max-width: 680px;
+}
+
+.commSearch__input {
+  background: var(--bg-canvas);
+}
+
+.commCard[hidden] {
+  display: none;
+}
+
+.commFeed {
+  gap: var(--space-4);
+}
+
+.commCard {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.commCard:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-2);
+}
+
+.commCat {
+  border-radius: 999px;
+}
+
+/* ---- Docs and final CTA -------------------------------------------------- */
+
+.docGrid {
+  gap: var(--space-4);
+}
+
+.docCard {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.faq details {
+  border-color: var(--line);
+  border-radius: var(--radius-3);
+  background: var(--bg-panel);
+}
+
+.pubFinal {
+  border-top: 1px solid var(--line);
+}
+
+.pubFooter {
+  border-top: 1px solid var(--line);
+}
+
+/* ---- Responsive ---------------------------------------------------------- */
+
+@media (max-width: 1100px) {
+  .priceGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .priceCard {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .priceCard:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .mktSnapshotGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .prodSplit,
+  .pubSectionHead--row {
+    grid-template-columns: 1fr;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .prodStats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-4) 0;
+  }
+
+  .prodStats div:nth-child(3) {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .prodTabs {
+    align-self: flex-start;
+  }
+}
+
+@media (max-width: 620px) {
+  .priceGrid,
+  .mktSnapshotGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .priceCard {
+    border-right: 0;
+  }
+
+  .prodTabs {
+    width: 100%;
+  }
+
+  .prodTab {
+    flex: 1 1 0;
+    padding: 0 var(--space-2);
+  }
+}

@@ -475,7 +475,14 @@ async fn an_empty_index_says_it_has_not_looked_rather_than_that_nothing_exists()
     // The query is echoed, so a client can drop a stale answer.
     assert_eq!(body["query"], "ETH", "{body}");
 
-    assert_eq!(body["indexed"], 0, "{body}");
+    // The crypto listing was never fetched, but Deriv's built-in catalog is
+    // always searchable. "Indexed" counts both; only the *fetched* half is
+    // empty here.
+    assert_eq!(
+        body["indexed"],
+        market_data::deriv::DERIV_INSTRUMENTS.len(),
+        "{body}"
+    );
     assert!(
         body["fetched_at"].is_null(),
         "an index that was never fetched must not claim a fetch time: {body}"

@@ -16,35 +16,37 @@
 
 /* The one file with colour literals. Everything else uses these names. */
 :root {
-  --bg-canvas: #0a0d12;
-  --bg-panel: #0f141b;
-  --bg-raised: #141b24;
-  --bg-overlay: #1a222d;
-  --line: #1b2430;
-  --line-strong: #2a3644;
-  --control-line: #5c6b7c;
-  --text-1: #e9edf3;
-  --text-2: #aeb8c6;
-  --text-3: #7c8898;
-  --accent: #22d3ee;
-  --accent-ink: #04222b;
-  --accent-soft: rgba(34, 211, 238, 0.12);
-  --accent-line: rgba(34, 211, 238, 0.35);
-  --focus: #22d3ee;
-  --ai: #a78bfa;
-  --ai-ink: #1b1030;
-  --ai-soft: rgba(167, 139, 250, 0.12);
-  --up: #16c784;
-  --down: #ea3943;
-  --warn: #f5a524;
-  --up-fill: #16c784;
-  --down-fill: #ea3943;
-  --up-soft: rgba(22, 199, 132, 0.12);
-  --down-soft: rgba(234, 57, 67, 0.12);
-  --warn-soft: rgba(245, 165, 36, 0.12);
-  --shadow-1: 0 2px 8px rgba(4, 8, 12, 0.28);
-  --shadow-2: 0 8px 24px rgba(4, 8, 12, 0.35);
-  --scrim: rgba(3, 7, 12, 0.6);
+  /* LuxAlgo-inspired neutral scale: near-black surfaces, paper-white type,
+     one amber flare accent and a cyan signal for the AI analyst. */
+  --bg-canvas: #070809;
+  --bg-panel: #0f1012;
+  --bg-raised: #16181b;
+  --bg-overlay: #1d2024;
+  --line: #222428;
+  --line-strong: #34373d;
+  --control-line: #757b84;
+  --text-1: #ededed;
+  --text-2: #a0a0a0;
+  --text-3: #7d7d7d;
+  --accent: #ffc060;
+  --accent-ink: #171006;
+  --accent-soft: rgba(255, 192, 96, 0.12);
+  --accent-line: rgba(255, 192, 96, 0.38);
+  --focus: #ffc060;
+  --ai: #00e5ff;
+  --ai-ink: #052024;
+  --ai-soft: rgba(0, 229, 255, 0.12);
+  --up: #0fbf8f;
+  --down: #f23645;
+  --warn: #ff8a1a;
+  --up-fill: #089981;
+  --down-fill: #f23645;
+  --up-soft: rgba(15, 191, 143, 0.12);
+  --down-soft: rgba(242, 54, 69, 0.12);
+  --warn-soft: rgba(255, 138, 26, 0.12);
+  --shadow-1: 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-2: 0 12px 32px rgba(0, 0, 0, 0.55);
+  --scrim: rgba(0, 0, 0, 0.72);
 
   --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -68,8 +70,8 @@
   --page-pad: var(--space-6);
 
   --radius-1: 4px;
-  --radius-2: 6px;
-  --radius-3: 10px;
+  --radius-2: 8px;
+  --radius-3: 12px;
   --dur-1: 120ms;
   --dur-2: 180ms;
   --dur-3: 240ms;

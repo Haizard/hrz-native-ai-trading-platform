@@ -28,12 +28,18 @@
 <link rel="stylesheet" href="/assets/styles/account.css">
 <link rel="stylesheet" href="/assets/styles/public.css">
 <link rel="stylesheet" href="/assets/styles/responsive.css">
+<link rel="stylesheet" href="/assets/styles/luxalgo-theme.css">
+<link rel="stylesheet" href="/assets/styles/production.css">
+<link rel="stylesheet" href="/assets/styles/workspace.css">
+<link rel="stylesheet" href="/assets/styles/chart.css">
 <link rel="preload" as="font" type="font/woff2" href="/assets/fonts/inter-var.woff2" crossorigin>
 <link rel="preload" as="font" type="font/woff2" href="/assets/fonts/jetbrains-mono-var.woff2" crossorigin>
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
 <script src="/assets/ui/theme.js"></script>
 </head>
 <body>
+
+<div id="globalTooltip" aria-hidden="true"></div>
 
 <a class="skipLink" href="#mainView">Skip to content</a>
 <p id="chartAnnounce" class="sr-only" role="status" aria-live="polite"></p>
@@ -371,6 +377,42 @@
           <span class="ct--pa">Breaker Block</span>
         </div>
       </div>
+
+      <!-- Product tour: real workstation captures, tabbed like a product demo -->
+      <section class="pubSection prodTour" aria-labelledby="prodTourTitle">
+        <header class="pubSectionHead pubSectionHead--row">
+          <div>
+            <p class="pubKicker">Inside the desk</p>
+            <h2 id="prodTourTitle">One workspace. Every decision.</h2>
+            <p>Switch between the chart, the desk and the analyst without leaving the page.</p>
+          </div>
+          <div class="prodTabs" role="tablist" aria-label="Product tour">
+            <button class="prodTab prodTab--active" type="button" role="tab" aria-selected="true" data-prod-tab="charts">Charts</button>
+            <button class="prodTab" type="button" role="tab" aria-selected="false" data-prod-tab="dashboard">Dashboard</button>
+            <button class="prodTab" type="button" role="tab" aria-selected="false" data-prod-tab="studio">Analyst</button>
+          </div>
+        </header>
+        <div class="prodStage">
+          <figure class="prodShot prodShot--active" data-prod-shot="charts">
+            <img src="/assets/product/charts.png" alt="HRZ chart workstation showing candles, footprint and the AI analyst" loading="lazy" />
+            <figcaption><strong>Charts</strong><span>Live candles, footprint, VWAP and the analyst in one pane.</span></figcaption>
+          </figure>
+          <figure class="prodShot" data-prod-shot="dashboard" hidden>
+            <img src="/assets/product/dashboard.png" alt="HRZ dashboard with market cards, watchlist and automation status" loading="lazy" />
+            <figcaption><strong>Dashboard</strong><span>Markets, watchlists and automation on one screen.</span></figcaption>
+          </figure>
+          <figure class="prodShot" data-prod-shot="studio" hidden>
+            <img src="/assets/product/workspace.png" alt="HRZ indicator workspace with the analyst chat" loading="lazy" />
+            <figcaption><strong>Analyst</strong><span>Ask for an indicator, a backtest or a setup in plain language.</span></figcaption>
+          </figure>
+        </div>
+        <div class="prodStats" aria-label="Platform figures">
+          <div><strong>16</strong><span>charts per tab</span></div>
+          <div><strong>90+</strong><span>concept overlays</span></div>
+          <div><strong>6</strong><span>order-flow modes</span></div>
+          <div><strong>1</strong><span>shared Rust core</span></div>
+        </div>
+      </section>
 
       <section class="pubSection" aria-labelledby="pubFeaturesTitle">
         <header class="pubSectionHead">
@@ -753,6 +795,27 @@
           <span class="phc phc--of"  style="--delay:0.6s">Delta</span>
         </div>
       </header>
+
+      <section class="prodSplit" aria-labelledby="featPipelineTitle">
+        <div class="prodSplit__copy">
+          <p class="pubKicker">One pipeline</p>
+          <h2 id="featPipelineTitle">Read. Reason. Test.<br />Then execute.</h2>
+          <p class="prodSplit__lede">
+            The chart, the analyst and the bot read the same structured output from one Rust core.
+            There is no second calculation, no copied indicator, no unexplained number.
+          </p>
+          <div class="prodSplit__stats">
+            <div><strong>1</strong><span>analytics core</span></div>
+            <div><strong>3</strong><span>ways to author</span></div>
+            <div><strong>4</strong><span>execution targets</span></div>
+          </div>
+          <a class="pubTextLink" href="#/pricing">Compare the plans <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="prodSplit__media">
+          <img src="/assets/product/charts.png" alt="HRZ workstation showing a live chart, order-flow strip and analyst panel" loading="lazy" />
+          <span class="prodSplit__caption">The desk in one view</span>
+        </div>
+      </section>
 
       <!-- ============================================================
            1. ORDER-FLOW CHARTING
@@ -1433,6 +1496,16 @@
         </div>
       </header>
 
+      <!-- Live snapshot cards, filled from the same /tickers feed as the table -->
+      <section class="mktSnapshot" aria-label="Live market snapshot">
+        <div class="mktSnapshotGrid" id="mktSnapshotGrid" aria-live="polite">
+          <article class="mktSnapshotCard mktSnapshotCard--skeleton"><span></span><span></span><span></span></article>
+          <article class="mktSnapshotCard mktSnapshotCard--skeleton"><span></span><span></span><span></span></article>
+          <article class="mktSnapshotCard mktSnapshotCard--skeleton"><span></span><span></span><span></span></article>
+          <article class="mktSnapshotCard mktSnapshotCard--skeleton"><span></span><span></span><span></span></article>
+        </div>
+      </section>
+
       <!-- Category tabs + live overview table -->
       <section class="pubSection mktOverviewSection" aria-labelledby="mktOverviewTitle">
         <header class="pubSectionHead pubSectionHead--row">
@@ -1666,6 +1739,31 @@
         </article>
       </div>
 
+      <section class="pubSection planCompareSection" aria-labelledby="planCompareTitle">
+        <header class="pubSectionHead">
+          <p class="pubKicker">Compare plans</p>
+          <h2 id="planCompareTitle">Every limit, side by side.</h2>
+          <p>The numbers below are the same ones the gateway enforces — not marketing approximations.</p>
+        </header>
+        <div class="planCompareWrap">
+          <table class="planCompare">
+            <thead>
+              <tr><th scope="col">Included</th><th scope="col">Free</th><th scope="col">Core</th><th scope="col">Pro</th><th scope="col">Elite</th><th scope="col">Desk</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Charts per layout</th><td>4</td><td>16</td><td>50</td><td>100</td><td>100</td></tr>
+              <tr><th scope="row">Saved layouts</th><td>3</td><td>25</td><td>100</td><td>Unlimited</td><td>Unlimited</td></tr>
+              <tr><th scope="row">AI credits / month</th><td>25</td><td>250</td><td>1,200</td><td>2,500</td><td>5,000</td></tr>
+              <tr><th scope="row">Backtests / month</th><td>5</td><td>50</td><td>300</td><td>Unlimited</td><td>Unlimited</td></tr>
+              <tr><th scope="row">Price history</th><td>31 days</td><td>1 year</td><td>3 years</td><td>Unlimited</td><td>Unlimited</td></tr>
+              <tr><th scope="row">Order flow</th><td>Preview</td><td>Live</td><td>Advanced</td><td>Advanced</td><td>Advanced</td></tr>
+              <tr><th scope="row">Live bots</th><td>—</td><td>—</td><td>1</td><td>3</td><td>5</td></tr>
+              <tr><th scope="row">Broker keys</th><td>Sealed</td><td>Sealed</td><td>Sealed</td><td>Sealed</td><td>Sealed</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="pubSection pubSection--alt" aria-labelledby="priceIncludedTitle">
         <header class="pubSectionHead">
           <h2 id="priceIncludedTitle">Every plan includes</h2>
@@ -1755,13 +1853,13 @@
           Every script in this library passed the platform validator before it was listed.
           Install a revision — you own the fork. Publish yours when you are ready.
         </p>
-        <!-- Search bar (cosmetic on public page — real search is inside the workstation) -->
+        <!-- Search filters the curated feed on this page; publishing still needs an account. -->
         <div class="commSearch" role="search" aria-label="Search community indicators">
           <span class="commSearch__icon" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="6.5" cy="6.5" r="5" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           </span>
-          <input class="commSearch__input" type="search" placeholder="Search indicators, tags, or authors…" aria-label="Search indicators" readonly />
-          <button class="commSearch__cta pubBtn pubBtn--sm pubBtn--primary" type="button" data-public-auth>Sign in to search</button>
+          <input class="commSearch__input" type="search" placeholder="Search indicators, tags, or authors…" aria-label="Search indicators" />
+          <button class="commSearch__cta pubBtn pubBtn--sm pubBtn--primary" type="button" data-public-auth>Sign in to publish</button>
         </div>
         <!-- Stat bar -->
         <div class="commHeroStats" aria-label="Library statistics">
@@ -2826,6 +2924,20 @@
           </div>
         </header>
 
+        <!-- Quick actions turn a fresh, empty account into a usable desk. -->
+        <div class="dashQuick" aria-label="Quick actions">
+          <div class="dashQuick__intro">
+            <span class="dashQuick__badge">Workspace</span>
+            <strong>Start where the market is.</strong>
+            <span>Open a chart, ask the analyst, or browse the concept library.</span>
+          </div>
+          <div class="dashQuick__actions">
+            <a class="hrz-btn hrz-btn--secondary" href="#/charts"><span data-icon="chart" aria-hidden="true"></span> Open charts</a>
+            <a class="hrz-btn hrz-btn--secondary" href="#/indicator-workspace"><span data-icon="sparkles" aria-hidden="true"></span> Ask the analyst</a>
+            <button class="hrz-btn hrz-btn--secondary" type="button" data-open-panel="concepts"><span data-icon="layers" aria-hidden="true"></span> Browse concepts</button>
+          </div>
+        </div>
+
         <!--
           Four questions, four cards, four sources. Each body is painted whole
           from one fetch, so a card that fails can say so in place without the
@@ -2834,23 +2946,28 @@
         -->
         <div class="pulseRow" id="pulseRow">
           <article class="pulseCard" data-pulse="market" aria-labelledby="pulseMarketTitle">
+            <span class="pulseCard__icon" data-icon="chart" data-icon-size="16" aria-hidden="true"></span>
             <h2 class="pulseCard__title" id="pulseMarketTitle">Market</h2>
             <div class="pulseCard__body" id="pulseMarket"><p class="pulseNote">Loading&hellip;</p></div>
           </article>
           <article class="pulseCard" data-pulse="watchlist" aria-labelledby="pulseWatchTitle">
+            <span class="pulseCard__icon" data-icon="eye" data-icon-size="16" aria-hidden="true"></span>
             <h2 class="pulseCard__title" id="pulseWatchTitle">Watchlist</h2>
             <div class="pulseCard__body" id="pulseWatch"><p class="pulseNote">Loading&hellip;</p></div>
           </article>
           <article class="pulseCard" data-pulse="automation" aria-labelledby="pulseAutoTitle">
+            <span class="pulseCard__icon" data-icon="bots" data-icon-size="16" aria-hidden="true"></span>
             <h2 class="pulseCard__title" id="pulseAutoTitle">Automation</h2>
             <div class="pulseCard__body" id="pulseAuto"><p class="pulseNote">Loading&hellip;</p></div>
           </article>
           <article class="pulseCard" data-pulse="plan" aria-labelledby="pulsePlanTitle">
+            <span class="pulseCard__icon" data-icon="layers" data-icon-size="16" aria-hidden="true"></span>
             <h2 class="pulseCard__title" id="pulsePlanTitle">Plan</h2>
             <div class="pulseCard__body" id="pulsePlan"><p class="pulseNote">Loading&hellip;</p></div>
           </article>
         </div>
 
+        <div class="dashSectionLabel"><span>Workspace</span><i></i></div>
         <div class="dashGrid">
           <section class="hrz-panel marketsCard" aria-labelledby="marketsTitle">
             <header class="hrz-panel__head">
@@ -2910,6 +3027,7 @@
             </div>
           </aside>
 
+          <div class="dashSectionLabel dashSectionLabel--full"><span>Overview</span><i></i></div>
           <section class="hrz-panel heatCard" aria-labelledby="heatTitle">
             <header class="hrz-panel__head">
               <h2 class="hrz-panel__title" id="heatTitle">Heatmap</h2>
@@ -2953,23 +3071,24 @@
        The sliver sits at the screen's left edge (off-screen when the rail is
        out), so a removed list is one click from returning. -->
   <section id="sideWatch" aria-label="Watchlist">
-    <button type="button" class="railHide" id="railHide" title="Hide the watchlist rail"><span data-icon="close"></span></button>
     <div class="pane" id="pane-watchlist" hidden>
       <div class="row wlSearch">
         <span class="wlSearch__icon" data-icon="search" aria-hidden="true"></span>
         <input id="wlSearch" class="hrz-input" aria-label="Search every venue symbol"
                placeholder="Search every symbol (e.g. SOL, PEPE)" />
         <button id="wlClear" class="hrz-btn hrz-btn--ghost hrz-btn--sm hrz-btn--icon"
-                type="button" hidden title="Back to the full list" aria-label="Clear the search">×</button>
+                type="button" hidden title="Back to the full list" aria-label="Clear the search"><span data-icon="close" aria-hidden="true"></span></button>
       </div>
       <div id="wlTags" class="wlTags" hidden></div>
       <div class="row wlHead">
         <span id="wlCount" class="muted"></span>
         <span id="wlSource" class="muted"></span>
+        <button type="button" class="railHide" id="railHide" title="Hide the watchlist rail"
+                aria-label="Hide the watchlist rail"><span data-icon="panel-left" aria-hidden="true"></span></button>
       </div>
       <div id="wlRows"></div>
       <p class="empty" id="wlEmpty" hidden></p>
-      <h2 style="margin-top:12px">Auto setups</h2>
+      <h2 class="wlSectionTitle">Auto setups</h2>
       <p class="muted">Deterministic pending entries from your watchlist, refreshed every minute.</p>
       <div id="autoSetups"></div>
     </div>
@@ -3185,16 +3304,16 @@
         -->
         <div class="layerSettings" hidden></div>
         <span class="paneBtns">
-          <button class="zoomOut" title="Zoom out (show more candles)">−</button>
-          <button class="zoomIn" title="Zoom in (fewer candles, more detail)">+</button>
-          <button class="minBtn" title="Collapse this chart to its title bar">▾</button>
-          <button class="expBtn" title="Expand this chart over the others">⤢</button>
+          <button class="zoomOut" title="Zoom out (show more candles)"><span data-icon="minus" aria-hidden="true"></span></button>
+          <button class="zoomIn" title="Zoom in (fewer candles, more detail)"><span data-icon="plus" aria-hidden="true"></span></button>
+          <button class="minBtn" title="Collapse this chart to its title bar"><span data-icon="chevron-down" aria-hidden="true"></span></button>
+          <button class="expBtn" title="Expand this chart over the others"><span data-icon="maximize" aria-hidden="true"></span></button>
           <!--
             Shown only when there is more than one pane. Closing the last chart is
             refused rather than leaving an empty page with no way back, and the honest
             way to refuse it is to not draw the button.
           -->
-          <button class="close" title="Close this chart" hidden>×</button>
+          <button class="close" title="Close this chart" hidden><span data-icon="close" aria-hidden="true"></span></button>
         </span>
       </div>
 
@@ -3508,27 +3627,41 @@
           <p class="empty" id="consoleEmpty">Nothing logged yet.</p>
         </div>
         <div class="dockPanel ws-code-panel" id="dockCode" hidden>
-          <div class="dockSectionHead ws-code-head">
-            <h2>Pine Editor</h2>
-            <span class="muted" id="wsCodeWorkspaceName">Select an indicator workspace to view its source.</span>
+          <div class="pineHead">
+            <div class="pineHead__left">
+              <span class="pineHead__icon" data-icon="code-2" aria-hidden="true"></span>
+              <strong>Pine Editor</strong>
+              <span class="pineHead__meta" id="wsCodeWorkspaceName">Select an indicator workspace to view its source.</span>
+            </div>
+            <div class="pineHead__actions">
+              <button type="button" id="wsCodeAdd" class="hrz-btn hrz-btn--ghost hrz-btn--sm" title="Start a new empty script">
+                <span data-icon="plus" aria-hidden="true"></span>
+                <span>Add new</span>
+              </button>
+              <button type="button" id="wsCodeCopy" class="hrz-btn hrz-btn--ghost hrz-btn--sm" title="Copy the file's contents">
+                <span data-icon="copy" aria-hidden="true"></span>
+                <span>Copy</span>
+              </button>
+              <button type="button" id="wsCodeEdit" class="hrz-btn hrz-btn--ghost hrz-btn--sm" title="Edit a copy of this file">
+                <span data-icon="pencil" aria-hidden="true"></span>
+                <span>Edit</span>
+              </button>
+              <button type="button" id="wsCodeSave" class="hrz-btn hrz-btn--secondary hrz-btn--sm" title="Validate the source and store it as a new revision">
+                <span data-icon="play" aria-hidden="true"></span>
+                <span>Compile</span>
+              </button>
+            </div>
           </div>
           <div class="ws-code-layout">
-            <div id="wsCodeFiles"><p class="empty">No revisions yet.</p></div>
-            <div id="wsCodeEditor" hidden>
-              <div class="row ws-code-toolbar">
-                <strong id="wsCodeTitle" class="muted"></strong>
-                <span class="spacer"></span>
-                <button type="button" id="wsCodeCopy" title="Copy the file's contents">Copy</button>
-                <button type="button" id="wsCodeEdit" title="Edit a copy of this file">Edit</button>
-                <button type="button" id="wsCodeNew" title="Start a new empty document">New file</button>
-              </div>
-              <textarea id="wsCodeSource" spellcheck="false"></textarea>
-              <div class="row ws-code-footer">
-                <span id="wsCodeMsg" class="muted"></span>
-                <span class="spacer"></span>
-                <button type="button" id="wsCodeSave" class="primary" title="Validate the source and store it as a new revision">Save as new revision</button>
-              </div>
+            <div id="wsCodeFiles" class="pineFiles"><p class="empty">No revisions yet.</p></div>
+            <div id="wsCodeEditor" class="pineEditor" hidden>
+              <div class="pineEditor__gutter" aria-hidden="true">1</div>
+              <textarea id="wsCodeSource" class="pineEditor__area" spellcheck="false" placeholder="// Start writing pine-lite here…"></textarea>
             </div>
+          </div>
+          <div class="pineFoot">
+            <span id="wsCodeTitle" class="pineFoot__file">—</span>
+            <span id="wsCodeMsg" class="pineFoot__status muted"></span>
           </div>
         </div>
       </div>
@@ -3615,6 +3748,11 @@
     </div>
   </div>
   <div class="chat-stream" id="chatStream"></div>
+  <div class="chatSuggest" aria-label="Suggested prompts">
+    <button type="button" data-chat-suggest="What is the current market structure on this chart?">Market structure</button>
+    <button type="button" data-chat-suggest="Explain the largest footprint imbalance in this view.">Footprint imbalance</button>
+    <button type="button" data-chat-suggest="Where is the nearest liquidity pool and what would invalidate it?">Nearest liquidity</button>
+  </div>
   <div class="chat-compose">
     <div id="chatChips" class="chat-chips" hidden></div>
     <textarea id="chatInput" rows="2" placeholder="Ask anything — analyze this chart, build an indicator, scan the market, create a strategy…"></textarea>
@@ -3948,33 +4086,67 @@
     </div>
 
     <div class="pane" id="pane-indicator" hidden>
-      <div id="wsListView">
-        <div class="aiHero">
+      <div id="wsListView" class="wsListView">
+        <section class="wsIntro">
+          <div class="wsIntro__eyebrow"><span class="wsIntro__dot" aria-hidden="true"></span> AI analyst workspace</div>
           <h2 id="aiGreeting">Welcome back</h2>
+          <p>Ask for an indicator, a strategy or a chart read. Every answer is checked against the same Rust engine the chart uses.</p>
           <div class="aiChips">
             <button type="button" class="aiChip" data-ai-chip="Generate a volatility indicator from my attached chart and mark breakouts">
-              ✨ Generate From Chart
+              <span aria-hidden="true">✦</span> Generate from chart
             </button>
             <button type="button" class="aiChip" data-ai-chip="Brainstorm indicator ideas that fit a ranging market and rank them by edge">
-              ◈ Brainstorm Ideas
+              <span aria-hidden="true">◈</span> Brainstorm ideas
+            </button>
+            <button type="button" class="aiChip" data-ai-chip="Explain the current footprint imbalance and what would invalidate it">
+              <span aria-hidden="true">⌁</span> Read order flow
+            </button>
+            <button type="button" class="aiChip" data-ai-chip="Draft a liquidity sweep strategy and backtest it on BTCUSDT 5m">
+              <span aria-hidden="true">↗</span> Draft + backtest
             </button>
           </div>
-        </div>
-        <div class="ws-new">
-          <input id="wsName" placeholder="Name this chat, e.g. “SMT divergence”" />
-          <div class="row" style="margin-bottom:0">
-            <select id="wsTimeframe" title="Timeframe the indicator runs on">
-              <option value="1m">1m</option>
-              <option value="5m" selected>5m</option>
-              <option value="15m">15m</option>
-              <option value="1h">1h</option>
-              <option value="4h">4h</option>
-            </select>
-            <button id="wsCreate" class="primary">＋ New chat</button>
+        </section>
+
+        <div class="wsWorkbench">
+          <div class="wsWorkbench__main">
+            <section class="wsComposerCard" aria-labelledby="wsComposerTitle">
+              <h3 id="wsComposerTitle" class="wsCardTitle">New conversation</h3>
+              <div class="ws-new">
+                <input id="wsName" placeholder="Name this chat, e.g. “SMT divergence”" />
+                <div class="row" style="margin-bottom:0">
+                  <select id="wsTimeframe" title="Timeframe the indicator runs on">
+                    <option value="1m">1m</option>
+                    <option value="5m" selected>5m</option>
+                    <option value="15m">15m</option>
+                    <option value="1h">1h</option>
+                    <option value="4h">4h</option>
+                  </select>
+                  <button id="wsCreate" class="primary">＋ New chat</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="wsChatsCard" aria-labelledby="wsChatsTitle">
+              <header class="wsChatsCard__head">
+                <h3 id="wsChatsTitle" class="wsCardTitle">Your chats</h3>
+                <span class="wsChatsCard__meta">Saved locally to your account</span>
+              </header>
+              <div id="wsList"><p class="empty">No chats yet — create one above to start.</p></div>
+            </section>
           </div>
+
+          <aside class="wsContext" aria-label="Analyst context">
+            <h3 class="wsCardTitle">Context</h3>
+            <div class="wsContext__row"><span>Active market</span><strong>BTCUSDT</strong></div>
+            <div class="wsContext__row"><span>Timeframe</span><strong id="wsContextTf">5m</strong></div>
+            <div class="wsContext__row"><span>Engine</span><strong>Rust / shared core</strong></div>
+            <div class="wsContext__note">
+              <span data-icon="lock" data-icon-size="14" aria-hidden="true"></span>
+              The analyst selects tools; it never computes market numbers itself.
+            </div>
+            <a class="wsContext__link" href="#/features">How the analyst works <span aria-hidden="true">→</span></a>
+          </aside>
         </div>
-        <h3 class="section">Your chats</h3>
-        <div id="wsList"><p class="empty">No chats yet — create one above to start.</p></div>
       </div>
 
       <!-- One open conversation -->
@@ -4647,5 +4819,6 @@
 <script src="/assets/concept_shapes.js"></script>
 <script src="builder.js"></script>
 <script src="app.js"></script>
+<script src="/assets/ui/workspace_polish.js"></script>
 </body>
 </html>
