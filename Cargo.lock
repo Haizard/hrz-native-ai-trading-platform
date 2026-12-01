@@ -300,6 +300,7 @@ name = "auto-thesis"
 version = "0.1.0"
 dependencies = [
  "analytics-core",
+ "market-data",
  "serde",
  "serde_json",
 ]

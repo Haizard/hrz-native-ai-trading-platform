@@ -6,9 +6,11 @@
 //! expired. The gateway owns persistence and scheduling; this crate owns the
 //! arithmetic and the lifecycle rules.
 
+use analytics_core::events::{detect_events, EventConfig};
 use analytics_core::multiscale::MultiTimeframeObservation;
 use analytics_core::opportunity_scanner::{scan_instrument, InstrumentProfile};
 use analytics_core::types::{Candle, Timeframe};
+use market_data::concepts::concept_evidence_lines;
 use serde::{Deserialize, Serialize};
 
 /// Lifecycle of an automatically generated setup.
@@ -125,6 +127,23 @@ impl Default for AutoThesisConfig {
     }
 }
 
+/// Concept Registry evidence for the same bars the scanner read.
+///
+/// Kept separate from setup selection so a detector can never quietly change
+/// the geometry or turn a pending setup into an immediate entry. The lines are
+/// the same `[concept v..] direction level -- status` strings the agent cites.
+#[must_use]
+fn concept_evidence(symbol: &str, series: &[(Timeframe, Vec<Candle>)]) -> Vec<String> {
+    let mut evidence = Vec::new();
+    for (timeframe, bars) in series {
+        let events = detect_events(bars, symbol, &EventConfig::default());
+        for line in concept_evidence_lines(events.iter(), 4) {
+            evidence.push(format!("{timeframe}: {line}"));
+        }
+    }
+    evidence
+}
+
 /// Generate a pending setup from completed candles across a timeframe ladder.
 ///
 /// `series` is keyed by timeframe and must contain the finest frame. When the
@@ -158,6 +177,15 @@ pub fn generate_setup(
         return None;
     }
     let setup = verdict.setup?;
+
+    // Concept Registry detections ride the deterministic setup as evidence as
+    // well. They are facts about the same bars, formatted by the same helper
+    // the LLM theses cite, so an auto setup and an AI thesis never disagree
+    // about what a BOS or an FVG was. They inform the reason list; they do not
+    // override the scanner's geometry or turn a pending setup into an entry.
+    let mut evidence = verdict.reasons;
+    evidence.extend(concept_evidence(symbol, series));
+
     let expires = observed_at_ns.saturating_add(
         config.wait_minutes.clamp(1, 1440).saturating_mul(60_000_000_000),
     );
@@ -172,7 +200,7 @@ pub fn generate_setup(
         target_low: setup.targets.first().copied().unwrap_or(setup.entry_high),
         target_high: setup.targets.last().copied().unwrap_or(setup.entry_high),
         confidence: verdict.ranking_score,
-        evidence: verdict.reasons,
+        evidence,
         generated_at_ns: observed_at_ns,
         expires_at_ns: expires,
         status: AutoSetupStatus::Pending,
@@ -236,6 +264,50 @@ mod tests {
         let mut other = generate_setup("BTCUSDT", &series(), 30 * 60 * 60_000_000_000, &AutoThesisConfig::default()).unwrap();
         other.observe_price((other.stop_high + other.entry_low) / 2.0, other.expires_at_ns + 1);
         assert_eq!(other.status, AutoSetupStatus::Expired);
+    }
+
+    #[test]
+    fn concept_detections_are_evidence_on_a_deterministic_setup() {
+        // The auto engine has no LLM, so concept evidence has to be attached
+        // here rather than prompted for. A bullish gap on the finest frame
+        // must show up in the setup's reason list with the registry's id.
+        let mut ladder = series();
+        let (_, bars) = ladder.last_mut().expect("finest frame");
+        let n = bars.len();
+        let nanos = Timeframe::M5.nanos();
+        bars[n - 3] = Candle {
+            open_time: (n - 3) as i64 * nanos,
+            open: 98.0,
+            high: 100.0,
+            low: 98.0,
+            close: 99.0,
+            ..bars[n - 3].clone()
+        };
+        bars[n - 2] = Candle {
+            open_time: (n - 2) as i64 * nanos,
+            open: 99.0,
+            high: 110.0,
+            low: 99.0,
+            close: 105.0,
+            ..bars[n - 2].clone()
+        };
+        bars[n - 1] = Candle {
+            open_time: (n - 1) as i64 * nanos,
+            open: 105.0,
+            high: 109.0,
+            low: 102.0,
+            close: 106.0,
+            ..bars[n - 1].clone()
+        };
+        let evidence = concept_evidence("BTCUSDT", &ladder);
+        // The registry wraps this detector under its SMC concept; what must
+        // survive is the citable level, not the internal event name.
+        assert!(
+            evidence
+                .iter()
+                .any(|line| line.contains("[smc.") && line.contains("zone 100..102")),
+            "concept evidence missing from {evidence:?}"
+        );
     }
 
     #[test]

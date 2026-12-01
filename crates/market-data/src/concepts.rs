@@ -2630,6 +2630,67 @@ pub fn as_concept_event(event: &MarketEvent) -> Option<ConceptEvent> {
     as_concept_event_for(event, concept)
 }
 
+/// One registry event as a line an agent can cite verbatim.
+///
+/// Levels, never prose: a thesis that says "bullish BOS at 108,250" is
+/// grounded because the number came from the detector, not from the model.
+/// Every consumer of concept evidence -- `/agent/ask`, the chat socket, and
+/// the deterministic auto-thesis -- uses this formatter so the same event
+/// reads the same everywhere.
+#[must_use]
+pub fn concept_event_line(event: &ConceptEvent) -> String {
+    let dir = match event.direction {
+        Direction::Bullish => "bullish",
+        Direction::Bearish => "bearish",
+        Direction::Neutral => "neutral",
+    };
+    let level = event
+        .price_level
+        .map(|p| format!(" at {p}"))
+        .unwrap_or_default();
+    let zone = match (event.zone_low, event.zone_high) {
+        (Some(lo), Some(hi)) => format!(" (zone {lo}..{hi})"),
+        _ => String::new(),
+    };
+    format!(
+        "[{} v{}] {} {}{} {} -- {}",
+        event.concept_id,
+        event.concept_version,
+        dir,
+        event.concept_id.split('.').nth(1).unwrap_or(&event.concept_id),
+        level,
+        zone,
+        match event.status {
+            ConceptStatus::Forming => "forming",
+            ConceptStatus::Confirmed => "confirmed",
+            ConceptStatus::Invalidated => "invalidated",
+            ConceptStatus::Expired => "expired",
+        }
+    )
+}
+
+/// Registry events as citable evidence lines, newest first and capped.
+///
+/// `events` is expected oldest-first (the watcher lane's order); the reverse
+/// puts the freshest detections ahead of the stale ones, which is the order a
+/// thesis should read them in.
+#[must_use]
+pub fn concept_evidence_lines<'a>(
+    events: impl IntoIterator<Item = &'a MarketEvent>,
+    limit: usize,
+) -> Vec<String> {
+    let mut mapped: Vec<ConceptEvent> = events
+        .into_iter()
+        .filter_map(as_concept_event)
+        .collect();
+    mapped.reverse();
+    mapped
+        .into_iter()
+        .take(limit)
+        .map(|event| concept_event_line(&event))
+        .collect()
+}
+
 /// Wrap an event using an explicitly resolved concept version.
 #[must_use]
 pub fn as_concept_event_for(
@@ -2701,6 +2762,34 @@ pub fn as_concept_event_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_lines_carry_the_detector_version_and_its_levels() {
+        let event = MarketEvent {
+            kind: EventKind::FvgCreated,
+            symbol: "BTCUSDT".into(),
+            timeframe: analytics_core::types::Timeframe::M5,
+            bar_time: 1_700_000_000_000_000_000,
+            close: 106.0,
+            price: 101.0,
+            side: Some(Side::Buy),
+            zone_low: Some(100.0),
+            zone_high: Some(102.0),
+            magnitude: None,
+            geometry: None,
+            formed_at: None,
+        };
+        let line = concept_event_line(&as_concept_event(&event).expect("a registered concept"));
+        assert!(line.starts_with("[smc.fvg v"), "got {line}");
+        assert!(line.contains("bullish"), "got {line}");
+        assert!(line.contains("at 101"), "got {line}");
+        assert!(line.contains("zone 100..102"), "got {line}");
+        assert!(line.contains("forming"), "got {line}");
+
+        let lines = concept_evidence_lines([event].iter(), 12);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], line);
+    }
 
     #[test]
     fn the_registry_is_integrity_checked() {

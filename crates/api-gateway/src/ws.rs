@@ -776,6 +776,14 @@ where
         });
     }
     ask = ask.with_concept_states(request.concept_states.clone());
+    // The chat socket is the transport the workstation actually uses, so it
+    // must carry the same Concept Registry evidence as `POST /agent/ask`.
+    // Without this the model saw trader-edited states but not the detections
+    // the watcher had just recorded -- the BOS/FVG levels a thesis cites.
+    let concept_lines = crate::agent_routes::recent_concept_evidence(&state, &request.symbol);
+    if !concept_lines.is_empty() {
+        ask = ask.with_concept_evidence(concept_lines);
+    }
     if request.indicator_context.len() > 4
         || request.indicator_context.iter().any(|item| {
             item.id != "market_structure.broker_convexity"

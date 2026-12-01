@@ -3580,13 +3580,17 @@ async fn try_draw(
 
 /// Whether this run actually used one of the new Core Analytics evidence tools.
 fn used_core_evidence(trace: &[ToolTrace]) -> bool {
-    const TOOLS: [&str; 6] = [
+    const TOOLS: [&str; 7] = [
         "analyze_multiscale",
         "reverse_engineer_market",
         "analyze_markov_hierarchy",
         "fit_hierarchical_hmm",
         "unify_opportunities",
         "kronos_forecast",
+        // Indicator concepts are core evidence too: `analyze_concepts_multiscale`
+        // runs in the prelude on every thesis, and its cross-frame agreement is
+        // something a check must be able to cite without a special case.
+        "analyze_concepts_multiscale",
     ];
     trace.iter().any(|entry| TOOLS.contains(&entry.tool.as_str()))
 }
@@ -5118,6 +5122,58 @@ use async_trait::async_trait;
             "the narrative must say what happened: {}",
             answer.thesis.narrative
         );
+    }
+
+    #[tokio::test]
+    async fn concept_registry_evidence_reaches_the_model_prompt() {
+        // The gateway builds citable SMC lines from the watcher lane. This
+        // guards the other half: the orchestrator must place them ahead of
+        // the question, not just carry them on AskRequest and drop them.
+        let source = Fixture::new();
+        let prose = LlmResponse {
+            message: Message {
+                role: crate::llm_client::Role::Assistant,
+                content: vec![ContentBlock::Text("Noted.".into())],
+            },
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        };
+        let llm = Arc::new(ScriptedClient::new(vec![prose; 8]));
+        let agent = Agent::new(
+            llm.clone(),
+            SkillLibrary::new(),
+            AgentConfig::default(),
+        );
+        let line = "[smc.bos v1] bullish bos at 123.45 -- confirmed";
+        let request = AskRequest::new("BTCUSDT", "what do you see?")
+            .with_concept_evidence(vec![line.to_string()]);
+        agent
+            .ask(&request, &source)
+            .await
+            .expect("the ending synthesizes an answer");
+
+        let reached = llm.requests().first().is_some_and(|request| {
+            request.messages.iter().any(|message| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text(text) => text.contains(line),
+                    _ => false,
+                })
+            })
+        });
+        assert!(reached, "concept evidence never reached the model's messages");
+    }
+
+    #[test]
+    fn concepts_prelude_counts_as_core_evidence() {
+        // A thesis which only ran analyze_concepts_multiscale must still count
+        // as having used Core Analytics evidence: its cross-frame agreement is
+        // a real check, not an optional extra.
+        let trace = vec![ToolTrace {
+            tool: "analyze_concepts_multiscale".into(),
+            args: json!({}),
+            result: json!({"cross_frame": {}}),
+        }];
+        assert!(used_core_evidence(&trace));
     }
 
     #[tokio::test]
