@@ -49,6 +49,18 @@ pub const MIN_BARS: usize = 40;
 /// [`fitted`]: Viewport::apply
 const MIN_PRICE_FRACTION: f64 = 1.0e-6;
 
+/// How wide the price axis may grow relative to the range the visible bars
+/// would have produced on their own.
+///
+/// Zooming out without a ceiling stretches the bars into a single line pinned
+/// to one edge of the plot -- usually after a wheel tick on the price axis,
+/// which is easy to do by accident. Six fitted spans is already generous air
+/// around candles; past that the chart stops being a price chart and becomes a
+/// thin stripe, so the wheel stops there. Three fitted spans still leaves
+/// air around the bars while keeping them a third of the plot tall. `Fit`, a
+/// symbol change or a timeframe change hands the axis back to the engine.
+const MAX_PRICE_SPAN_FACTOR: f64 = 3.0;
+
 /// How much of the window's own fitted price span must stay on screen after a
 /// vertical pan.
 ///
@@ -397,14 +409,30 @@ impl Viewport {
                 if !base.is_usable() {
                     return *self;
                 }
-                let span = (base.span() / factor).max(fitted.span() * MIN_PRICE_FRACTION);
+                let span = (base.span() / factor).clamp(
+                    fitted.span() * MIN_PRICE_FRACTION,
+                    fitted.span() * MAX_PRICE_SPAN_FACTOR,
+                );
                 // `anchor` runs downward, and price runs upward, so the price
                 // under the anchor is `max - anchor * span`.
                 let held = base.max - anchor * base.span();
-                let max = held + anchor * span;
-                let zoomed = PriceRange {
-                    min: max - span,
-                    max,
+                let zoomed = if factor < 1.0 {
+                    // Zooming out holds the bars centred instead of following
+                    // the cursor to an edge: a wide axis with the candles in
+                    // the middle still reads as a chart, while the same axis
+                    // with the candles on the top or bottom border reads as a
+                    // broken one.
+                    let centre = (fitted.min + fitted.max) * 0.5;
+                    PriceRange {
+                        min: centre - span * 0.5,
+                        max: centre + span * 0.5,
+                    }
+                } else {
+                    let max = held + anchor * span;
+                    PriceRange {
+                        min: max - span,
+                        max,
+                    }
                 };
                 // A price zoom may add air around the candles but may never
                 // crop them: the window is defined by the bars, not the axis.
@@ -797,6 +825,38 @@ mod tests {
         assert!(
             price.min <= fitted().min && price.max >= fitted().max,
             "200 zoom ticks must still contain every candle, got {price:?}"
+        );
+    }
+
+    #[test]
+    fn a_price_zoom_out_stops_before_candles_become_a_line() {
+        // Repeated wheel-down on the price axis used to stretch the axis
+        // without limit: after a few ticks the bars were a thin stripe on one
+        // border. The ceiling is measured against the fitted range, so it
+        // binds no matter how wide the axis already is.
+        let mut viewport = Viewport::default();
+        for _ in 0..200 {
+            viewport = viewport.apply(
+                Gesture::ZoomPrice {
+                    factor: 0.5,
+                    anchor: 0.0,
+                },
+                TOTAL,
+                fitted(),
+            );
+        }
+        let price = viewport.price.expect("an explicit price range");
+        assert!(
+            price.span() <= fitted().span() * MAX_PRICE_SPAN_FACTOR + 1e-9,
+            "axis stretched to {} (limit {}): {price:?}",
+            price.span(),
+            fitted().span() * MAX_PRICE_SPAN_FACTOR
+        );
+        let fitted_centre = (fitted().min + fitted().max) * 0.5;
+        let axis_centre = (price.min + price.max) * 0.5;
+        assert!(
+            (axis_centre - fitted_centre).abs() < 1e-9,
+            "a zoomed-out axis must leave the bars centred: {price:?}"
         );
     }
 

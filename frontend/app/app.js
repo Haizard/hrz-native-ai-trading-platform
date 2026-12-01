@@ -544,7 +544,7 @@ const PANE_ELS = new Set([
   "chart", "chartWrap", "tools", "chartMsg", "chartNote",
   "footprintStats", "symbol", "timeframe", "limit", "mode", "profileType", "profileSession", "profileHistory", "profileHeatmap", "profileCvdReset", "profileShowPoc", "profileShowVa", "profileNakedPoc", "profileExtendPoc", "profileShowBos", "profileShowChoch", "profileColorCandles", "profileShowStats", "profileShowVolumeAtLevel", "structureProfileBins", "vwapAnchor", "vwapSource", "vwapBands", "vwapMultiplier", "zones", "forecast", "volScale", "fit", "logScale", "pctScale",
   "feedStatus", "load", "close", "deleteDrawing", "clearDrawings",
-  "magnet", "aiLayer", "profileAnchor", "undo", "redo",
+  "magnet", "aiLayer", "zonesOnly", "profileAnchor", "undo", "redo",
   // The pane's own chrome (title, zoom/collapse buttons) and the hidden bar
   // the right-click menu hosts.
   "paneTitle", "zoomIn", "zoomOut", "minBtn", "expBtn", "chartBar",
@@ -985,6 +985,63 @@ function createChartPane(root, hooks = {}) {
   // The filter is *presentation only* — the rows stay in `drawings`, so undo,
   // deletion, and the object count are unaffected by what is being shown.
   let aiLayerOn = false;
+
+  // The three bands an accepted thesis draws are the chart's *answer*, not an
+  // optional annotation. They stay visible with the AI layer off, and when they
+  // exist nothing else the engine or the agent derived is painted over price.
+  const SETUP_KINDS = ["demand_zone", "supply_zone", "take_profit_zone"];
+  const isSetupDrawing = (d) =>
+    Boolean(d && d.created_by === "ai" && SETUP_KINDS.includes(d.kind) &&
+      /^(thesis|auto)\b/i.test(String(d.label || "")));
+  const hasSetupDrawings = () => drawings.some(isSetupDrawing);
+  // Zones-only is a view preference, not part of the answer: it is on by
+  // default and the user can switch it off to see every layer again.
+  let zonesOnlyOn = true;
+  const setupOnlyActive = () => zonesOnlyOn && hasSetupDrawings();
+
+  function toggleZonesOnly() {
+    zonesOnlyOn = !zonesOnlyOn;
+    const button = el("zonesOnly");
+    if (button) button.setAttribute("aria-pressed", String(zonesOnlyOn));
+    scheduleRender();
+  }
+
+  /// A scene stripped down to candles, axes and the setup bands.
+  ///
+  /// The bands arrive as drawings; every other layer here is an opinion about
+  /// price (VWAP, value area, derived levels, script objects, concepts) that
+  /// would compete with the three zones. Stripping a *copy* keeps the engine's
+  /// scene intact for hit-testing and the other panels.
+  function setupOnlyScene(raw) {
+    return {
+      ...raw,
+      levels: [],
+      vwap: [],
+      profile: [],
+      structure_profiles: [],
+      profile_projection: [],
+      profile_projection_lines: [],
+      profile_heatmap: [],
+      profile_events: [],
+      profile_entry_signals: [],
+      overlays: [],
+      regions: [],
+      script_overlays: [],
+      script_panes: [],
+      concept_shapes: [],
+      indicator: null,
+      diff_indicator: null,
+      live_indicator: null,
+      broker_zones: [],
+      zone_constraints: [],
+      forecast: null,
+      overlay_fills: [],
+      sub_panes: [],
+      strategy_layers: [],
+      equity_panes: [],
+    };
+  }
+
   // Which edge the volume profile grows from. Presentation only, like the AI
   // layer: the engine positions every bar, this names the edge -- off (the
   // default) is the historical right-edge anchor, on mirrors it to the left.
@@ -1116,6 +1173,14 @@ function createChartPane(root, hooks = {}) {
 
   function draw() {
     if (!visible) return;
+    // A thesis setup is the chart's answer. While one exists the price pane
+    // carries only its three bands -- candles, grid, axes, the live price and
+    // the user's own marks. Everything else (VWAP, value area, derived levels,
+    // script objects, concept zones) is hidden on this copy of the scene; the
+    // engine's scene stays whole for hit-testing and the side panels.
+    const originalScene = scene;
+    if (originalScene && setupOnlyActive()) scene = setupOnlyScene(originalScene);
+    try {
     // The freshest N bars whose script markers count as "just happened" and
     // so get the pulsing halo. 3 bars on any timeframe: a 1m signal pulses for
     // 3 minutes, a 1h one for 3 hours -- the event's own clock, not the UI's.
@@ -1264,6 +1329,9 @@ function createChartPane(root, hooks = {}) {
     // The crosshair, last of all and over the axes too (docs/33): it reads
     // the pointer and the existing scene, so hover never triggers a rebuild.
     drawCrosshair(ctx, scene);
+    } finally {
+      scene = originalScene;
+    }
   }
 
   /// The zone-edge overlay (docs/34): while a pin drag is live, the
@@ -3934,26 +4002,19 @@ function createChartPane(root, hooks = {}) {
       // AI annotation: it must survive a refresh with the AI layer off.
       drawings: (() => {
         const all = placing ? [...drawings, placing] : drawings;
-        const setupKinds = ["demand_zone", "supply_zone", "take_profit_zone"];
-        const hasSetup = all.some((d) => d.created_by === "ai" && setupKinds.includes(d.kind));
         return all
-          // Once a setup exists, older AI levels and stretched annotation
-          // rectangles are hidden: the three setup bands are the chart's
-          // answer. User drawings are never filtered.
+          // Setup bands are the answer, so they are always sent. Every other
+          // AI object (levels, OB boxes, trendlines) is suppressed while a
+          // setup exists -- including when the AI layer is on -- because the
+          // user asked for the entry zones alone. User drawings are untouched.
           .filter((drawing) =>
-            aiLayerOn ||
             drawing.created_by !== "ai" ||
-            !hasSetup ||
-            setupKinds.includes(drawing.kind))
-          .filter((drawing) =>
-            aiLayerOn ||
-            drawing.created_by !== "ai" ||
-            (String(drawing.label || "").startsWith("thesis ") ||
-              String(drawing.label || "").startsWith("auto ")))
-        .map((drawing) => ({
-          ...drawing,
-          selected: drawing.id === selectedDrawing,
-        }));
+            isSetupDrawing(drawing) ||
+            (!setupOnlyActive() && aiLayerOn))
+          .map((drawing) => ({
+            ...drawing,
+            selected: drawing.id === selectedDrawing,
+          }));
       })(),
       // The magnet. Engine-side, like every mapping: the shell says whether
       // snapping is wanted and the engine decides what the pointer hit.
@@ -5738,7 +5799,7 @@ function createChartPane(root, hooks = {}) {
 
     // The controls that are not tools: they sit after the groups, in this order.
     const controls = [
-      ...toolbar.querySelectorAll("button[data-magnet], button[data-ai-layer], button[data-undo], button[data-redo], .deleteDrawing, .clearDrawings"),
+      ...toolbar.querySelectorAll("button[data-magnet], button[data-ai-layer], button[data-zones-only], button[data-undo], button[data-redo], .deleteDrawing, .clearDrawings"),
     ];
 
     // One flyout per group, in the engine's order. The trigger carries the
@@ -5834,6 +5895,7 @@ function createChartPane(root, hooks = {}) {
     };
     wire("button[data-magnet]", toggleMagnet);
     wire("button[data-ai-layer]", toggleAiLayer);
+    wire("button[data-zones-only]", toggleZonesOnly);
     wire("button[data-undo]", undo);
     wire("button[data-redo]", redo);
   }
@@ -8215,6 +8277,7 @@ function createChartPane(root, hooks = {}) {
     currentTool: () => tool,
     magnetOn: () => magnet,
     aiLayerOn: () => aiLayerOn,
+    zonesOnlyOn: () => zonesOnlyOn,
     profileLeft: () => profileLeft,
     canUndo: () => undoStack.length > 0,
     canRedo: () => redoStack.length > 0,
@@ -8228,6 +8291,7 @@ function createChartPane(root, hooks = {}) {
     },
     toggleMagnet,
     toggleAiLayer,
+    toggleZonesOnly,
     /// Force the AI drawing layer on after a skill run: objects the agent just
     /// placed are `created_by: "ai"` and stay invisible while this is off.
     setAiLayerOn(on) {
@@ -9094,6 +9158,7 @@ const globalTools = {
     const controls = [
       ["button[data-magnet]", "Magnet", "Snap new drawings to nearby open, high, low, close and value-area prices", "magnet"],
       ["button[data-ai-layer]", "AI", "Show objects the AI agent drew on the active chart, with the reason it gave for each", "sparkles"],
+      ["button[data-zones-only]", "Zones only", "Show only the three entry setup zones on the active chart", "layers"],
       ["button[data-profile-anchor]", "Profile", "Anchor the volume profile to the plot's left edge instead of the right", "panel-left"],
       ["button[data-undo]", "Undo", "Undo the last drawing change on the active chart (Ctrl+Z)", "undo-2"],
       ["button[data-redo]", "Redo", "Redo an undone drawing change on the active chart (Ctrl+Y)", "redo-2"],
@@ -9127,6 +9192,9 @@ const globalTools = {
         refreshGlobalTools();
       } else if (button.hasAttribute("data-ai-layer")) {
         activePane.toggleAiLayer();
+        refreshGlobalTools();
+      } else if (button.hasAttribute("data-zones-only")) {
+        activePane.toggleZonesOnly();
         refreshGlobalTools();
       } else if (button.hasAttribute("data-profile-anchor")) {
         activePane.toggleProfileAnchor();
@@ -9309,6 +9377,8 @@ function refreshGlobalTools() {
   if (magnet) magnet.setAttribute("aria-pressed", String(activePane.magnetOn()));
   const ai = node.querySelector("[data-ai-layer]");
   if (ai) ai.setAttribute("aria-pressed", String(activePane.aiLayerOn()));
+  const zonesOnly = node.querySelector("[data-zones-only]");
+  if (zonesOnly) zonesOnly.setAttribute("aria-pressed", String(activePane.zonesOnlyOn()));
   const profile = node.querySelector("[data-profile-anchor]");
   if (profile) profile.setAttribute("aria-pressed", String(activePane.profileLeft()));
   const undo = node.querySelector("[data-undo]");

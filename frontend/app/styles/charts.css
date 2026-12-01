@@ -930,6 +930,10 @@
    "this toolbar state is on", whatever the control (`docs/21` phase 3). */
 .tools button[data-ai-layer][aria-pressed="true"] { color: var(--text); border-color: var(--accent); }
 
+/* Zones-only is pressed by default: an accepted thesis is a proposal, and the
+   three setup bands are what the trader asked to see on the chart. */
+.tools button[data-zones-only][aria-pressed="true"] { color: var(--text); border-color: var(--accent); }
+
 /* The profile-anchor toggle wears the same pressed language. */
 .tools button[data-profile-anchor][aria-pressed="true"] { color: var(--text); border-color: var(--accent); }
 
