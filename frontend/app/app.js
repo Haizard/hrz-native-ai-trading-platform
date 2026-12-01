@@ -3932,16 +3932,29 @@ function createChartPane(root, hooks = {}) {
       // shape under the user's own pointer right now.
       // A thesis setup zone is the answer's own chart object, not an optional
       // AI annotation: it must survive a refresh with the AI layer off.
-      drawings: (placing ? [...drawings, placing] : drawings)
-        .filter((drawing) =>
-          aiLayerOn ||
-          drawing.created_by !== "ai" ||
-          (String(drawing.label || "").startsWith("thesis ") &&
-            (drawing.kind === "demand_zone" || drawing.kind === "supply_zone")))
+      drawings: (() => {
+        const all = placing ? [...drawings, placing] : drawings;
+        const setupKinds = ["demand_zone", "supply_zone", "take_profit_zone"];
+        const hasSetup = all.some((d) => d.created_by === "ai" && setupKinds.includes(d.kind));
+        return all
+          // Once a setup exists, older AI levels and stretched annotation
+          // rectangles are hidden: the three setup bands are the chart's
+          // answer. User drawings are never filtered.
+          .filter((drawing) =>
+            aiLayerOn ||
+            drawing.created_by !== "ai" ||
+            !hasSetup ||
+            setupKinds.includes(drawing.kind))
+          .filter((drawing) =>
+            aiLayerOn ||
+            drawing.created_by !== "ai" ||
+            (String(drawing.label || "").startsWith("thesis ") ||
+              String(drawing.label || "").startsWith("auto ")))
         .map((drawing) => ({
           ...drawing,
           selected: drawing.id === selectedDrawing,
-        })),
+        }));
+      })(),
       // The magnet. Engine-side, like every mapping: the shell says whether
       // snapping is wanted and the engine decides what the pointer hit.
       snap: magnet,
@@ -14520,40 +14533,75 @@ async function setSymbolWatch(symbol, enabled) {
 
 /// The panel version of the watchlist: search venue symbols and watch them.
 let watchPanelQuery = "";
+/// A deterministic, offline icon for a symbol. Brand colours for the common
+/// assets; a hashed hue for everything else. No external image host is needed,
+/// so the panel renders identically online and offline.
+function symbolIcon(symbol) {
+  const colors = {
+    BTC: "#f7931a", ETH: "#627eea", BNB: "#f0b90b", SOL: "#14f195", XRP: "#23292f",
+    ADA: "#0033ad", DOGE: "#c2a633", AVAX: "#e84142", LINK: "#375bd2", DOT: "#e6007a",
+    MATIC: "#8247e5", LTC: "#345d9d", TRX: "#eb0029", TON: "#0098ea", ATOM: "#2e3148",
+  };
+  const root = String(symbol || "?").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const base = root.replace(/(USDT|USDC|BUSD|FDUSD|TUSD)$/, "") || root || "?";
+  const label = base.slice(0, 3);
+  let hash = 0;
+  for (const char of base) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  const color = colors[base] || `hsl(${hash % 360} 62% 48%)`;
+  return `<span class="wlIcon" style="--icon:${color}" aria-hidden="true">${escapeHtml(label)}</span>`;
+}
+
 async function renderWatchlistPanel() {
   const host = el("watchlistHost");
   if (!host) return;
+  // Build the stable shell once. Replacing the whole host on every keystroke
+  // destroyed the focused input, which is why only one letter could be typed.
+  if (!host.dataset.built) {
+    host.dataset.built = "1";
+    host.innerHTML = `
+      <div class="wlPanelHead">
+        <div class="wlPanelTitle"><span class="wlPanelLogo">◎</span><div>
+          <strong>Watchlist</strong><span class="muted">Deterministic setups, no AI call</span>
+        </div></div>
+        <div class="wlPanelSearch">
+          <span aria-hidden="true">⌕</span>
+          <input id="wlPanelSearch" class="hrz-input" aria-label="Search symbols"
+                 placeholder="Search BTC, ETH, SOL…" autocomplete="off" />
+        </div>
+      </div>
+      <div id="wlPanelResults" class="wlPanelResults"></div>`;
+    host.querySelector("#wlPanelSearch").value = watchPanelQuery;
+  }
+  const results = host.querySelector("#wlPanelResults");
+  if (!results) return;
   let symbols;
   if (watchPanelQuery) {
     try {
-      const res = await api(`/symbols/search?q=${encodeURIComponent(watchPanelQuery)}&limit=25`);
+      const res = await api(`/symbols/search?q=${encodeURIComponent(watchPanelQuery)}&limit=40`);
       symbols = (res.results || []).map((item) => item.symbol);
     } catch {
       symbols = [];
     }
   } else {
     const monitored = (watchMonitors || []).map((monitor) => monitor.symbol);
-    symbols = [...new Set([...watchlistFavorites(), ...monitored])].slice(0, 60);
+    symbols = [...new Set([...watchlistFavorites(), ...monitored])].slice(0, 80);
   }
   const rows = symbols.map((symbol) => {
     const monitor = (watchMonitors || []).find((item) => item.symbol === symbol);
     const watching = Boolean(monitor?.enabled);
-    return `<div class="watchRow">
-      <button type="button" class="wlSym hrz-btn hrz-btn--ghost" data-watch-symbol="${escapeHtml(symbol)}"
-              title="Open ${escapeHtml(symbol)} on the chart">${escapeHtml(symbol)}</button>
+    return `<div class="wlPanelRow">
+      <button type="button" class="wlPanelSymbol" data-watch-symbol="${escapeHtml(symbol)}"
+              title="Open ${escapeHtml(symbol)} on the chart">
+        ${symbolIcon(symbol)}<span>${escapeHtml(symbol)}</span>
+      </button>
+      <span class="muted wlPanelBase">${escapeHtml(String(symbol).replace(/(USDT|USDC|BUSD|FDUSD|TUSD)$/, ""))}</span>
       <button type="button" class="hrz-btn hrz-btn--sm ${watching ? "hrz-btn--ghost" : "primary"}"
               data-watch-toggle="${escapeHtml(symbol)}" aria-pressed="${watching}">
         ${watching ? "Watching" : "Watch"}
       </button>
     </div>`;
   }).join("");
-  host.innerHTML = `
-    <div class="row wlSearch">
-      <input id="wlPanelSearch" class="hrz-input" aria-label="Search symbols"
-             placeholder="Search a symbol to watch" value="${escapeHtml(watchPanelQuery)}" />
-    </div>
-    <p class="muted">Watched symbols feed the deterministic setup engine. No AI call is needed.</p>
-    ${rows || `<p class="empty">${watchPanelQuery ? "No symbols matched." : "Star symbols or search to add them."}</p>`}`;
+  results.innerHTML = rows || `<p class="empty">${watchPanelQuery ? "No symbols matched." : "Search a symbol to start watching."}</p>`;
 }
 
 /// Chart a watchlist row on the active pane.

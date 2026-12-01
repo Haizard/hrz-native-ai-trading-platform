@@ -267,9 +267,9 @@ async fn draw_setup_zones(
         ("supply_zone", "demand_zone")
     };
     for (kind, low, high, label) in [
-        (opposite, setup.stop_low, setup.stop_high, "auto stop zone"),
-        (aligned, setup.entry_low, setup.entry_high, "auto entry zone"),
-        ("take_profit_zone", setup.target_low, setup.target_high, "auto target zone"),
+        (opposite, setup.stop_low, setup.stop_high, "auto STOPLOSS"),
+        (aligned, setup.entry_low, setup.entry_high, "auto ENTRY"),
+        ("take_profit_zone", setup.target_low, setup.target_high, "auto TAKE PROFIT"),
     ] {
         let drawing = ai_agent::user_drawings::NewAgentDrawing {
             kind: kind.into(),

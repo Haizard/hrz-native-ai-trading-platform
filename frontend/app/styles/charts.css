@@ -1252,3 +1252,23 @@
 .barPopField { display: flex; flex-direction: column; gap: var(--space-1); margin-bottom: var(--space-2); }
 #layoutCtl { display: flex; gap: var(--space-1); }
 #layoutCtl select { width: auto; flex: 1 1 auto; }
+
+/* Watchlist work panel: compact search + symbol rows with local icons. */
+.wlPanelHead { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:14px; flex-wrap:wrap; }
+.wlPanelTitle { display:flex; align-items:center; gap:10px; }
+.wlPanelTitle > div { display:flex; flex-direction:column; line-height:1.25; }
+.wlPanelLogo { width:34px; height:34px; border-radius:10px; display:grid; place-items:center;
+  background:linear-gradient(135deg,#1d9bf0,#7856ff); color:#fff; font-size:18px; }
+.wlPanelSearch { display:flex; align-items:center; gap:8px; flex:1 1 260px; max-width:420px;
+  padding:0 12px; border:1px solid var(--line,#2a3140); border-radius:10px; background:rgba(255,255,255,.03); }
+.wlPanelSearch span { color:#74839b; font-size:18px; }
+.wlPanelSearch .hrz-input { flex:1; border:0; background:transparent; padding:10px 0; color:inherit; }
+.wlPanelSearch .hrz-input:focus { outline:none; }
+.wlPanelResults { display:grid; gap:8px; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); }
+.wlPanelRow { display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:12px;
+  border:1px solid var(--line,#2a3140); background:rgba(255,255,255,.025); }
+.wlPanelSymbol { display:flex; align-items:center; gap:10px; flex:1; min-width:0; border:0;
+  background:transparent; color:inherit; font-weight:600; cursor:pointer; text-align:left; }
+.wlPanelBase { font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+.wlIcon { width:28px; height:28px; flex:0 0 28px; border-radius:50%; display:grid; place-items:center;
+  background:var(--icon); color:#fff; font-size:10px; font-weight:800; letter-spacing:-.02em; }

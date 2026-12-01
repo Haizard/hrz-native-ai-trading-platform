@@ -56,6 +56,23 @@ pub fn rect(geometry: Geometry<'_>) -> Vec<DrawingPart> {
     parts
 }
 
+/// A setup band: a filled rectangle with no edge-price numbers.
+///
+/// A trader marks a zone by its colour and its label; the numbers printed at
+/// both edges of the generic `Zone` part made a three-band setup unreadable
+/// and looked like extra zones stretching behind the candles.
+#[must_use]
+pub fn setup_band(geometry: Geometry<'_>) -> Vec<DrawingPart> {
+    let Some((x, y, w, h)) = corners(geometry) else {
+        return Vec::new();
+    };
+    let mut parts = vec![DrawingPart::Rect { x, y, w, h, filled: true }];
+    if let Some(label) = geometry.text {
+        parts.push(DrawingPart::Text { x: x + 6.0, y: y - 6.0, text: label.to_string() });
+    }
+    parts
+}
+
 /// The triangle with one point per vertex.
 #[must_use]
 pub fn triangle(geometry: Geometry<'_>) -> Vec<DrawingPart> {

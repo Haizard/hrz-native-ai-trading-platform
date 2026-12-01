@@ -3690,9 +3690,9 @@ async fn auto_draw_thesis_setup(
         ("supply_zone", "demand_zone")
     };
     for (kind, (low, high), label) in [
-        (opposite, stop_band, "thesis stop zone"),
-        (aligned, entry_band, "thesis entry zone"),
-        ("take_profit_zone", target_band, "thesis take-profit zone"),
+        (opposite, stop_band, "thesis STOPLOSS"),
+        (aligned, entry_band, "thesis ENTRY"),
+        ("take_profit_zone", target_band, "thesis TAKE PROFIT"),
     ] {
         try_draw(
             writer,
@@ -6020,9 +6020,9 @@ invalidation: []
                 )
             })
             .collect();
-        let stop = bands.iter().find(|band| band.0 == "thesis stop zone").unwrap();
-        let entry = bands.iter().find(|band| band.0 == "thesis entry zone").unwrap();
-        let target = bands.iter().find(|band| band.0 == "thesis take-profit zone").unwrap();
+        let stop = bands.iter().find(|band| band.0 == "thesis STOPLOSS").unwrap();
+        let entry = bands.iter().find(|band| band.0 == "thesis ENTRY").unwrap();
+        let target = bands.iter().find(|band| band.0 == "thesis TAKE PROFIT").unwrap();
         assert_eq!(stop.2, entry.1, "stop and entry zones must touch: {bands:?}");
         assert_eq!(entry.2, target.1, "entry and target zones must touch: {bands:?}");
         assert!(target.2 > stop.1, "the setup must span stop to target: {bands:?}");
