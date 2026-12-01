@@ -966,13 +966,12 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
     // the user-facing claim about the thesis and must come from the model.
 
 
-    let zone = |key: &str| -> Result<PriceZone, AgentError> {
-        parse_zone(args.get(key)).ok_or_else(|| AgentError::InvalidToolArgs {
-            tool: TOOL.into(),
-            reason: format!(
-                "`{key}` is required and must be a number or a {{\"low\": .., \"high\": ..}} pair"
-            ),
-        })
+    let zone = |key: &str| parse_zone(args.get(key));
+    let missing_zone = |key: &str| AgentError::InvalidToolArgs {
+        tool: TOOL.into(),
+        reason: format!(
+            "`{key}` is required as a number, a {{\"low\": .., \"high\": ..}} pair, a [low, high] array, or {key}_low/{key}_high fields"
+        ),
     };
 
     let pending = args
@@ -998,9 +997,18 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
         confidence_pct: confidence_from_args(args),
         higher_timeframe_checks: parse_checks(args.get("higher_timeframe_checks")),
         order_flow_checks: parse_checks(args.get("order_flow_checks")),
-        entry: zone("entry")?,
-        stop: zone("stop")?,
-        target: zone("target")?,
+        entry: zone("entry")
+            .or_else(|| zone_from_edges(args, "entry"))
+            .or_else(|| parse_zone(args.get("entry_price")))
+            .ok_or_else(|| missing_zone("entry"))?,
+        stop: zone("stop")
+            .or_else(|| zone_from_edges(args, "stop"))
+            .or_else(|| parse_zone(args.get("stop_price")))
+            .ok_or_else(|| missing_zone("stop"))?,
+        target: zone("target")
+            .or_else(|| zone_from_edges(args, "target"))
+            .or_else(|| parse_zone(args.get("target_price")))
+            .ok_or_else(|| missing_zone("target"))?,
         // Recomputed by finalize(); zero here means "not yet derived", and
         // finalize always overwrites it before the thesis is returned.
         risk_reward: 0.0,
@@ -1022,13 +1030,59 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
 /// Tolerant for the same reason as `parse_status`, which already bends for a
 /// bare `"passed": true`: the wire is the model's, and a shape slip should not
 /// discard an otherwise checkable thesis.
+fn zone_number(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    if let Some(text) = value.as_str() {
+        return text.trim().replace(',', "").parse::<f64>().ok();
+    }
+    None
+}
+
+fn zone_from_edges(args: &Value, prefix: &str) -> Option<PriceZone> {
+    let low = args
+        .get(format!("{prefix}_low"))
+        .or_else(|| args.get(format!("{prefix}_min")))
+        .and_then(zone_number);
+    let high = args
+        .get(format!("{prefix}_high"))
+        .or_else(|| args.get(format!("{prefix}_max")))
+        .and_then(zone_number);
+    match (low, high) {
+        (Some(low), Some(high)) => Some(PriceZone::new(low, high)),
+        (Some(value), None) | (None, Some(value)) => Some(PriceZone::point(value)),
+        _ => None,
+    }
+}
+
+/// Read a price zone from whatever shape a provider actually sent.
+///
+/// The canonical shape is a number or `{"low": .., "high": ..}`, but live
+/// providers send numeric strings, `[low, high]` arrays, `min`/`max` pairs and
+/// split `*_low`/`*_high` fields. All of those are unambiguous prices, so they
+/// are accepted rather than losing a complete thesis over formatting.
 fn parse_zone(value: Option<&Value>) -> Option<PriceZone> {
     match value? {
         Value::Number(number) => number.as_f64().map(PriceZone::point),
+        Value::String(text) => text.trim().replace(',', "").parse::<f64>().ok().map(PriceZone::point),
+        Value::Array(items) => match items.as_slice() {
+            [single] => zone_number(single).map(PriceZone::point),
+            [first, second] => {
+                let low = zone_number(first)?;
+                let high = zone_number(second)?;
+                Some(PriceZone::new(low, high))
+            }
+            _ => None,
+        },
         Value::Object(map) => {
-            let low = map.get("low").and_then(Value::as_f64)?;
-            let high = map.get("high").and_then(Value::as_f64)?;
-            Some(PriceZone::new(low, high))
+            let low = map.get("low").or_else(|| map.get("min")).or_else(|| map.get("from")).and_then(zone_number);
+            let high = map.get("high").or_else(|| map.get("max")).or_else(|| map.get("to")).and_then(zone_number);
+            match (low, high) {
+                (Some(low), Some(high)) => Some(PriceZone::new(low, high)),
+                (Some(value), None) | (None, Some(value)) => Some(PriceZone::point(value)),
+                _ => map.get("price").and_then(zone_number).map(PriceZone::point),
+            }
         }
         _ => None,
     }
@@ -1311,6 +1365,33 @@ mod tests {
     }
 
     #[test]
+    fn thesis_zones_accept_common_provider_shapes() {
+        let base = json!({
+            "symbol": "BTCUSDT", "timeframe": "5m", "direction": "long",
+            "confidence_pct": 60, "invalidation": "x",
+            "higher_timeframe_checks": [], "order_flow_checks": [],
+        });
+        let mut args = base.clone();
+        args["entry"] = json!([100.0, 101.0]);
+        args["stop"] = json!({"min": "99.0", "max": 100.0});
+        args["target"] = json!("102.5");
+        let thesis = parse_thesis(&args).unwrap();
+        assert_eq!(thesis.entry, PriceZone::new(100.0, 101.0));
+        assert_eq!(thesis.stop, PriceZone::new(99.0, 100.0));
+        assert_eq!(thesis.target, PriceZone::point(102.5));
+
+        let mut split = base;
+        split["entry_low"] = json!("100");
+        split["entry_high"] = json!("101");
+        split["stop_low"] = json!(99);
+        split["stop_high"] = json!(100);
+        split["target_low"] = json!(102);
+        split["target_high"] = json!(103);
+        let thesis = parse_thesis(&split).unwrap();
+        assert_eq!(thesis.entry, PriceZone::new(100.0, 101.0));
+        assert_eq!(thesis.target, PriceZone::new(102.0, 103.0));
+    }
+
     fn parse_thesis_reads_a_model_shaped_payload() {
         let args = json!({
             "symbol": "BTCUSDT",
