@@ -91,9 +91,14 @@ multiple instruments and regimes and inspecting the ablations.
 measures pairwise categorical mutual information between a higher frame's bar
 state and a lower frame's bar state, aligning lower bars to higher buckets by
 timestamp. Every estimate reports its sample count; significance is `None`
-because it requires out-of-sample research. This is the explicit cross-timeframe
-dependency layer the roadmap requires — running one model per frame is not
-hierarchical by itself.
+because it requires out-of-sample research. The research report additionally
+aligns completed higher-frame log returns to lower-frame returns and measures
+transfer entropy with a deterministic circular shift diagnostic. This
+preserves repeated higher-frame values as blocks; its shift score is
+exploratory, not proof of causal information or stable predictive value. Both
+measures carry their own sample counts and are unavailable when there is not
+enough overlap. This is an explicit cross-timeframe dependence layer — running
+one model per frame is not hierarchical by itself.
 
 ### Market Reverse Engineering Lab (`crates/analytics-core/src/research_lab.rs`)
 
@@ -115,6 +120,28 @@ The lab is exposed as the agent tool `reverse_engineer_market(symbol,
 timeframes[])`, which only loads market data and returns the core's report.
 Its findings are hypotheses, not calibrated probabilities, and cannot bypass
 strategy rules or the risk gate.
+
+Each frame report also carries fixed-parameter, non-neural diagnostics:
+multiresolution Haar energies, Hurst/multifractal summaries, a local-level
+particle posterior with uncertainty bounds, BOCPD run length, a fixed-kernel
+Hawkes-style event clustering diagnostic, an empirical Hill tail summary, and
+a one-step split-conformal return interval from prior rolling one-step
+forecast residuals. These are measurements/scenarios, not directional votes.
+The Hawkes kernel is not fitted; the Hill estimate is finite-sample and
+regime-sensitive; conformal nominal coverage can fail under time dependence
+or drift. The interval is withheld when calibration history is too short.
+
+The master tool additionally reports a fixed-kernel Hawkes-style diagnostic
+from actual trade timestamps when trade history is available. It defines events
+by an empirical trade-size threshold and keeps the decay/excitation parameters
+fixed; this is still univariate descriptive event clustering, not a fitted or
+causal point-process model.
+
+The existing chronological validation harness compares timeframe hierarchy
+ablations for one chosen discipline. It is not a competition across every
+candidate engine, and drift reporting does not automatically suspend or
+promote models. Those operations still require an explicit research run and
+operator review.
 
 `measure_dependency` skips lower bars whose higher bucket was not supplied, so
 ladders with different coverage report only genuinely paired observations.
@@ -234,6 +261,13 @@ top-down family report. The AI thesis submission gate requires a successful
 master result, including the family analysis; other tools alone cannot satisfy
 that reconciliation step. The default thesis prelude does not fit the optional
 hierarchical HMM on market data.
+
+The master conclusion includes a separate fixed regime-conditioned weighting
+diagnostic when at least 120 completed finest-frame candles are available. It
+uses constant, documented source weights for trending, ranging, and volatile
+regimes; it reports a signed score, not a probability, and cannot override the
+statistical hierarchy or the final mixed-evidence status. The weights have not
+been validated as a profitable ensemble.
 
 The same master result now runs the candle-based pattern, zone, and liquidity
 detectors across the synchronized completed-candle ladder. Pattern direction

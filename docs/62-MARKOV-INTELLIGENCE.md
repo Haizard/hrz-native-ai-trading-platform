@@ -17,7 +17,7 @@
 | Time-varying transition probabilities (TVTP) | `transition::tvtp` | Transition weights shifted by volume, momentum, delta, ATR and spread. |
 | Markov-switching autoregression (MS-AR) | `regime::ms_ar` | Regime-specific return dynamics. |
 | Markov-switching GARCH (MS-GARCH) | `volatility::ms_garch` | Volatility conditional on the inferred regime. |
-| Hidden semi-Markov model (HSMM) | `regime::Hsmm` | Expected regime duration and elapsed-state hazard. |
+| Hidden semi-Markov duration summary (HSMM) | `regime::Hsmm` | Completed-run duration and conditional elapsed-state hazard; the current right-censored run is not treated as a completed duration. |
 | Continuous-time Markov chain (CTMC) | `ctmc::exp_generator` | Event timing over irregular intervals (`P(t)=e^{Qt}`). |
 | Higher-order / context-dependent Markov | `transition::higher_order` | Transitions conditioned on recent state sequences. |
 | Markov decision process (MDP) | `mdp::value_iteration` | A proposed wait/act policy, never an authorization. |
@@ -35,7 +35,8 @@ returns, regime history, ATR reference, horizon and discount factor.
 - current regime and regime probabilities;
 - TVTP transition probabilities;
 - CTMC transition probabilities;
-- expected duration and transition risk;
+- expected duration from completed historical runs, current run age, duration
+  hazard when observations support it, and transition risk;
 - volatility regime;
 - the MDP policy proposal;
 - a model version for replay and audit.

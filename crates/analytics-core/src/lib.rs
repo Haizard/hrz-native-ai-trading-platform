@@ -85,6 +85,7 @@ pub mod patterns;
 pub mod probability_calibration;
 pub mod profile_memory;
 pub mod regime;
+pub mod regime_ensemble;
 pub mod regions;
 pub mod resample;
 pub mod research_lab;
@@ -113,8 +114,10 @@ pub mod vwap;
 pub use absorption::{detect_absorption, AbsorptionConfig, AbsorptionEvent};
 pub use bar_delta::{bar_delta_stats, bar_delta_stats_window, BarDeltaStats};
 pub use complexity_methods::{
-    market_network, multifractal_exponents, recurrence_quantification, rough_volatility,
-    MultifractalReport, RecurrenceReport, RoughVolatilityReport, TransmissionEdge,
+    hawkes_from_returns, hawkes_from_trades, market_network, multifractal_exponents,
+    recurrence_quantification, rough_volatility, HawkesConfig, HawkesEventConfig,
+    HawkesEventReport, HawkesReport, MultifractalReport, RecurrenceReport, RoughVolatilityReport,
+    TransmissionEdge,
 };
 pub use concepts::{
     detect as detect_concept, validate as validate_concept, Compare, Concept, Requirement,
@@ -195,16 +198,22 @@ pub use probability_calibration::{
     TimeframeCalibrationObservation,
 };
 pub use profile_memory::{build_profile_memory, LevelDeltaVisit, LevelMemory, ProfileMemory};
+pub use regime_ensemble::{
+    fuse_fixed_regime_evidence, RegimeDirectionalEvidence, RegimeEvidenceSource,
+    RegimeFusionReport, RegimeWeightedVote,
+};
 pub use regions::{detect_zones, Region, RegionKind, ZoneConfig};
 pub use resample::{resample, resample_all};
 pub use research_lab::{
     run_lab, LabConfig, LabFinding, LabFrameReport, LabReport, ScenarioSummary, ENGINE_NAMES,
 };
 pub use research_methods::{
-    bocpd, conditional_mutual_information, egarch, hurst_exponent, jump_process,
-    jump_process_by_timeframe, particle_filter, permutation_transfer_entropy, recurrence_rate,
-    transfer_entropy, wavelet_energy, InformationSignificance, JumpProcessReport,
-    TimeframeJumpProcessReport,
+    bocpd, conditional_mutual_information, egarch, extreme_value_tail, hurst_exponent,
+    jump_process, jump_process_by_timeframe, particle_filter, particle_filter_distribution,
+    permutation_transfer_entropy, recurrence_rate, split_conformal_interval, transfer_entropy,
+    wavelet_energy, wavelet_multiresolution, ConformalInterval, ExtremeValueReport,
+    InformationSignificance, JumpProcessReport, ParticleFilterStep, TimeframeJumpProcessReport,
+    WaveletScaleEnergy,
 };
 pub use rsi_divergence::{
     latest_rsi_divergence, rsi_divergences, rsi_series, RsiDivergence, RsiDivergenceConfig,
@@ -245,8 +254,9 @@ pub use top_down_specialists::{
 };
 pub use types::{Candle, FootprintCell, OrderBookLevel, OrderBookSnapshot, Side, Timeframe, Trade};
 pub use validation::{
-    classify_regime, compare_hierarchies, split_for, ForwardOutcome, Regime, RegimeReport,
-    SplitCounts, SplitKind, ValidationConfig, ValidationReport, VariantReport,
+    classify_regime, compare_disciplines, compare_hierarchies, split_for,
+    DisciplineCompetitionEntry, ForwardOutcome, Regime, RegimeReport, SplitCounts, SplitKind,
+    ValidationConfig, ValidationReport, VariantReport,
 };
 pub use volume_profile::{
     calculate_volume_profile, calculate_volume_profile_from_candles, round_bucket, VolumeNode,

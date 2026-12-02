@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use analytics_core::validation::{compare_hierarchies, ValidationConfig};
+use analytics_core::validation::{compare_disciplines, compare_hierarchies, ValidationConfig};
 use analytics_core::Timeframe;
 use clap::{Parser, Subcommand, ValueEnum};
 use db::repositories;
@@ -100,6 +100,9 @@ enum Command {
         /// Discipline name from `analytics_core::all_disciplines`.
         #[arg(long, default_value = "structure")]
         discipline: String,
+        /// Compare every registered fixed deterministic discipline.
+        #[arg(long, default_value_t = false)]
+        all_disciplines: bool,
         /// Window start, YYYY-MM-DD.
         #[arg(long)]
         from: String,
@@ -220,10 +223,19 @@ async fn main() -> anyhow::Result<()> {
             symbol,
             timeframes,
             discipline,
+            all_disciplines,
             from,
             to,
         } => {
-            validate_hierarchy(&symbol, &timeframes, &discipline, &from, &to).await?;
+            validate_hierarchy(
+                &symbol,
+                &timeframes,
+                &discipline,
+                all_disciplines,
+                &from,
+                &to,
+            )
+            .await?;
         }
         Command::BuildFrontend => {
             build_frontend()?;
@@ -237,6 +249,7 @@ async fn validate_hierarchy(
     symbol: &str,
     ladder: &str,
     discipline: &str,
+    all_disciplines: bool,
     from: &str,
     to: &str,
 ) -> anyhow::Result<()> {
@@ -277,8 +290,18 @@ async fn validate_hierarchy(
         min_directional_samples: 30,
         ..ValidationConfig::default()
     };
-    let report = compare_hierarchies(&series, &frames, discipline, &config)
-        .map_err(|reason| anyhow::anyhow!(reason))?;
+    let report = if all_disciplines {
+        serde_json::json!({
+            "selection": "descriptive only; no automatic winner or promotion",
+            "reports": compare_disciplines(&series, &frames, &config)
+                .map_err(|reason| anyhow::anyhow!(reason))?,
+        })
+    } else {
+        serde_json::to_value(
+            compare_hierarchies(&series, &frames, discipline, &config)
+                .map_err(|reason| anyhow::anyhow!(reason))?,
+        )?
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!(report))?

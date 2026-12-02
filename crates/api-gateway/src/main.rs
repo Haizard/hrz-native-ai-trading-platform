@@ -15,10 +15,10 @@ use ai_agent::{Agent, AgentConfig, SkillLibrary};
 use api_gateway::bots::{BotSupervisor, FeedMode};
 use api_gateway::rate_limit::{RateLimit, RateLimiter};
 use api_gateway::tickers;
-use api_gateway::{build_auth, build_vault, load_skills, router, AppState};
+use api_gateway::{AppState, build_auth, build_vault, load_skills, router};
 use db::Database;
-use observability::metrics::Registry;
 use observability::QueueSink;
+use observability::metrics::Registry;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -107,8 +107,24 @@ async fn main() -> anyhow::Result<()> {
     // rather than fresh ones: a second `HistoryRegistry` would be a second,
     // permanently empty answer to the same question, which is the shape of the
     // defect this replaced.
-    let windows = market_data::WindowService::new(bots.history(), bots.live(), backfill.clone())
-        .with_deriv(market_data::deriv::DerivClient::from_env());
+    let mut windows =
+        market_data::WindowService::new(bots.history(), bots.live(), backfill.clone())
+            .with_deriv(market_data::deriv::DerivClient::from_env())
+            .with_deribit_options(market_data::DeribitOptionsClient::new());
+    match market_data::external_candles::AlpacaClient::from_env()? {
+        Some(client) => {
+            windows = windows.with_alpaca(client);
+            info!("Alpaca IEX historical candles enabled");
+        }
+        None => info!("Alpaca credentials unset; ALPACA: symbols report unavailable"),
+    }
+    match market_data::external_candles::OandaClient::from_env()? {
+        Some(client) => {
+            windows = windows.with_oanda(client);
+            info!("OANDA practice historical candles enabled");
+        }
+        None => info!("OANDA_API_TOKEN unset; OANDA: symbols report unavailable"),
+    }
 
     // The venue's own listing, for search and validation. Fetched lazily on
     // first use rather than here, so a venue that is slow or unreachable at boot

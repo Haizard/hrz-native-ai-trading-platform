@@ -46,28 +46,29 @@ pub fn is_core_evidence_tool(name: &str) -> bool {
 }
 
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tracing::debug;
 
+use analytics_core::OptionsChain;
 use analytics_core::types::{Candle, Timeframe, Trade};
 use analytics_core::volume_profile::VolumeNode;
 use analytics_core::{
-    all_disciplines, analyze_hierarchy, analyze_specialized_ladder, bar_delta_stats_window,
-    build_market_state, calculate_cvd_by_size, calculate_volume_profile_from_candles,
-    calculate_vpin_series, consolidate_market_conclusion, delta_by_size_per_candle,
-    detect_absorption, detect_imbalances_with, detect_liquidity_levels_with,
-    detect_market_structure, empirical_calibration_by_timeframe, jump_process_by_timeframe,
-    run_lab, strategy_for_symbol, ChartIntelligenceConfig, InstrumentProfile, LabConfig,
-    MarketState, MarketStateConfig, MarkovEvidence, MultiTimeframeObservation,
-    OpportunityCandidate, SetupProposal, SizeClass, SizeClassConfig, SpecializedStrategy,
-    StrategyPolicy, TimeframeCalibrationObservation, VpinConfig,
+    ChartIntelligenceConfig, InstrumentProfile, LabConfig, MarketState, MarketStateConfig,
+    MarkovEvidence, MultiTimeframeObservation, OpportunityCandidate, SetupProposal, SizeClass,
+    SizeClassConfig, SpecializedStrategy, StrategyPolicy, TimeframeCalibrationObservation,
+    VpinConfig, all_disciplines, analyze_hierarchy, analyze_specialized_ladder,
+    bar_delta_stats_window, build_market_state, calculate_cvd_by_size,
+    calculate_volume_profile_from_candles, calculate_vpin_series, consolidate_market_conclusion,
+    delta_by_size_per_candle, detect_absorption, detect_imbalances_with,
+    detect_liquidity_levels_with, detect_market_structure, empirical_calibration_by_timeframe,
+    jump_process_by_timeframe, run_lab, strategy_for_symbol,
 };
 
 use analytics_core::opportunity_scanner::scan_instrument;
 use analytics_core::strategy_intelligence::unify_opportunities as unify_core;
 use hierarchical_intelligence::{
-    analyze_hierarchy as analyze_markov_hierarchy, fit_hierarchical_hmm, HierarchicalHmmConfig,
-    HierarchicalMarkovConfig,
+    HierarchicalHmmConfig, HierarchicalMarkovConfig, analyze_hierarchy as analyze_markov_hierarchy,
+    fit_hierarchical_hmm,
 };
 use kronos_intelligence::{ForecastConfig, KronosModel, ModelPaths};
 
@@ -115,6 +116,32 @@ pub trait MarketDataSource: Send + Sync {
         symbol: &str,
         timeframe: Timeframe,
     ) -> Result<Option<i64>, AgentError>;
+
+    /// Data caveats that consumers should preserve alongside price analysis.
+    fn market_data_limitations(&self, _symbol: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Public options chains for symbols supported by the host's data adapter.
+    ///
+    /// `None` means this source has no options provider for the requested
+    /// symbol; it is not evidence that the instrument has no options.
+    async fn options_chains(&self, _symbol: &str) -> Result<Option<OptionsMarketData>, AgentError> {
+        Ok(None)
+    }
+}
+
+/// Options data plus provider-specific freshness caveats.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OptionsMarketData {
+    /// Data provider.
+    pub provider: String,
+    /// Provider-reported delay on open interest, when known.
+    pub open_interest_delay_seconds: Option<u64>,
+    /// Chains, one per expiry.
+    pub chains: Vec<OptionsChain>,
+    /// Caveats that must accompany the provider data.
+    pub limitation: String,
 }
 
 /// One concept as the catalog serves it to the agent: the vocabulary
@@ -3268,6 +3295,43 @@ async fn analyze_market_conclusion_tool(
             }
         })
         .collect();
+    let hawkes_event_frames: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| {
+            let trade_data = trades_by_timeframe
+                .iter()
+                .find(|(timeframe, _)| *timeframe == frame.timeframe)
+                .map(|(_, result)| result);
+            match trade_data {
+                Some(Ok(trades)) => match analytics_core::hawkes_from_trades(
+                    trades,
+                    &analytics_core::HawkesEventConfig::default(),
+                ) {
+                    Some(report) => json!({
+                        "timeframe": frame.timeframe.to_string(),
+                        "status": "available",
+                        "report": report,
+                    }),
+                    None => json!({
+                        "timeframe": frame.timeframe.to_string(),
+                        "status": "unavailable",
+                        "reason": "trade history was insufficient, invalid, or contained no trades above the empirical event-size threshold",
+                    }),
+                },
+                Some(Err(reason)) => json!({
+                    "timeframe": frame.timeframe.to_string(),
+                    "status": "unavailable",
+                    "reason": reason,
+                }),
+                None => json!({
+                    "timeframe": frame.timeframe.to_string(),
+                    "status": "unavailable",
+                    "reason": "trade history was not loaded for this timeframe",
+                }),
+            }
+        })
+        .collect();
     let (markov_analysis, markov_evidence) = match analyze_markov_hierarchy(
         &observation,
         &HierarchicalMarkovConfig::default(),
@@ -3438,6 +3502,84 @@ async fn analyze_market_conclusion_tool(
         }
     };
 
+    let regime_fusion = observation.frames.last().and_then(|frame| {
+        let candles = frame.completed();
+        if candles.len() < 120 {
+            return None;
+        }
+        let last = candles.last()?;
+        let decision_time = last.open_time.saturating_add(frame.timeframe.nanos());
+        let regime =
+            analytics_core::validation::classify_regime(candles, decision_time, 30, 1.5, 0.3);
+        let mut evidence = Vec::new();
+        let mut push = |source, direction: Option<analytics_core::hierarchy::Direction>| {
+            if let Some(direction) = direction {
+                evidence.push(analytics_core::RegimeDirectionalEvidence { source, direction });
+            }
+        };
+        use analytics_core::RegimeEvidenceSource as Source;
+        push(
+            Source::Statistical,
+            hierarchy
+                .conditioned_lower
+                .as_ref()
+                .map(|analysis| analysis.direction),
+        );
+        push(
+            Source::Structure,
+            structure_hierarchy.as_ref().and_then(|report| {
+                report
+                    .conditioned_lower
+                    .as_ref()
+                    .map(|analysis| analysis.direction)
+            }),
+        );
+        push(
+            Source::Markov,
+            match markov_evidence {
+                MarkovEvidence::Direction(direction) => Some(direction),
+                MarkovEvidence::NotAnalyzed | MarkovEvidence::Unavailable => None,
+            },
+        );
+        push(Source::Indicators, indicator_concepts.direction);
+        let specialist_is_directional =
+            analytics_core::top_down_specialists::SpecialistStatus::Directional;
+        push(
+            Source::Patterns,
+            (specialist_analysis.patterns.status == specialist_is_directional)
+                .then_some(specialist_analysis.patterns.direction)
+                .flatten(),
+        );
+        push(
+            Source::Liquidity,
+            (specialist_analysis.liquidity.status == specialist_is_directional)
+                .then_some(specialist_analysis.liquidity.direction)
+                .flatten(),
+        );
+        push(
+            Source::OrderFlow,
+            (specialist_analysis.order_flow.status == specialist_is_directional)
+                .then_some(specialist_analysis.order_flow.direction)
+                .flatten(),
+        );
+        push(
+            Source::Specialized,
+            specialized.as_ref().and_then(|report| {
+                report.finest_setup.as_ref().map(|setup| {
+                    if setup.direction_bias > 0.0 {
+                        analytics_core::hierarchy::Direction::Bullish
+                    } else if setup.direction_bias < 0.0 {
+                        analytics_core::hierarchy::Direction::Bearish
+                    } else {
+                        analytics_core::hierarchy::Direction::Neutral
+                    }
+                })
+            }),
+        );
+        push(Source::Scanner, scanner_direction);
+        analytics_core::fuse_fixed_regime_evidence(regime, &evidence).ok()
+    });
+
     let conclusion = consolidate_market_conclusion(
         &hierarchy,
         structure_hierarchy.as_ref(),
@@ -3448,7 +3590,8 @@ async fn analyze_market_conclusion_tool(
         calibration.as_ref(),
         Some(&specialist_analysis),
         markov_evidence,
-    );
+    )
+    .with_regime_fusion(regime_fusion);
     let top_down_market_context =
         serde_json::to_value(hierarchy).map_err(|error| AgentError::ToolFailed {
             tool: TOOL.into(),
@@ -3492,12 +3635,33 @@ async fn analyze_market_conclusion_tool(
             tool: TOOL.into(),
             reason: error.to_string(),
         })?;
+    let options_positioning = match ctx.data.options_chains(&symbol).await {
+        Ok(None) => json!({
+            "status": "unavailable",
+            "reason": "the configured market-data source does not provide an options chain for this symbol",
+        }),
+        Ok(Some(options)) => json!({
+            "status": "available",
+            "provider": options.provider,
+            "open_interest_delay_seconds": options.open_interest_delay_seconds,
+            "expiries": options.chains.iter().map(|chain| json!({
+                "chain": chain,
+                "positioning": analytics_core::analyze_positioning(chain),
+            })).collect::<Vec<_>>(),
+            "note": options.limitation,
+        }),
+        Err(error) => json!({
+            "status": "unavailable",
+            "reason": error.to_string(),
+        }),
+    };
 
     Ok(json!({
         "symbol": symbol,
         "analysis_order": "coarse_to_fine",
         "top_down_market_context": top_down_market_context,
         "market_state_frames": market_state_frames,
+        "trade_timestamp_hawkes": hawkes_event_frames,
         "markov_analysis": markov_analysis,
         "research_lab": research_lab,
         "kronos_forecast": kronos_forecast,
@@ -3510,8 +3674,10 @@ async fn analyze_market_conclusion_tool(
         "indicator_heatmap": indicator_heatmap,
         "indicator_concepts": indicator_concepts,
         "top_down_specialists": top_down_specialists,
+        "market_data_limitations": ctx.data.market_data_limitations(&symbol),
+        "options_positioning": options_positioning,
         "conclusion": conclusion,
-        "note": "the conclusion preserves statistical, Markov, structure, pattern, zone, liquidity, order-flow, setup, research, jump, and calibration evidence as separate components; Markov features use candles rather than trade-tick aggressors, missing trade ticks make footprint evidence explicitly unavailable, Kronos output is an optional scenario, and no combined probability or trade execution is fabricated",
+        "note": "the conclusion preserves statistical, Markov, structure, pattern, zone, liquidity, order-flow, setup, research, jump, and calibration evidence as separate components; trade-timestamp Hawkes uses an empirical event-size threshold and fixed kernel parameters, not a fitted model or causal evidence; the optional fixed-weight regime diagnostic is not learned, calibrated, probabilistic, or allowed to override the master direction; Markov features use candles rather than trade-tick aggressors, missing trade ticks make footprint evidence explicitly unavailable, Kronos output is an optional scenario, and no combined probability or trade execution is fabricated",
     }))
 }
 
@@ -5742,7 +5908,7 @@ async fn remember(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, AgentErr
             return Err(AgentError::InvalidToolArgs {
                 tool: TOOL.into(),
                 reason: "`symbol` must be a non-empty string when given".into(),
-            })
+            });
         }
     };
     // The scope shape is checked *here*, in the model's vocabulary, before the
@@ -5830,7 +5996,7 @@ async fn forget_memory(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, Age
             return Err(AgentError::InvalidToolArgs {
                 tool: TOOL.into(),
                 reason: "`symbol` must be a non-empty string when given".into(),
-            })
+            });
         }
     };
     let (_source, Some(writer), user_id) = memory_parts(ctx, TOOL)? else {
@@ -5912,7 +6078,7 @@ async fn take_snapshot(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, Age
             return Err(AgentError::InvalidToolArgs {
                 tool: TOOL.into(),
                 reason: "`note` must be a non-empty string when given".into(),
-            })
+            });
         }
     };
     let tags: Vec<String> = match args.get("tags") {
@@ -5930,7 +6096,7 @@ async fn take_snapshot(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, Age
             return Err(AgentError::InvalidToolArgs {
                 tool: TOOL.into(),
                 reason: "`tags` must be an array of strings when given".into(),
-            })
+            });
         }
     };
     let (store, user_id) = snapshot_parts(ctx, TOOL)?;
@@ -6125,7 +6291,7 @@ async fn compare_snapshots(ctx: &ToolContext<'_>, args: &Value) -> Result<Value,
                 reason: "pass `id_a` and `id_b`, or just `symbol` for its two \
                          most recent snapshots"
                     .into(),
-            })
+            });
         }
     };
 
@@ -6810,18 +6976,20 @@ mod tests {
                 .len(),
             2
         );
-        assert!(consolidated["market_state_frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|frame| frame["market_state"]["cvd"].is_number()
-                && frame["market_state"]["vwap"].is_number()
-                && frame["market_state"]["provenance"].is_object()
-                && frame["trade_ticks"]["status"] == "unavailable"
-                && frame["market_state"]["absorption"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()));
+        assert!(
+            consolidated["market_state_frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|frame| frame["market_state"]["cvd"].is_number()
+                    && frame["market_state"]["vwap"].is_number()
+                    && frame["market_state"]["provenance"].is_object()
+                    && frame["trade_ticks"]["status"] == "unavailable"
+                    && frame["market_state"]["absorption"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty())
+        );
         assert_eq!(consolidated["markov_analysis"]["status"], "available");
         assert_eq!(
             consolidated["markov_analysis"]["report"]["frames"]
@@ -6836,6 +7004,19 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+        assert!(consolidated["research_lab"]["cross_scale_dependencies"].is_array());
+        assert!(
+            consolidated["research_lab"]["frame_reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|frame| frame["wavelet_scales"].is_array()
+                    && frame.get("particle_filter").is_some()
+                    && frame.get("extreme_value").is_some()
+                    && frame.get("hawkes").is_some()
+                    && frame.get("conformal_one_step_return").is_some()
+                    && frame.get("bocpd_run_length").is_some())
         );
         assert_eq!(
             consolidated["opportunity_unification"]["status"],
@@ -6878,13 +7059,15 @@ mod tests {
                 .len(),
             2
         );
-        assert!(consolidated["top_down_specialists"]["order_flow"]["frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|frame| frame["status"] == "insufficient_data"
-                && frame["evidence"]["net_delta"].is_null()
-                && frame["evidence"]["unavailable_reason"].is_string()));
+        assert!(
+            consolidated["top_down_specialists"]["order_flow"]["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|frame| frame["status"] == "insufficient_data"
+                    && frame["evidence"]["net_delta"].is_null()
+                    && frame["evidence"]["unavailable_reason"].is_string())
+        );
         assert!(consolidated["conclusion"]["pattern_alignment"].is_string());
         assert!(consolidated["conclusion"]["liquidity_alignment"].is_string());
         assert_eq!(
@@ -7506,11 +7689,13 @@ mod tests {
         assert_eq!(out["timeframe_results"].as_array().unwrap().len(), 2);
         assert_eq!(out["evidence"].as_array().unwrap().len(), 2);
         assert_eq!(out["uncertainty"]["probability_calibrated"], false);
-        assert!(out["uncertainty"]["limitations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|line| line.as_str().unwrap().contains("probability")));
+        assert!(
+            out["uncertainty"]["limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line.as_str().unwrap().contains("probability"))
+        );
     }
 
     #[tokio::test]
@@ -7538,17 +7723,23 @@ mod tests {
             .map(|f| f["engine"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(findings.len(), 6, "engines: {names:?}");
-        assert!(findings
-            .iter()
-            .any(|f| f["engine"] == "structural_discovery"));
-        assert!(findings
-            .iter()
-            .any(|f| f["engine"] == "prediction_validation"));
-        assert!(out["limitations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l.as_str().unwrap().contains("probabilit")));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["engine"] == "structural_discovery")
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["engine"] == "prediction_validation")
+        );
+        assert!(
+            out["limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l.as_str().unwrap().contains("probabilit"))
+        );
     }
 
     #[tokio::test]

@@ -40,8 +40,11 @@ pub mod concepts;
 pub mod deriv;
 #[cfg(feature = "net")]
 pub mod deriv_trade;
+#[cfg(feature = "net")]
+pub mod deribit_options;
 pub mod econ;
 pub mod error;
+pub mod external_candles;
 #[cfg(feature = "net")]
 pub mod exchanges;
 pub mod fred;
@@ -60,6 +63,11 @@ pub mod window;
 
 #[cfg(feature = "net")]
 pub use backfill::{BackfillClient, BackfillSource};
+#[cfg(feature = "net")]
+pub use deribit_options::{
+    currency_for_symbol as deribit_currency_for_symbol, DeribitOptionsClient,
+    OPEN_INTEREST_DELAY_SECONDS,
+};
 pub use bus::{MarketBusRegistry, MarketEventBus};
 pub use candle_builder::{
     CandleBuilder, MultiTimeframeCandleBuilder, LIVE_TIMEFRAMES, STANDARD_TIMEFRAMES,

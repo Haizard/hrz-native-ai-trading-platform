@@ -32,8 +32,8 @@
 
 use std::sync::Arc;
 
-use analytics_core::types::{Candle, Trade};
 use analytics_core::Timeframe;
+use analytics_core::types::{Candle, Trade};
 use async_trait::async_trait;
 
 use market_data::{Window, WindowService};
@@ -141,6 +141,44 @@ impl MarketDataSource for WindowMarketData {
             .await
             .map(|window| window.candles.last().map(|c| c.open_time))
             .map_err(|e| Self::unavailable(&symbol, timeframe.to_string(), e.to_string()))
+    }
+
+    async fn options_chains(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<ai_agent::tools::OptionsMarketData>, AgentError> {
+        let Some(currency) = market_data::deribit_currency_for_symbol(symbol) else {
+            return Ok(None);
+        };
+        let Some(chains) = self
+            .windows
+            .options_chains(currency)
+            .await
+            .map_err(|error| Self::unavailable(symbol, "options", error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ai_agent::tools::OptionsMarketData {
+            provider: "Deribit public market data".to_string(),
+            open_interest_delay_seconds: Some(market_data::OPEN_INTEREST_DELAY_SECONDS),
+            chains,
+            limitation: "Open interest is delayed by eight hours. Positioning and dealer-gamma fields are proxies, not actual dealer books or live dealer exposure.".to_string(),
+        }))
+    }
+
+    fn market_data_limitations(&self, symbol: &str) -> Vec<String> {
+        match market_data::broker::VenueSymbol::parse(symbol)
+            .broker
+            .as_str()
+        {
+            "alpaca" => vec![
+                "Alpaca uses IEX-only coverage on the free feed, whose historical entitlement is limited to recent data. OHLCV bars do not include aggressor-side volume or live trade ticks.".to_string(),
+            ],
+            "oanda" => vec![
+                "OANDA bars use mid prices. The provider's candle volume is a quote count and is discarded; no traded volume, aggressor-side split, or live trade ticks are supplied.".to_string(),
+            ],
+            _ => Vec::new(),
+        }
     }
 }
 

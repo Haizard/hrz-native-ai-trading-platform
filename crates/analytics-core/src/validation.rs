@@ -176,6 +176,37 @@ pub struct ValidationReport {
     pub limitations: Vec<String>,
 }
 
+/// One deterministic discipline's chronological test report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisciplineCompetitionEntry {
+    /// Registered deterministic discipline identifier.
+    pub discipline: String,
+    /// Hierarchy-ablation results for the same untouched chronological split.
+    pub report: ValidationReport,
+}
+
+/// Compare every registered deterministic discipline on the same chronological
+/// split and hierarchy ladder.
+///
+/// This evaluates existing fixed algorithms; it does not fit model parameters,
+/// select a winner, or authorize deployment. Neural/learned architectures are
+/// not registered as disciplines here.
+pub fn compare_disciplines(
+    series: &[(Timeframe, Vec<Candle>)],
+    ladder: &[Timeframe],
+    config: &ValidationConfig,
+) -> Result<Vec<DisciplineCompetitionEntry>, String> {
+    crate::disciplines::all_disciplines()
+        .iter()
+        .map(|(discipline, _)| {
+            Ok(DisciplineCompetitionEntry {
+                discipline: (*discipline).to_string(),
+                report: compare_hierarchies(series, ladder, discipline, config)?,
+            })
+        })
+        .collect()
+}
+
 /// Decision counts per split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitCounts {
@@ -659,6 +690,31 @@ mod tests {
                 test: 7
             }
         );
+    }
+
+    #[test]
+    fn discipline_competition_uses_registered_fixed_disciplines() {
+        let candles = series(Timeframe::M1, 120);
+        let config = ValidationConfig {
+            horizon_bars: 2,
+            min_completed: 8,
+            train_fraction: 0.5,
+            embargo_bars: 2,
+            min_directional_samples: 1,
+            ..ValidationConfig::default()
+        };
+        let reports =
+            compare_disciplines(&[(Timeframe::M1, candles)], &[Timeframe::M1], &config).unwrap();
+        assert_eq!(reports.len(), crate::disciplines::all_disciplines().len());
+        assert!(reports.iter().any(|entry| entry.discipline == "bayesian"));
+        assert!(reports
+            .iter()
+            .all(|entry| !entry.discipline.to_ascii_lowercase().contains("neural")));
+        assert!(reports.iter().all(|entry| entry
+            .report
+            .limitations
+            .iter()
+            .any(|limitation| limitation.contains("untouched test"))));
     }
 
     #[test]

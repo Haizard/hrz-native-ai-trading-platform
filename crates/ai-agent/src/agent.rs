@@ -2867,7 +2867,10 @@ fn ask_system_prompt(
         "6. Every trade thesis requires a successful `analyze_market_conclusion` \
          result. It includes the statistical, structural and Markov hierarchies; \
          per-frame MarketState metrics with data provenance; per-timeframe \
-         research-lab findings; scanner and specialized setup comparisons; a \
+         research-lab findings, including BOCPD run length, local-level particle \
+         uncertainty, Haar/multifractal structure, fixed-kernel jump clustering, \
+         empirical tail estimates, and one-step conformal intervals when \
+         calibration samples exist; scanner and specialized setup comparisons; a \
          separate opportunity-policy decision; timeframe-local jumps; optional \
          calibration; and top-down reports for indicator families, confirmed \
          patterns, zones, liquidity reclaims, and trade-backed order flow. \
@@ -2876,7 +2879,9 @@ fn ask_system_prompt(
          unavailable rather than inferred. Kronos forecasts are optional \
          scenarios, never directional evidence. Volatility is risk context, \
          jump activity is not a directional vote, calibration qualifies \
-         historical reliability only, and evidence strength is not a \
+         historical reliability only, cross-scale circular-shift diagnostics \
+         are exploratory rather than causal, conformal coverage is not \
+         guaranteed under regime change, and evidence strength is not a \
          probability. If required master report objects are missing, do not \
          submit a trade thesis; explicitly unavailable sub-evidence is a data \
          limitation, not a neutral signal.\n\n",
@@ -3659,6 +3664,11 @@ fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
             && entry
                 .result
                 .pointer("/research_lab/frame_reports")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/research_lab/cross_scale_dependencies")
                 .and_then(serde_json::Value::as_array)
                 .is_some()
             && entry
@@ -5307,7 +5317,10 @@ mod tests {
                 "indicator_heatmap": {"frames": []},
                 "markov_analysis": {"status": "available"},
                 "market_state_frames": [],
-                "research_lab": {"frame_reports": []},
+                "research_lab": {
+                    "frame_reports": [],
+                    "cross_scale_dependencies": [],
+                },
                 "opportunity_unification": {"status": "available"},
                 "kronos_forecast": {"status": "not_requested"},
                 "top_down_specialists": {

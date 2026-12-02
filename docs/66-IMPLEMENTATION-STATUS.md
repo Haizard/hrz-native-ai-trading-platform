@@ -11,32 +11,98 @@ reader can distinguish working code from research intent.
 | Synchronized multiscale observations, no look-ahead, data quality | `analytics-core/src/multiscale.rs` | `MultiTimeframeObservation` |
 | Top-down analysis with higher-frame reinforcement/veto | `analytics-core/src/hierarchy.rs` | `HierarchicalAnalyzer`, `conditioned_lower` |
 | Deterministic discipline adapters (11) | `analytics-core/src/disciplines.rs` | `structure`, `hidden_state`, `bayesian`, `volatility`, `information`, `change_point`, `statistical`, `representation`, `nonlinear`, `bayesian_online`, `rough_volatility` |
-| Cross-scale categorical dependence and reconstruction | `analytics-core/src/cross_scale.rs` | `reconstruct_multiscale`, `measure_dependency` |
+| Cross-scale categorical dependence, return transfer entropy, and circular-shift diagnostic | `analytics-core/src/cross_scale.rs` | `reconstruct_multiscale`, `measure_dependency` |
 | Six-engine market reverse-engineering lab | `analytics-core/src/research_lab.rs` | `run_lab`, agent tool `reverse_engineer_market` |
 | Deterministic NEURO-MARKET primitives (masked reconstruction, signatures, similarity) | `analytics-core/src/neuro_market.rs` | `representation` discipline |
-| Transfer entropy, Hurst/Haar/recurrence, particle filter, BOCPD, EGARCH | `analytics-core/src/research_methods.rs` | `transfer_entropy`, `hurst_exponent`, `particle_filter`, `bocpd`, `egarch`, plus `nonlinear`, `bayesian_online`, `rough_volatility` disciplines |
+| Transfer entropy, multiresolution Haar, Hurst/multifractal, particle uncertainty, BOCPD, EGARCH, empirical EVT, split conformal | `analytics-core/src/research_methods.rs` | deterministic estimators; multi-frame research report includes per-frame results |
+| Fixed-kernel Hawkes-style event clustering | `analytics-core/src/complexity_methods.rs` | Candle-return `hawkes_from_returns` and timestamped large-trade `hawkes_from_trades`; no point-process parameter fitting |
 | Participant simulation, participant/dealer proxies, cross-market TE | `analytics-core/src/market_mechanics.rs` | `simulate_participants`, `estimate_participant_mix`, `estimate_dealer_state`, `cross_market_transfer_entropy` |
 | Hierarchical coupling of the seven Markov engines | `crates/hierarchical-intelligence` | `analyze_markov_hierarchy` tool |
 | Strategy Intelligence Framework: per-chart policies, unified pipeline, discovery | `analytics-core/src/strategy_intelligence.rs` | `unify_opportunities` tool |
 | Market Opportunity Memory | `analytics-core/src/opportunity_memory.rs`, migration `0024/0025` | `OpportunityMemory` core + `POST/GET /analytics/opportunities`, `/settle` |
 | Five-stage opportunity scanner and setup proposals | `analytics-core/src/opportunity_scanner.rs` | `scan_instrument`, `SetupProposal` |
 | Chronological validation with ablations, regimes and costs | `analytics-core/src/validation.rs` | `compare_hierarchies`, `validate_history` example, `cargo xtask validate-hierarchy` |
+| Same-split deterministic discipline competition | `analytics-core/src/validation.rs` | `compare_disciplines`, `cargo xtask validate-hierarchy --all-disciplines` |
+| Fixed regime-conditioned evidence weighting | `analytics-core/src/regime_ensemble.rs` | Optional diagnostic in the master market conclusion; weights are policy constants, not learned or calibrated |
 | Outcome recording and drift/promotion gate | `analytics-core/src/continuous_learning.rs`, migration `0023` | `POST /analytics/predictions`, `/settle`, `GET /analytics/drift` |
 | Agent tools | `ai-agent/src/tools.rs`, `modes.rs` | `analyze_multiscale`, `analyze_heatmap`, `reverse_engineer_market`, `analyze_markov_hierarchy`, `unify_opportunities`, `kronos_forecast`, `fit_hierarchical_hmm` |
 | HTTP and shell | `api-gateway/src/multiscale_routes.rs`, `analytics_routes.rs`, `kronos_routes.rs`, `frontend/app/app.js` | `GET /scan/multiscale`, `/analytics/*`, `GET /kronos/forecast`, **Core scan** button, chart overlays |
+| Public Deribit options context | `market-data/src/deribit_options.rs`, `api-gateway/src/market_data.rs` | BTC/ETH option chains in `analyze_market_conclusion`; open interest is delayed eight hours and dealer fields remain proxies |
+| Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<symbol>` using the free IEX feed; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
+| Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN`; provider quote counts are not treated as traded volume |
 
-## Remaining research items — now implemented
+## Existing statistical models
 
 | Discussion item | Where | Exposed as |
 |---|---|---|
 | Hierarchical/coupled hidden states and switching state-space | `analytics-core/src/hierarchical_state_space.rs` | `analyze_coupled_states`, `switching_kalman` |
-| Genuine EM-trained hierarchical HMM (higher state conditions lower transitions) | `crates/hierarchical-intelligence/src/hierarchical_hmm.rs` | `fit_hierarchical_hmm`, agent tool `fit_hierarchical_hmm` |
+| EM-trained hierarchical HMM (higher state conditions lower transitions) | `crates/hierarchical-intelligence/src/hierarchical_hmm.rs` | `fit_hierarchical_hmm`, agent tool `fit_hierarchical_hmm`; user chose to retain this existing fitting capability |
 | Options positioning and dealer behaviour | `analytics-core/src/options_positioning.rs` | `analyze_positioning` from a supplied chain |
 | Rough volatility | `analytics-core/src/complexity_methods.rs` | `rough_volatility` |
 | Full transfer-entropy market network | `analytics-core/src/complexity_methods.rs` | `market_network` |
 | Fractal/multifractal and recurrence quantification | `analytics-core/src/complexity_methods.rs` | `multifractal_exponents`, `recurrence_quantification` |
 | Market manipulation / liquidity engineering | `analytics-core/src/liquidity_forensics.rs` | `analyze_liquidity_forensics` |
 | Strategy discovery with validation | `analytics-core/src/strategy_discovery.rs` | `validate_discovered_rules` |
+
+These are not all wired into `analyze_market_conclusion`. Current new
+non-learning metrics are surfaced by `research_lab.frame_reports`; cross-scale
+transfer entropy is in `research_lab.cross_scale_dependencies`. Existing
+HHSMM duration summaries exclude the right-censored current regime run and
+report a conditional duration hazard.
+
+Run the discipline competition against stored candle history with:
+
+```sh
+cargo xtask validate-hierarchy --symbol BTCUSDT \
+  --timeframes 1h,15m,5m --from 2026-01-01 --to 2026-06-01 \
+  --all-disciplines
+```
+
+It applies the same chronological split, embargo, cost assumption and ladder
+variants to each registered deterministic discipline. It reports comparisons
+only; it does not select, promote, or suspend an engine.
+
+The master conclusion also includes an optional fixed-weight fusion diagnostic
+when the finest frame has at least 120 completed candles. It classifies the
+current regime using only closed candles, applies transparent constant
+source/regime weights, and reports a signed score rather than a probability.
+This is a research heuristic, not a validated ensemble, and it cannot override
+the statistical hierarchy or authorize a setup.
+
+## Deliberately not implemented
+
+No new neural or learned architecture is being added: no Mamba, trainable
+Transformer/cross-timeframe attention, TCN/CNN, VAE/self-supervised training,
+learned mixture-of-experts gate, or GNN. Existing pretrained Kronos inference
+and existing market-data fitting (MS-AR and the separately callable
+Baum-Welch HMM tool) remain because the user explicitly chose to keep existing
+fitting. No new parameter fitting is used for Hawkes-style diagnostics,
+particle estimates, tail estimates, or conformal intervals. Dynamic Bayesian
+network/causal discovery is also not represented by the exploratory
+information-theory metrics.
+
+## Status of the 18 proposed techniques
+
+| # | Technique | Status under the no-new-learning scope |
+|---:|---|---|
+| 1 | Hierarchical HMM / HSMM | Separate HMM fitting and empirical HSMM duration summaries exist; not one jointly fitted hierarchical semi-Markov model. Existing fitting retained by user choice. |
+| 2 | BOCPD | Fixed-parameter Gaussian-mean run-length diagnostic, available per timeframe. |
+| 3 | Particle filters | Fixed-parameter local-level filter with posterior uncertainty, available per timeframe; not nonlinear multi-regime tracking. |
+| 4 | MS-AR | Existing per-regime regression is retained; not a new fully probabilistic switching-AR inference engine. |
+| 5 | Mamba | Excluded: learned neural state-space model. |
+| 6 | Hierarchical Transformer | Excluded as a new learned feature. Pretrained Kronos remains an optional, independent per-frame forecast; it is not joint cross-timeframe conditioning. |
+| 7 | TCN / dilated CNN | Excluded: learned neural model. |
+| 8 | VAE / self-supervised representation learning | Excluded: learning/training. Existing fixed market signatures are deterministic, not a VAE. |
+| 9 | Mixture of Experts | No learned gate or regime-trained experts. A fixed regime-conditioned evidence diagnostic is available; it is not an adaptive or calibrated MoE. |
+| 10 | Hawkes processes | Fixed-kernel OHLC-return and exact trade-timestamp event-clustering diagnostics; size threshold is empirical, kernel parameters are fixed, and this is not a fitted or multivariate Hawkes model. |
+| 11 | Wavelets | Multiresolution Haar energies available per timeframe; not an arbitrary-wavelet research suite. |
+| 12 | Fractal / multifractal | Existing Hurst and generalized-Hurst diagnostics; significance and robustness limits remain. |
+| 13 | Transfer entropy | Cross-timeframe and cross-market estimates with deterministic shift diagnostics; exploratory, not causal proof. |
+| 14 | EVT | Empirical Hill tail-index summary on absolute returns; not a fitted tail forecast or jump-timing model. |
+| 15 | Conformal prediction | One-step interval from historical rolling-naive residuals; nominal coverage is not guaranteed for dependent or drifting markets. |
+| 16 | GNN | Excluded: learned graph model. Existing transfer-entropy market network is a deterministic graph diagnostic, not a GNN. |
+| 17 | Dynamic Bayesian Networks / causal discovery | Not implemented; information dependence is not causality. |
+| 18 | Probabilistic ensembles | Fixed regime-conditioned evidence weighting and separate empirical calibration are available; no calibrated regime-conditioned probability distribution or learned gate is claimed. |
 
 ## Pretrained neural inference (no training step)
 
@@ -99,13 +165,21 @@ the pending setups. No LLM is involved.
   weights and deterministic encoders, not to train on this machine. Future
   work could train a dedicated model, but it is not required to use the neural
   feature.
-- **Universal multi-broker scanner across Forex/equities.** The funnel and
-  instrument profiles exist; live data sources are still Binance/Deriv gold.
+- **Universal multi-broker scanner across Forex/equities.** Namespaced
+  Alpaca/IEX and OANDA-practice historical candle reads are available when
+  configured. There are no live Alpaca/OANDA feeds, provider-wide instrument
+  discovery, or automatic cross-market watchlist scanner. Alpaca's free feed
+  is IEX-only and its free historical entitlement is limited to recent data;
+  OANDA requires a v20 practice account and token. These adapters do not
+  provide aggressor-side volume, so delta/tick tools remain unavailable.
+  OANDA's quote-count field is discarded rather than represented as traded
+  volume; Alpaca volume is real IEX share volume, but not a consolidated tape.
 - **Full agent-based market simulation as a live signal.** The four-class
   simulation is a research instrument; it is not fitted to a venue or used to
   make decisions.
-- **Real options/dealer data feeds.** Proxies accept a caller-supplied chain;
-  the platform does not fetch options data.
+- **Live options/dealer positioning.** Deribit public option chains are
+  fetched for BTC/ETH and exposed as context. Open interest is delayed eight
+  hours; this is not live dealer positioning or an actual dealer book.
 - **Automatic execution from Core Analytics findings.** Setups remain proposals
   behind strategy rules and the existing risk/live gate.
 - **Promoted multiscale signal.** Validation does not support promotion

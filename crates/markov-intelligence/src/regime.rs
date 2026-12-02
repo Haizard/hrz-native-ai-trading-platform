@@ -136,6 +136,25 @@ impl Hsmm {
         self.durations.entry(current).or_default().push(length);
     }
 
+    /// Observe runs from an unfinished sequence, excluding its right-censored
+    /// final run from completed-duration statistics.
+    pub fn observe_right_censored(&mut self, sequence: &[Regime]) {
+        if sequence.len() < 2 {
+            return;
+        }
+        let mut current = sequence[0];
+        let mut length = 1usize;
+        for &regime in &sequence[1..] {
+            if regime == current {
+                length += 1;
+            } else {
+                self.durations.entry(current).or_default().push(length);
+                current = regime;
+                length = 1;
+            }
+        }
+    }
+
     /// Mean observed duration in bars.
     pub fn expected_duration(&self, regime: Regime) -> Option<f64> {
         let samples = self.durations.get(&regime)?;
@@ -159,6 +178,19 @@ impl Hsmm {
             .filter(|length| **length <= elapsed.max(1))
             .count();
         ended as f64 / samples.len() as f64
+    }
+
+    /// Empirical discrete-time hazard at `elapsed`, conditional on the state
+    /// having persisted at least that long.
+    pub fn hazard_at(&self, regime: Regime, elapsed: usize) -> Option<f64> {
+        let samples = self.durations.get(&regime)?;
+        let elapsed = elapsed.max(1);
+        let at_risk = samples.iter().filter(|length| **length >= elapsed).count();
+        if at_risk == 0 {
+            return None;
+        }
+        let ended = samples.iter().filter(|length| **length == elapsed).count();
+        Some(ended as f64 / at_risk as f64)
     }
 }
 
@@ -194,5 +226,20 @@ mod tests {
         assert_eq!(hsmm.expected_duration(Regime::Sideways), Some(2.0));
         assert_eq!(hsmm.transition_probability_after(Regime::BullTrend, 2), 0.0);
         assert_eq!(hsmm.transition_probability_after(Regime::BullTrend, 3), 1.0);
+        assert_eq!(hsmm.hazard_at(Regime::BullTrend, 3), Some(1.0));
+    }
+
+    #[test]
+    fn right_censored_current_run_is_not_counted_as_completed() {
+        let mut hsmm = Hsmm::default();
+        hsmm.observe_right_censored(&[
+            Regime::BullTrend,
+            Regime::BullTrend,
+            Regime::Sideways,
+            Regime::Sideways,
+            Regime::Sideways,
+        ]);
+        assert_eq!(hsmm.expected_duration(Regime::BullTrend), Some(2.0));
+        assert_eq!(hsmm.expected_duration(Regime::Sideways), None);
     }
 }

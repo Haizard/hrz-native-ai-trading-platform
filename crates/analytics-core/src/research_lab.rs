@@ -11,12 +11,20 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::cross_scale::reconstruct;
+use crate::complexity_methods::{
+    hawkes_from_returns, multifractal_exponents, HawkesConfig, HawkesReport, MultifractalReport,
+};
+use crate::cross_scale::{reconstruct, CrossScaleDependency, MultiscaleReconstruction};
 use crate::disciplines::{analyze_hidden_state, analyze_structure};
 use crate::forecast::{bootstrap_forecast, ForecastSpec};
 use crate::hierarchy::Direction;
 use crate::market_mechanics::{estimate_dealer_state, estimate_participant_mix};
 use crate::multiscale::{MultiTimeframeObservation, TimeframeObservation};
+use crate::research_methods::{
+    bocpd, extreme_value_tail, hurst_exponent, particle_filter_distribution,
+    split_conformal_interval, wavelet_multiresolution, ConformalInterval, ExtremeValueReport,
+    ParticleFilterStep, WaveletScaleEnergy,
+};
 use crate::types::{Candle, Timeframe};
 
 /// The six engines, in the order the research programme defines them.
@@ -96,6 +104,30 @@ pub struct LabFrameReport {
     pub findings: Vec<LabFinding>,
     /// Seeded scenario cone for this frame, when enough returns are available.
     pub scenario: Option<ScenarioSummary>,
+    /// Multi-resolution Haar detail energies over log returns.
+    #[serde(default)]
+    pub wavelet_scales: Vec<WaveletScaleEnergy>,
+    /// Hurst persistence estimate over frame log returns.
+    #[serde(default)]
+    pub hurst_exponent: Option<f64>,
+    /// Generalized Hurst estimates; unavailable when the frame is too short.
+    #[serde(default)]
+    pub multifractal: Option<MultifractalReport>,
+    /// Fixed-parameter local-level filter posterior for the newest close.
+    #[serde(default)]
+    pub particle_filter: Option<ParticleFilterStep>,
+    /// Empirical absolute-return tail estimate, when enough exceedances exist.
+    #[serde(default)]
+    pub extreme_value: Option<ExtremeValueReport>,
+    /// Fixed-kernel event-clustering diagnostic from candle-derived jumps.
+    #[serde(default)]
+    pub hawkes: Option<HawkesReport>,
+    /// One-step log-return interval from trailing absolute residuals.
+    #[serde(default)]
+    pub conformal_one_step_return: Option<ConformalInterval>,
+    /// BOCPD's newest most-probable run length, in completed bars.
+    #[serde(default)]
+    pub bocpd_run_length: Option<usize>,
 }
 
 /// Result of running all six engines.
@@ -110,6 +142,10 @@ pub struct LabReport {
     /// Per-timeframe findings and scenario summaries, ordered coarse-to-fine.
     #[serde(default)]
     pub frame_reports: Vec<LabFrameReport>,
+    /// Cross-frame dependence, including directional transfer entropy when
+    /// enough aligned samples are available.
+    #[serde(default)]
+    pub cross_scale_dependencies: Vec<CrossScaleDependency>,
     /// Scenario cone, when the bootstrap engine had enough returns.
     pub scenarios: Option<ScenarioSummary>,
     /// Majority direction of finest-frame and cross-scale evidence findings;
@@ -208,8 +244,10 @@ fn market_state_finding(frame: &TimeframeObservation, min_bars: usize) -> Option
     })
 }
 
-fn information_finding(observation: &MultiTimeframeObservation) -> Option<LabFinding> {
-    let reconstruction = reconstruct(observation);
+fn information_finding(
+    observation: &MultiTimeframeObservation,
+    reconstruction: &MultiscaleReconstruction,
+) -> Option<LabFinding> {
     let Some(strongest) = reconstruction
         .dependencies
         .iter()
@@ -230,15 +268,22 @@ fn information_finding(observation: &MultiTimeframeObservation) -> Option<LabFin
         direction: reconstruction.consensus,
         evidence_strength: bounded(strongest.normalized_dependence),
         observation: format!(
-            "{} -> {} dependence {:.3} bits over {} aligned bars ({})",
+            "{} -> {} mutual information {:.3} bits over {} aligned bars; transfer entropy {}; whole-bar circular-shift p-value {}; shifts {}; {}",
             strongest.higher_timeframe,
             strongest.lower_timeframe,
             strongest.mutual_information_bits,
             strongest.samples,
+            strongest
+                .transfer_entropy_bits
+                .map_or_else(|| "unavailable".to_string(), |value| format!("{value:.3} bits")),
+            strongest
+                .transfer_entropy_shift_p_value
+                .map_or_else(|| "unavailable".to_string(), |value| format!("{value:.3}")),
+            strongest.transfer_entropy_shift_count,
             if strongest.statistical_significance.is_none() {
-                "significance not evaluated"
+                "mutual-information significance not evaluated"
             } else {
-                "significance supplied externally"
+                "mutual-information significance supplied externally"
             }
         ),
     })
@@ -287,6 +332,90 @@ fn scenario_finding(
     (Some(finding), Some(summary))
 }
 
+fn log_returns(candles: &[Candle]) -> Vec<f64> {
+    candles
+        .windows(2)
+        .filter(|pair| pair[0].close > 0.0 && pair[1].close > 0.0)
+        .map(|pair| (pair[1].close / pair[0].close).ln())
+        .collect()
+}
+
+fn particle_filter_finding(
+    frame: &TimeframeObservation,
+    config: &LabConfig,
+) -> Option<ParticleFilterStep> {
+    if frame.completed().len() < 30 {
+        return None;
+    }
+    let closes: Vec<f64> = frame
+        .completed()
+        .iter()
+        .map(|candle| candle.close)
+        .collect();
+    let latest = *closes.last()?;
+    if latest <= 0.0 || !latest.is_finite() {
+        return None;
+    }
+    let process_noise = (latest * 0.0005).max(f64::EPSILON);
+    let observation_noise = (latest * 0.002).max(f64::EPSILON);
+    particle_filter_distribution(
+        &closes,
+        128,
+        process_noise,
+        observation_noise,
+        config.seed ^ frame.timeframe.nanos() as u64,
+    )?
+    .pop()
+}
+
+fn quantitative_frame_details(
+    frame: &TimeframeObservation,
+    config: &LabConfig,
+) -> (
+    Vec<WaveletScaleEnergy>,
+    Option<f64>,
+    Option<MultifractalReport>,
+    Option<ParticleFilterStep>,
+    Option<ExtremeValueReport>,
+    Option<HawkesReport>,
+    Option<ConformalInterval>,
+    Option<usize>,
+) {
+    let returns = log_returns(frame.completed());
+    let wavelets = if returns.len() >= 16 {
+        wavelet_multiresolution(&returns, 5).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let hurst = hurst_exponent(&returns, 2, 8);
+    let multifractal = multifractal_exponents(&returns, &[0.5, 1.0, 2.0, 3.0], 2, 16);
+    let particle = particle_filter_finding(frame, config);
+    let absolute_returns: Vec<f64> = returns.iter().map(|value| value.abs()).collect();
+    let extreme_value = extreme_value_tail(&absolute_returns, 0.8);
+    let hawkes = hawkes_from_returns(&returns, &HawkesConfig::default());
+    let residuals: Vec<f64> = returns
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .collect();
+    let conformal = (residuals.len() >= 20)
+        .then(|| split_conformal_interval(returns.last().copied()?, &residuals, 0.1))
+        .flatten();
+    let change_point = (returns.len() >= 30)
+        .then(|| bocpd(&returns, 0.05, 0.0001))
+        .flatten()
+        .and_then(|run_lengths| run_lengths.last().copied());
+    (
+        wavelets,
+        hurst,
+        multifractal,
+        particle,
+        extreme_value,
+        hawkes,
+        conformal,
+        change_point,
+    )
+}
+
 fn validation_finding() -> LabFinding {
     LabFinding {
         engine: "prediction_validation".to_string(),
@@ -306,6 +435,7 @@ fn validation_finding() -> LabFinding {
 /// requirement instead of scoring an unlabelled observation.
 #[must_use]
 pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> LabReport {
+    let reconstruction = reconstruct(observation);
     let frame_reports: Vec<_> = observation
         .frames
         .iter()
@@ -322,10 +452,28 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
             if let Some(finding) = scenario_finding {
                 findings.push(finding);
             }
+            let (
+                wavelet_scales,
+                hurst_exponent,
+                multifractal,
+                particle_filter,
+                extreme_value,
+                hawkes,
+                conformal_one_step_return,
+                bocpd_run_length,
+            ) = quantitative_frame_details(frame, config);
             LabFrameReport {
                 timeframe: frame.timeframe,
                 findings,
                 scenario,
+                wavelet_scales,
+                hurst_exponent,
+                multifractal,
+                particle_filter,
+                extreme_value,
+                hawkes,
+                conformal_one_step_return,
+                bocpd_run_length,
             }
         })
         .collect();
@@ -335,7 +483,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
         .find(|report| Some(report.timeframe) == finest_timeframe);
     let scenarios = finest_report.and_then(|report| report.scenario.clone());
     let mut findings = finest_report.map_or_else(Vec::new, |report| report.findings.clone());
-    if let Some(finding) = information_finding(observation) {
+    if let Some(finding) = information_finding(observation, &reconstruction) {
         findings.push(finding);
     }
     findings.push(validation_finding());
@@ -361,6 +509,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
         decision_timestamp: observation.decision_timestamp,
         findings,
         frame_reports,
+        cross_scale_dependencies: reconstruction.dependencies,
         scenarios,
         consensus,
         limitations: vec![
@@ -448,7 +597,13 @@ mod tests {
                 .iter()
                 .any(|finding| finding.engine == "market_state"));
             assert!(frame.scenario.is_some());
+            assert!(!frame.wavelet_scales.is_empty());
+            assert!(frame.particle_filter.is_some());
+            assert!(frame.hawkes.is_some());
+            assert!(frame.conformal_one_step_return.is_some());
+            assert!(frame.bocpd_run_length.is_some());
         }
+        assert_eq!(report.cross_scale_dependencies.len(), 3);
     }
 
     #[test]

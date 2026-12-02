@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hierarchy::Direction;
 use crate::multiscale::{MultiTimeframeObservation, TimeframeObservation};
+use crate::research_methods::transfer_entropy;
 use crate::types::{Candle, Timeframe};
 
 /// Discrete direction of one bar, used as the categorical variable.
@@ -69,6 +70,15 @@ pub struct CrossScaleDependency {
     pub samples: usize,
     /// Always `None`: significance requires out-of-sample evaluation.
     pub statistical_significance: Option<f64>,
+    /// Higher-frame return information about lower-frame returns, in bits.
+    #[serde(default)]
+    pub transfer_entropy_bits: Option<f64>,
+    /// Circular-shift p-value; exploratory, not causal evidence.
+    #[serde(default)]
+    pub transfer_entropy_shift_p_value: Option<f64>,
+    /// Number of valid circular shifts used for the diagnostic.
+    #[serde(default)]
+    pub transfer_entropy_shift_count: usize,
 }
 
 /// One frame's reconstructed condition.
@@ -186,6 +196,14 @@ pub fn measure_dependency(
     } else {
         0.0
     };
+    let (source_returns, target_returns, group_ids, high_returns) =
+        aligned_return_series(higher, lower, higher_timeframe, lower_timeframe);
+    let transfer = circular_shift_transfer_entropy(
+        &source_returns,
+        &target_returns,
+        &group_ids,
+        &high_returns,
+    );
 
     Some(CrossScaleDependency {
         higher_timeframe,
@@ -195,7 +213,89 @@ pub fn measure_dependency(
         normalized_dependence,
         samples,
         statistical_significance: None,
+        transfer_entropy_bits: transfer.map(|report| report.0),
+        transfer_entropy_shift_p_value: transfer.map(|report| report.1),
+        transfer_entropy_shift_count: transfer.map_or(0, |report| report.2),
     })
+}
+
+/// Circularly shift source-frame returns by whole high-frame bars, preserving
+/// their repeated lower-frame blocks and breaking their timestamp alignment.
+fn circular_shift_transfer_entropy(
+    source: &[f64],
+    target: &[f64],
+    group_ids: &[usize],
+    high_returns: &[f64],
+) -> Option<(f64, f64, usize)> {
+    if source.len() != target.len() || source.len() != group_ids.len() || high_returns.len() < 3 {
+        return None;
+    }
+    let observed = transfer_entropy(source, target, 3)?;
+    let shifts = high_returns.len() - 1;
+    let mut at_least_observed = 0usize;
+    for shift in 1..=shifts {
+        let shifted: Vec<f64> = group_ids
+            .iter()
+            .map(|group| high_returns[(group + shift) % high_returns.len()])
+            .collect();
+        if transfer_entropy(&shifted, target, 3).is_some_and(|value| value >= observed) {
+            at_least_observed += 1;
+        }
+    }
+    let p_value = (at_least_observed + 1) as f64 / (shifts + 1) as f64;
+    Some((observed, p_value, shifts))
+}
+
+/// Align each lower-bar return with the latest completed higher-bar return
+/// available before that lower bar began.
+fn aligned_return_series(
+    higher: &TimeframeObservation,
+    lower: &TimeframeObservation,
+    higher_timeframe: Timeframe,
+    lower_timeframe: Timeframe,
+) -> (Vec<f64>, Vec<f64>, Vec<usize>, Vec<f64>) {
+    let mut high_returns: Vec<(i64, f64)> = higher
+        .completed()
+        .windows(2)
+        .filter_map(|pair| {
+            if pair[0].close <= 0.0 || pair[1].close <= 0.0 {
+                return None;
+            }
+            let close_time = pair[1].open_time.checked_add(higher_timeframe.nanos())?;
+            Some((close_time, (pair[1].close / pair[0].close).ln()))
+        })
+        .collect();
+    high_returns.sort_by_key(|(close_time, _)| *close_time);
+    let mut source = Vec::new();
+    let mut target = Vec::new();
+    let mut group_ids = Vec::new();
+    for pair in lower.completed().windows(2) {
+        if pair[0].close <= 0.0 || pair[1].close <= 0.0 {
+            continue;
+        }
+        let Some(lower_start) = pair[0].open_time.checked_add(lower_timeframe.nanos()) else {
+            continue;
+        };
+        let high_index = high_returns.partition_point(|(close_time, _)| *close_time <= lower_start);
+        let Some(source_index) = high_index.checked_sub(1) else {
+            continue;
+        };
+        let Some((_, high_return)) = high_returns.get(source_index) else {
+            continue;
+        };
+        let low_return = (pair[1].close / pair[0].close).ln();
+        if high_return.is_finite() && low_return.is_finite() {
+            source.push(*high_return);
+            target.push(low_return);
+            group_ids.push(source_index);
+        }
+    }
+    (
+        source,
+        target,
+        group_ids,
+        high_returns.into_iter().map(|(_, value)| value).collect(),
+    )
 }
 
 fn reconstruct_frame(frame: &TimeframeObservation) -> ReconstructedFrame {
@@ -322,6 +422,49 @@ mod tests {
         MultiTimeframeObservation::new("BTCUSDT", decision, frames).unwrap()
     }
 
+    fn observation_with_history() -> MultiTimeframeObservation {
+        let decision = 40 * Timeframe::H1.nanos();
+        let high: Vec<Candle> = (0..40)
+            .map(|index| {
+                let close = 100.0 + index as f64 * 0.1 + (index % 7) as f64 * 0.2;
+                Candle {
+                    symbol: "BTCUSDT".to_string(),
+                    timeframe: Timeframe::H1,
+                    open_time: index as i64 * Timeframe::H1.nanos(),
+                    open: close - 0.1,
+                    high: close + 0.2,
+                    low: close - 0.2,
+                    close,
+                    volume: 10.0,
+                    buy_volume: 6.0,
+                    sell_volume: 4.0,
+                }
+            })
+            .collect();
+        let low: Vec<Candle> = (0..2400)
+            .map(|index| {
+                let close = 100.0 + index as f64 * 0.001 + (index % 7) as f64 * 0.01;
+                Candle {
+                    symbol: "BTCUSDT".to_string(),
+                    timeframe: Timeframe::M1,
+                    open_time: index as i64 * Timeframe::M1.nanos(),
+                    open: close - 0.002,
+                    high: close + 0.01,
+                    low: close - 0.01,
+                    close,
+                    volume: 1.0,
+                    buy_volume: 0.6,
+                    sell_volume: 0.4,
+                }
+            })
+            .collect();
+        let high =
+            Frame::from_candles(Timeframe::H1, "BTCUSDT", &high, decision, "test", 30).unwrap();
+        let low =
+            Frame::from_candles(Timeframe::M1, "BTCUSDT", &low, decision, "test", 30).unwrap();
+        MultiTimeframeObservation::new("BTCUSDT", decision, vec![high, low]).unwrap()
+    }
+
     #[test]
     fn all_frames_leaning_the_same_way_give_a_clean_consensus() {
         let result = reconstruct(&observation(true, 120));
@@ -360,6 +503,19 @@ mod tests {
                 && dependency.samples > 0
                 && dependency.statistical_significance.is_none()
         }));
+    }
+
+    #[test]
+    fn cross_scale_transfer_entropy_uses_completed_higher_frame_returns() {
+        let observation = observation_with_history();
+        let dependency = measure_dependency(&observation, Timeframe::H1, Timeframe::M1).unwrap();
+        assert!(dependency
+            .transfer_entropy_bits
+            .is_some_and(|value| value.is_finite() && value >= 0.0));
+        assert!(dependency
+            .transfer_entropy_shift_p_value
+            .is_some_and(|value| (0.0..=1.0).contains(&value)));
+        assert!(dependency.transfer_entropy_shift_count > 0);
     }
 
     #[test]

@@ -45,7 +45,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use analytics_core::{Candle, Timeframe, Trade};
+use analytics_core::{Candle, OptionsChain, Timeframe, Trade};
 
 use crate::backfill::BackfillClient;
 use crate::error::MarketDataError;
@@ -172,6 +172,9 @@ pub struct WindowService {
     live: Arc<LiveRegistry>,
     backfill: BackfillClient,
     deriv: Option<crate::deriv::DerivClient>,
+    deribit_options: Option<crate::deribit_options::DeribitOptionsClient>,
+    alpaca: Option<crate::external_candles::AlpacaClient>,
+    oanda: Option<crate::external_candles::OandaClient>,
 }
 
 impl WindowService {
@@ -187,6 +190,9 @@ impl WindowService {
             live,
             backfill,
             deriv: None,
+            deribit_options: None,
+            alpaca: None,
+            oanda: None,
         }
     }
 
@@ -196,6 +202,44 @@ impl WindowService {
     pub fn with_deriv(mut self, deriv: crate::deriv::DerivClient) -> Self {
         self.deriv = Some(deriv);
         self
+    }
+
+    /// Attach Deribit's public options market-data client.
+    #[must_use]
+    pub fn with_deribit_options(
+        mut self,
+        client: crate::deribit_options::DeribitOptionsClient,
+    ) -> Self {
+        self.deribit_options = Some(client);
+        self
+    }
+
+    /// Attach Alpaca's IEX historical-candles client.
+    #[must_use]
+    pub fn with_alpaca(mut self, client: crate::external_candles::AlpacaClient) -> Self {
+        self.alpaca = Some(client);
+        self
+    }
+
+    /// Attach OANDA's practice-account historical-candles client.
+    #[must_use]
+    pub fn with_oanda(mut self, client: crate::external_candles::OandaClient) -> Self {
+        self.oanda = Some(client);
+        self
+    }
+
+    /// Fetch option chains for a Deribit settlement currency.
+    ///
+    /// `None` means the options client was not configured. Open interest from
+    /// Deribit is delayed by eight hours; the returned data is context only.
+    pub async fn options_chains(
+        &self,
+        currency: &str,
+    ) -> Result<Option<Vec<OptionsChain>>, MarketDataError> {
+        let Some(client) = &self.deribit_options else {
+            return Ok(None);
+        };
+        client.chains(currency).await.map(Some)
     }
 
     /// The buffer this service reads.
@@ -244,6 +288,68 @@ impl WindowService {
     ) -> Result<Window, MarketDataError> {
         let symbol = symbol.to_uppercase();
         let (from_ns, to_ns) = (from_ns, to_ns.max(from_ns));
+        let namespaced = crate::broker::VenueSymbol::parse(&symbol);
+        if matches!(namespaced.broker.as_str(), "alpaca" | "oanda") {
+            if from_ns == to_ns || max_venue_bars == 0 {
+                return Ok(Window {
+                    symbol,
+                    timeframe,
+                    candles: Vec::new(),
+                    source: WindowSource::default(),
+                    gaps: 0,
+                    forming: false,
+                    trades_available: false,
+                });
+            }
+            let width = timeframe.nanos().max(1);
+            let wanted =
+                usize::try_from((to_ns.saturating_sub(from_ns)) / width).unwrap_or(usize::MAX);
+            let (fetch_from, fetch_to) = if wanted > max_venue_bars {
+                let span = i64::try_from(max_venue_bars)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(width);
+                (to_ns.saturating_sub(span), to_ns)
+            } else {
+                (from_ns, to_ns)
+            };
+            let mut candles = match namespaced.broker.as_str() {
+                "alpaca" => {
+                    let client = self.alpaca.as_ref().ok_or_else(|| {
+                        MarketDataError::Normalization(
+                            "ALPACA_API_KEY and ALPACA_API_SECRET are not configured".to_string(),
+                        )
+                    })?;
+                    client
+                        .candles(&namespaced.symbol, timeframe, fetch_from, fetch_to)
+                        .await?
+                }
+                "oanda" => {
+                    let client = self.oanda.as_ref().ok_or_else(|| {
+                        MarketDataError::Normalization(
+                            "OANDA_API_TOKEN is not configured".to_string(),
+                        )
+                    })?;
+                    client
+                        .candles(&namespaced.symbol, timeframe, fetch_from, fetch_to)
+                        .await?
+                }
+                _ => unreachable!("provider was checked above"),
+            };
+            candles.retain(|candle| candle.open_time >= fetch_from && candle.open_time < fetch_to);
+            for candle in &mut candles {
+                candle.symbol.clone_from(&symbol);
+            }
+            let venue = candles.len();
+            return Ok(Window {
+                symbol,
+                timeframe,
+                gaps: count_gaps(&candles, timeframe),
+                candles,
+                source: WindowSource { memory: 0, venue },
+                forming: false,
+                trades_available: false,
+            });
+        }
 
         let buffered = self
             .history
@@ -593,6 +699,20 @@ mod tests {
     fn a_single_bar_cannot_have_a_gap() {
         assert_eq!(count_gaps(&[candle(0, 100.0, 1.0, 1.0)], Timeframe::M1), 0);
         assert_eq!(count_gaps(&[], Timeframe::M1), 0);
+    }
+
+    #[tokio::test]
+    async fn namespaced_equity_requests_do_not_fall_through_to_binance() {
+        let service = WindowService::new(
+            Arc::new(HistoryRegistry::new()),
+            Arc::new(LiveRegistry::new()),
+            BackfillClient::at_venue(crate::exchanges::venue::BinanceVenue::new()),
+        );
+        let error = service
+            .candles("ALPACA:AAPL", Timeframe::M1, 0, MIN)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ALPACA_API_KEY"));
     }
 
     #[test]

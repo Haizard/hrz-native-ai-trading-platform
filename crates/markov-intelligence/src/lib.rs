@@ -43,6 +43,13 @@ pub struct MarkovResult {
     pub transition_probabilities: BTreeMap<String, f64>,
     pub ctmc_probabilities: BTreeMap<String, f64>,
     pub expected_duration: Option<f64>,
+    /// Length of the newest observed run for the current regime.
+    #[serde(default)]
+    pub current_regime_elapsed: usize,
+    /// Empirical probability of ending on the next bar, conditional on the
+    /// current run having reached its observed age.
+    #[serde(default)]
+    pub duration_hazard: Option<f64>,
     pub volatility_regime: String,
     pub transition_risk: f64,
     pub mdp_policy: Vec<String>,
@@ -106,8 +113,19 @@ pub fn analyze(request: &MarkovRequest) -> Result<MarkovResult, String> {
 
     // 4. Hidden semi-Markov duration.
     let mut hsmm = regime::Hsmm::default();
-    hsmm.observe(&request.regime_history);
+    hsmm.observe_right_censored(&request.regime_history);
     let expected_duration = hsmm.expected_duration(current);
+    let current_regime_elapsed = request
+        .regime_history
+        .iter()
+        .rev()
+        .take_while(|regime| **regime == current)
+        .count();
+    let duration_hazard = if current_regime_elapsed > 0 {
+        hsmm.hazard_at(current, current_regime_elapsed)
+    } else {
+        None
+    };
 
     // 5./6. Volatility: GARCH, EGARCH and MS-GARCH evidence.
     let mut parameters = BTreeMap::new();
@@ -205,6 +223,8 @@ pub fn analyze(request: &MarkovRequest) -> Result<MarkovResult, String> {
         transition_probabilities: transitions_by_name,
         ctmc_probabilities: ctmc_by_name,
         expected_duration,
+        current_regime_elapsed,
+        duration_hazard,
         volatility_regime: volatility_regime.to_string(),
         transition_risk: 1.0 - changed[current.index()][current.index()],
         mdp_policy: policy
@@ -250,7 +270,9 @@ mod tests {
         assert_eq!(result.regime_probabilities.len(), 5);
         assert_eq!(result.transition_probabilities.len(), 5);
         assert_eq!(result.ctmc_probabilities.len(), 5);
-        assert_eq!(result.expected_duration, Some(6.0));
+        assert_eq!(result.expected_duration, None);
+        assert_eq!(result.current_regime_elapsed, 6);
+        assert_eq!(result.duration_hazard, None);
         assert!(result.transition_risk >= 0.0 && result.transition_risk <= 1.0);
         assert_eq!(result.mdp_policy.len(), 5);
         assert!((result.regime_probabilities.values().sum::<f64>() - 1.0).abs() < 1e-9);

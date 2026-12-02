@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hierarchy::{Direction, MultiscaleAnalysisResult};
 use crate::probability_calibration::MultiTimeframeCalibrationReport;
+use crate::regime_ensemble::RegimeFusionReport;
 use crate::research_methods::TimeframeJumpProcessReport;
 use crate::specialized_strategies::SpecializedLadderReport;
 use crate::top_down_indicators::{TopDownIndicatorAnalysis, TopDownIndicatorStatus};
@@ -205,8 +206,26 @@ pub struct ConsolidatedMarketConclusion {
     pub calibration_availability: CalibrationAvailability,
     /// Per-frame calibration sample availability.
     pub calibration_frames: Vec<CalibrationFrameAvailability>,
+    /// Optional fixed-weight regime-conditioned diagnostic. It never replaces
+    /// the statistical hierarchy direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_fusion: Option<RegimeFusionReport>,
     /// Human-readable final assessment and limitations.
     pub summary: String,
+}
+
+impl ConsolidatedMarketConclusion {
+    /// Attach a fixed-weight diagnostic without changing the master direction.
+    pub fn with_regime_fusion(mut self, report: Option<RegimeFusionReport>) -> Self {
+        if let Some(fusion) = &report {
+            self.summary.push_str(&format!(
+                " Fixed regime-weighted diagnostic: {:?} (signed score {:?}, not a probability); it does not override the master direction.",
+                fusion.direction, fusion.signed_score
+            ));
+        }
+        self.regime_fusion = report;
+        self
+    }
 }
 
 /// Consolidate distinct feature outputs without treating them as interchangeable
@@ -571,6 +590,7 @@ pub fn consolidate_market_conclusion(
         jump_frames_insufficient,
         calibration_availability,
         calibration_frames,
+        regime_fusion: None,
         summary,
     }
 }

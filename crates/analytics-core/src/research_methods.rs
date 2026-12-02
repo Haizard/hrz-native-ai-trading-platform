@@ -404,6 +404,181 @@ pub fn wavelet_energy(values: &[f64], level: usize) -> Option<f64> {
     energy.is_finite().then_some(energy)
 }
 
+/// Haar detail energy at each coarser scale, from fine to coarse.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WaveletScaleEnergy {
+    /// Resolution level; each increment doubles the bar span.
+    pub level: usize,
+    /// Sum of squared Haar detail coefficients at this level.
+    pub detail_energy: f64,
+    /// Number of coefficients included in the estimate.
+    pub coefficients: usize,
+}
+
+/// Deterministic Haar decomposition summary across multiple resolutions.
+///
+/// Odd trailing coefficients are omitted at a level rather than padded with
+/// synthetic observations. No parameters are fitted.
+#[must_use]
+pub fn wavelet_multiresolution(
+    values: &[f64],
+    max_level: usize,
+) -> Option<Vec<WaveletScaleEnergy>> {
+    if max_level == 0 || values.len() < 2 || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let mut approximation = values.to_vec();
+    let mut scales = Vec::with_capacity(max_level);
+    for level in 1..=max_level {
+        if approximation.len() < 2 {
+            break;
+        }
+        let mut next = Vec::with_capacity(approximation.len() / 2);
+        let mut detail_energy = 0.0;
+        let mut coefficients = 0usize;
+        for pair in approximation.chunks_exact(2) {
+            let average = (pair[0] + pair[1]) / std::f64::consts::SQRT_2;
+            let detail = (pair[0] - pair[1]) / std::f64::consts::SQRT_2;
+            next.push(average);
+            detail_energy += detail * detail;
+            coefficients += 1;
+        }
+        if coefficients == 0 || !detail_energy.is_finite() {
+            break;
+        }
+        scales.push(WaveletScaleEnergy {
+            level,
+            detail_energy,
+            coefficients,
+        });
+        approximation = next;
+    }
+    (!scales.is_empty()).then_some(scales)
+}
+
+/// Empirical extreme-tail summary using the Hill tail-index estimator.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExtremeValueReport {
+    /// Empirical threshold defining the exceedance sample.
+    pub threshold: f64,
+    /// Count of observations strictly above the threshold.
+    pub exceedances: usize,
+    /// Hill estimate of the Pareto tail index; larger means a lighter tail.
+    pub tail_index: f64,
+    /// Mean observed value among exceedances.
+    pub mean_exceedance: f64,
+    /// Largest observed value.
+    pub maximum: f64,
+    /// Explicit statistical limitation.
+    pub limitation: String,
+}
+
+/// Estimate an empirical heavy-tail index from non-negative losses.
+///
+/// This is a closed-form order-statistic estimate, not a trained model.
+/// Fewer than five exceedances are refused because the tail estimate would be
+/// dominated by a handful of observations.
+#[must_use]
+pub fn extreme_value_tail(losses: &[f64], threshold_quantile: f64) -> Option<ExtremeValueReport> {
+    if losses.len() < 30
+        || !threshold_quantile.is_finite()
+        || !(0.5..1.0).contains(&threshold_quantile)
+        || losses
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+    {
+        return None;
+    }
+    let mut sorted = losses.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let threshold_index = ((sorted.len() - 1) as f64 * threshold_quantile).floor() as usize;
+    let threshold = sorted[threshold_index];
+    if threshold <= 0.0 {
+        return None;
+    }
+    let exceedances: Vec<f64> = sorted
+        .iter()
+        .copied()
+        .filter(|value| *value > threshold)
+        .collect();
+    if exceedances.len() < 5 {
+        return None;
+    }
+    let log_sum: f64 = exceedances
+        .iter()
+        .map(|value| (value / threshold).ln())
+        .sum();
+    if !log_sum.is_finite() || log_sum <= f64::EPSILON {
+        return None;
+    }
+    Some(ExtremeValueReport {
+        threshold,
+        exceedances: exceedances.len(),
+        tail_index: exceedances.len() as f64 / log_sum,
+        mean_exceedance: exceedances.iter().sum::<f64>() / exceedances.len() as f64,
+        maximum: *exceedances.last()?,
+        limitation: "empirical Hill tail estimate; finite-sample and regime-sensitive".to_string(),
+    })
+}
+
+/// Symmetric split-conformal interval around a caller-supplied point forecast.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConformalInterval {
+    /// Point forecast at the requested horizon.
+    pub center: f64,
+    /// Absolute residual quantile used as the interval radius.
+    pub radius: f64,
+    /// Lower interval endpoint.
+    pub lower: f64,
+    /// Upper interval endpoint.
+    pub upper: f64,
+    /// Requested marginal coverage.
+    pub nominal_coverage: f64,
+    /// Calibration residual count.
+    pub calibration_samples: usize,
+    /// Coverage depends on representative, exchangeable calibration residuals.
+    pub limitation: String,
+}
+
+/// Compute the finite-sample split-conformal radius from absolute residuals.
+///
+/// The caller must provide a chronologically separate calibration sample.
+/// This function does not fit or update a forecasting model.
+#[must_use]
+pub fn split_conformal_interval(
+    center: f64,
+    absolute_residuals: &[f64],
+    alpha: f64,
+) -> Option<ConformalInterval> {
+    if !center.is_finite()
+        || absolute_residuals.is_empty()
+        || absolute_residuals
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        || !alpha.is_finite()
+        || !(0.0..1.0).contains(&alpha)
+    {
+        return None;
+    }
+    let rank = (((absolute_residuals.len() + 1) as f64) * (1.0 - alpha)).ceil() as usize;
+    if rank == 0 || rank > absolute_residuals.len() {
+        return None;
+    }
+    let mut sorted = absolute_residuals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let radius = sorted[rank - 1];
+    Some(ConformalInterval {
+        center,
+        radius,
+        lower: center - radius,
+        upper: center + radius,
+        nominal_coverage: 1.0 - alpha,
+        calibration_samples: sorted.len(),
+        limitation: "time-series dependence and regime change can invalidate nominal coverage"
+            .to_string(),
+    })
+}
+
 /// Recurrence rate of a delay embedding: share of state pairs closer than
 /// `threshold`. Deterministic and bounded in `[0, 1]`.
 #[must_use]
@@ -458,8 +633,52 @@ pub fn particle_filter(
     observation_noise: f64,
     seed: u64,
 ) -> Option<Vec<f64>> {
+    Some(
+        particle_filter_distribution(
+            observations,
+            particles,
+            process_noise,
+            observation_noise,
+            seed,
+        )?
+        .into_iter()
+        .map(|step| step.estimate)
+        .collect(),
+    )
+}
+
+/// Posterior summary from one fixed-parameter particle-filter update.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParticleFilterStep {
+    /// Weighted posterior mean.
+    pub estimate: f64,
+    /// Weighted posterior variance.
+    pub variance: f64,
+    /// Weighted lower 5th percentile.
+    pub lower_05: f64,
+    /// Weighted upper 95th percentile.
+    pub upper_95: f64,
+    /// Effective particle count before resampling.
+    pub effective_sample_size: f64,
+}
+
+/// Run a deterministic local-level particle filter and retain uncertainty.
+///
+/// Process and observation noise are fixed inputs. This returns a sequential
+/// state estimate, not a market-direction probability or a learned model.
+#[must_use]
+pub fn particle_filter_distribution(
+    observations: &[f64],
+    particles: usize,
+    process_noise: f64,
+    observation_noise: f64,
+    seed: u64,
+) -> Option<Vec<ParticleFilterStep>> {
     if observations.is_empty() || particles < 2 || process_noise <= 0.0 || observation_noise <= 0.0
     {
+        return None;
+    }
+    if observations.iter().any(|value| !value.is_finite()) {
         return None;
     }
     let mut rng = XorShift(seed);
@@ -479,10 +698,46 @@ pub fn particle_filter(
         if !total.is_finite() || total <= 0.0 {
             return None;
         }
+        let normalized: Vec<f64> = weights.iter().map(|weight| weight / total).collect();
+        let estimate: f64 = states
+            .iter()
+            .zip(&normalized)
+            .map(|(state, weight)| state * weight)
+            .sum();
+        let variance: f64 = states
+            .iter()
+            .zip(&normalized)
+            .map(|(state, weight)| weight * (state - estimate).powi(2))
+            .sum();
+        let effective_sample_size =
+            1.0 / normalized.iter().map(|weight| weight * weight).sum::<f64>();
+        let mut ranked: Vec<(f64, f64)> = states
+            .iter()
+            .copied()
+            .zip(normalized.iter().copied())
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let weighted_quantile = |quantile: f64| {
+            let mut cumulative = 0.0;
+            for (state, weight) in &ranked {
+                cumulative += *weight;
+                if cumulative >= quantile {
+                    return *state;
+                }
+            }
+            ranked.last().map_or(0.0, |(state, _)| *state)
+        };
+        out.push(ParticleFilterStep {
+            estimate,
+            variance,
+            lower_05: weighted_quantile(0.05),
+            upper_95: weighted_quantile(0.95),
+            effective_sample_size,
+        });
         let mut cumulative = Vec::with_capacity(particles);
         let mut running = 0.0;
-        for weight in &weights {
-            running += weight / total;
+        for weight in &normalized {
+            running += weight;
             cumulative.push(running);
         }
         let mut resampled = Vec::with_capacity(particles);
@@ -495,7 +750,6 @@ pub fn particle_filter(
             resampled.push(states[index]);
         }
         states = resampled;
-        out.push(states.iter().sum::<f64>() / particles as f64);
     }
     Some(out)
 }
@@ -623,8 +877,41 @@ mod tests {
     fn wavelet_energy_and_recurrence_are_finite() {
         let values: Vec<f64> = (0..128).map(|i| (i as f64 * 0.05).sin()).collect();
         assert!(wavelet_energy(&values, 2).unwrap() > 0.0);
+        let scales = wavelet_multiresolution(&values, 5).unwrap();
+        assert_eq!(scales.len(), 5);
+        assert!(scales.iter().all(|scale| scale.detail_energy.is_finite()));
         let rate = recurrence_rate(&values, 2, 1, 0.5).unwrap();
         assert!((0.0..=1.0).contains(&rate));
+    }
+
+    #[test]
+    fn empirical_extreme_value_tail_estimates_heavy_tail() {
+        let losses: Vec<f64> = (0..1000)
+            .map(|index| {
+                let probability = (index as f64 + 0.5) / 1000.0;
+                (1.0 - probability).sqrt().recip()
+            })
+            .collect();
+        let report = extreme_value_tail(&losses, 0.9).unwrap();
+        assert_eq!(report.exceedances, 100);
+        assert!(
+            (1.5..3.0).contains(&report.tail_index),
+            "{}",
+            report.tail_index
+        );
+        assert!(extreme_value_tail(&losses[..20], 0.9).is_none());
+    }
+
+    #[test]
+    fn conformal_interval_uses_finite_sample_rank_and_checks_inputs() {
+        let residuals: Vec<f64> = (1..=10).map(f64::from).collect();
+        let interval = split_conformal_interval(0.0, &residuals, 0.2).unwrap();
+        assert_eq!(interval.radius, 9.0);
+        assert_eq!(interval.lower, -9.0);
+        assert_eq!(interval.upper, 9.0);
+        assert_eq!(interval.calibration_samples, 10);
+        assert!(split_conformal_interval(0.0, &residuals, 0.0).is_none());
+        assert!(split_conformal_interval(0.0, &[1.0, f64::NAN], 0.2).is_none());
     }
 
     #[test]
@@ -634,6 +921,12 @@ mod tests {
         let b = particle_filter(&observations, 32, 0.1, 1.0, 7).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.len(), observations.len());
+        let distribution = particle_filter_distribution(&observations, 32, 0.1, 1.0, 7).unwrap();
+        let latest = distribution.last().unwrap();
+        assert!(latest.lower_05 <= latest.estimate);
+        assert!(latest.estimate <= latest.upper_95);
+        assert!(latest.variance >= 0.0);
+        assert!((1.0..=32.0).contains(&latest.effective_sample_size));
     }
 
     #[test]
