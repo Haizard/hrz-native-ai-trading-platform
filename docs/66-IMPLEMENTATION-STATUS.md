@@ -29,7 +29,8 @@ reader can distinguish working code from research intent.
 | HTTP and shell | `api-gateway/src/multiscale_routes.rs`, `analytics_routes.rs`, `kronos_routes.rs`, `frontend/app/app.js` | `GET /scan/multiscale`, `/analytics/*`, `GET /kronos/forecast`, **Core scan** button, chart overlays |
 | Public Deribit options context | `market-data/src/deribit_options.rs`, `api-gateway/src/market_data.rs` | BTC/ETH option chains in `analyze_market_conclusion`; open interest is delayed eight hours and dealer fields remain proxies |
 | Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<symbol>` using the free IEX feed; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
-| Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN`; provider quote counts are not treated as traded volume |
+| Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN` and optionally `OANDA_ACCOUNT_ID` for instrument discovery; quote counts are not treated as traded volume |
+| Multi-provider historical scan universe | `api-gateway/src/scan_routes.rs`, `market-data/src/scanner.rs`, `market-data/src/external_candles.rs` | `/scan` combines active Binance listings, Alpaca tradable equities, account-scoped OANDA currency instruments, and optional `MARKET_SCAN_SYMBOLS`; listing/fetch failures are reported |
 
 ## Existing statistical models
 
@@ -165,13 +166,14 @@ the pending setups. No LLM is involved.
   weights and deterministic encoders, not to train on this machine. Future
   work could train a dedicated model, but it is not required to use the neural
   feature.
-- **Universal multi-broker scanner across Forex/equities.** Namespaced
-  Alpaca/IEX and OANDA-practice historical candle reads are available when
-  configured. There are no live Alpaca/OANDA feeds, provider-wide instrument
-  discovery, or automatic cross-market watchlist scanner. Alpaca's free feed
-  is IEX-only and its free historical entitlement is limited to recent data;
-  OANDA requires a v20 practice account and token. These adapters do not
-  provide aggressor-side volume, so delta/tick tools remain unavailable.
+- **Universal live multi-broker scanner across Forex/equities.** Historical
+  scans discover active Alpaca/IEX equities and the configured OANDA account's
+  currency instruments; `MARKET_SCAN_SYMBOLS` remains available for manual
+  additions. There are no live Alpaca/OANDA feeds. Alpaca's free feed is
+  IEX-only and its free historical entitlement is limited to recent data;
+  OANDA discovery requires a v20 practice account, token, and account id.
+  These adapters do not provide aggressor-side volume, so delta/tick tools
+  remain unavailable.
   OANDA's quote-count field is discarded rather than represented as traded
   volume; Alpaca volume is real IEX share volume, but not a consolidated tape.
 - **Full agent-based market simulation as a live signal.** The four-class

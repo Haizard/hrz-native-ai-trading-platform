@@ -386,6 +386,7 @@ mod tests {
                 market_data::BackfillClient::new("http://127.0.0.1:1"),
             ),
             symbols: market_data::SymbolIndex::new(),
+            market_scan_symbols: Vec::new(),
             capability_registry: Arc::new(capabilities::Registry::new(
                 capabilities::descriptor::STANDARD,
                 market_data::exchanges::profile::standard(),

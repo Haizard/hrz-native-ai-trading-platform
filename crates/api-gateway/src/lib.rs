@@ -168,6 +168,11 @@ pub struct AppState {
     // `::market_data` for the same reason as `backfill` above: this crate has
     // its own `market_data` module and a bare name would resolve to it.
     pub symbols: ::market_data::SymbolIndex,
+    /// Additional symbols included in the default market scan universe.
+    ///
+    /// Loaded once from `MARKET_SCAN_SYMBOLS`; separate from `MARKET_SYMBOLS`,
+    /// which only controls which live feeds are kept warm.
+    pub market_scan_symbols: Vec<String>,
     /// The capability registry: what each provider can honestly supply, joined
     /// against the analytical catalog (`docs/38`).
     ///

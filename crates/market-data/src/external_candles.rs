@@ -19,6 +19,17 @@ const ALPACA_DATA_URL: &str = "https://data.alpaca.markets/v2";
 const OANDA_PRACTICE_URL: &str = "https://api-fxpractice.oanda.com/v3";
 const MAX_ALPACA_PAGE: usize = 10_000;
 
+/// Provider instruments and any reasons their universes were unavailable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalScanUniverse {
+    /// Alpaca instruments in the form `ALPACA:AAPL`.
+    pub alpaca: Vec<String>,
+    /// OANDA instruments in the form `OANDA:EUR_USD`.
+    pub oanda: Vec<String>,
+    /// Provider-listing caveats or failures.
+    pub warnings: Vec<String>,
+}
+
 /// Optional Alpaca historical-data client, pinned to the free IEX feed.
 #[derive(Clone)]
 pub struct AlpacaClient {
@@ -53,6 +64,15 @@ struct AlpacaBar {
     l: f64,
     c: f64,
     v: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlpacaAsset {
+    symbol: String,
+    status: String,
+    tradable: bool,
+    #[serde(rename = "class")]
+    asset_class: String,
 }
 
 impl AlpacaClient {
@@ -165,6 +185,45 @@ impl AlpacaClient {
 
         Ok(sort_and_deduplicate(candles))
     }
+
+    /// List active, tradable US equities available to the account.
+    pub async fn listed_symbols(&self) -> Result<Vec<String>, MarketDataError> {
+        let assets: Vec<AlpacaAsset> = self
+            .client
+            .get(format!("{}/assets", self.data_url))
+            .header("APCA-API-KEY-ID", &self.api_key)
+            .header("APCA-API-SECRET-KEY", &self.api_secret)
+            .query(&[("status", "active"), ("asset_class", "us_equity")])
+            .send()
+            .await
+            .map_err(|error| {
+                MarketDataError::Transport(format!("Alpaca assets request failed: {error}"))
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                MarketDataError::Transport(format!("Alpaca assets HTTP error: {error}"))
+            })?
+            .json()
+            .await
+            .map_err(|error| {
+                MarketDataError::Normalization(format!(
+                    "Alpaca assets response could not be decoded: {error}"
+                ))
+            })?;
+
+        let mut symbols = assets
+            .into_iter()
+            .filter(|asset| {
+                asset.status == "active" && asset.tradable && asset.asset_class == "us_equity"
+            })
+            .map(|asset| {
+                normalize_alpaca_symbol(&asset.symbol).map(|symbol| format!("ALPACA:{symbol}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        symbols.sort();
+        symbols.dedup();
+        Ok(symbols)
+    }
 }
 
 fn optional_env(name: &str) -> Result<Option<String>, MarketDataError> {
@@ -183,6 +242,7 @@ pub struct OandaClient {
     client: reqwest::Client,
     token: String,
     rest_url: String,
+    account_id: Option<String>,
 }
 
 impl fmt::Debug for OandaClient {
@@ -190,6 +250,7 @@ impl fmt::Debug for OandaClient {
         formatter
             .debug_struct("OandaClient")
             .field("credentials_configured", &true)
+            .field("account_configured", &self.account_id.is_some())
             .field("rest_url", &self.rest_url)
             .finish()
     }
@@ -199,6 +260,19 @@ impl fmt::Debug for OandaClient {
 struct OandaResponse {
     #[serde(default)]
     candles: Vec<OandaCandle>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OandaInstrumentsResponse {
+    #[serde(default)]
+    instruments: Vec<OandaInstrument>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OandaInstrument {
+    name: String,
+    #[serde(rename = "type")]
+    instrument_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,17 +293,32 @@ struct OandaMid {
 }
 
 impl OandaClient {
-    /// Read the optional practice token from `OANDA_API_TOKEN`.
+    /// Read optional practice credentials from `OANDA_API_TOKEN` and
+    /// `OANDA_ACCOUNT_ID`. The token alone enables explicit candle reads; the
+    /// account id is also required for instrument discovery.
     pub fn from_env() -> Result<Option<Self>, MarketDataError> {
-        match std::env::var("OANDA_API_TOKEN") {
-            Ok(token) if !token.trim().is_empty() => Ok(Some(Self::new(token))),
-            Ok(_) => Err(MarketDataError::Normalization(
+        let token = optional_env("OANDA_API_TOKEN")?;
+        let account_id = optional_env("OANDA_ACCOUNT_ID")?;
+        match (token, account_id) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(MarketDataError::Normalization(
+                "OANDA_ACCOUNT_ID requires OANDA_API_TOKEN".to_string(),
+            )),
+            (Some(token), _) if token.trim().is_empty() => Err(MarketDataError::Normalization(
                 "OANDA_API_TOKEN must not be empty".to_string(),
             )),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(MarketDataError::Normalization(format!(
-                "could not read OANDA_API_TOKEN: {error}"
-            ))),
+            (Some(token), account_id) => {
+                let mut client = Self::new(token.trim());
+                if let Some(account_id) = account_id {
+                    if account_id.trim().is_empty() {
+                        return Err(MarketDataError::Normalization(
+                            "OANDA_ACCOUNT_ID must not be empty".to_string(),
+                        ));
+                    }
+                    client.account_id = Some(account_id.trim().to_string());
+                }
+                Ok(Some(client))
+            }
         }
     }
 
@@ -249,7 +338,16 @@ impl OandaClient {
                 .expect("static HTTP client configuration is valid"),
             token: token.into(),
             rest_url: rest_url.into().trim_end_matches('/').to_string(),
+            account_id: None,
         }
+    }
+
+    /// Set the account whose available currency instruments define the scan
+    /// universe.
+    #[must_use]
+    pub fn with_account_id(mut self, account_id: impl Into<String>) -> Self {
+        self.account_id = Some(account_id.into());
+        self
     }
 
     /// Fetch completed mid-price candles for `[from_ns, to_ns)`.
@@ -299,6 +397,61 @@ impl OandaClient {
             .map(|candle| oanda_candle_to_candle(&instrument, timeframe, candle))
             .collect::<Result<Vec<_>, _>>()
             .map(sort_and_deduplicate)
+    }
+
+    /// List currency instruments available to the configured account.
+    ///
+    /// `None` means no account id was supplied; explicit candle reads still
+    /// work, but provider-wide discovery cannot be performed.
+    pub async fn listed_symbols(&self) -> Result<Option<Vec<String>>, MarketDataError> {
+        let Some(account_id) = &self.account_id else {
+            return Ok(None);
+        };
+        if account_id.is_empty()
+            || !account_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(MarketDataError::Normalization(
+                "OANDA account id contains unsupported characters".to_string(),
+            ));
+        }
+
+        let response: OandaInstrumentsResponse = self
+            .client
+            .get(format!(
+                "{}/accounts/{account_id}/instruments",
+                self.rest_url
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| {
+                MarketDataError::Transport(format!("OANDA instruments request failed: {error}"))
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                MarketDataError::Transport(format!("OANDA instruments HTTP error: {error}"))
+            })?
+            .json()
+            .await
+            .map_err(|error| {
+                MarketDataError::Normalization(format!(
+                    "OANDA instruments response could not be decoded: {error}"
+                ))
+            })?;
+
+        let mut symbols = response
+            .instruments
+            .into_iter()
+            .filter(|instrument| instrument.instrument_type == "CURRENCY")
+            .map(|instrument| {
+                normalize_oanda_instrument(&instrument.name).map(|symbol| format!("OANDA:{symbol}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        symbols.sort();
+        symbols.dedup();
+        Ok(Some(symbols))
     }
 }
 
@@ -645,5 +798,39 @@ mod tests {
         assert!(requests[0].contains("granularity=M5"));
         assert!(requests[0].contains("price=M"));
         assert!(first_request.contains("authorization: bearer test-token"));
+    }
+
+    #[tokio::test]
+    async fn alpaca_discovery_keeps_only_active_tradable_equities() {
+        let (url, server) = mock_server(vec![
+            r#"[{"symbol":"AAPL","status":"active","tradable":true,"class":"us_equity"},{"symbol":"HALTED","status":"inactive","tradable":true,"class":"us_equity"},{"symbol":"NOTRADE","status":"active","tradable":false,"class":"us_equity"},{"symbol":"BTCUSD","status":"active","tradable":true,"class":"crypto"}]"#.into(),
+        ]);
+        let client = AlpacaClient::at(&url, "test-key", "test-secret");
+
+        let symbols = client.listed_symbols().await.unwrap();
+        let requests = server.join().unwrap();
+
+        assert_eq!(symbols, vec!["ALPACA:AAPL"]);
+        assert!(requests[0].contains("/assets?"));
+        assert!(requests[0].contains("asset_class=us_equity"));
+    }
+
+    #[tokio::test]
+    async fn oanda_discovery_is_account_scoped_and_limits_to_currency_pairs() {
+        let (url, server) = mock_server(vec![
+            r#"{"instruments":[{"name":"EUR_USD","type":"CURRENCY"},{"name":"XAU_USD","type":"CFD"}]}"#.into(),
+        ]);
+        let client = OandaClient::at(&url, "test-token").with_account_id("101-001-123");
+
+        let symbols = client.listed_symbols().await.unwrap().unwrap();
+        let requests = server.join().unwrap();
+
+        assert_eq!(symbols, vec!["OANDA:EUR_USD"]);
+        assert!(requests[0].contains("/accounts/101-001-123/instruments"));
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-token")
+        );
     }
 }

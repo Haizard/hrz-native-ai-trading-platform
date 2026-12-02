@@ -183,6 +183,7 @@ impl Harness {
             // index is also the *interesting* state, because it is what makes a
             // lookup say "we do not know" rather than inventing an answer.
             symbols: market_data::SymbolIndex::new(),
+            market_scan_symbols: Vec::new(),
             // The real catalog and profiles, same as main.rs: the analysis
             // view is a pure function of them, so a test registry with
             // fixtures would only prove the fixture.

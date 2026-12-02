@@ -44,8 +44,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use analytics_core::{Candle, OptionsChain, Timeframe, Trade};
+use tokio::sync::Mutex;
 
 use crate::backfill::BackfillClient;
 use crate::error::MarketDataError;
@@ -61,6 +63,8 @@ use crate::tape::LiveRegistry;
 /// window is clamped from the **front**, because the newest end is the end an
 /// analysis is about.
 pub const MAX_VENUE_BARS: usize = 5_000;
+
+const EXTERNAL_SCAN_UNIVERSE_TTL: Duration = Duration::from_secs(300);
 
 /// How a window was assembled.
 ///
@@ -175,6 +179,8 @@ pub struct WindowService {
     deribit_options: Option<crate::deribit_options::DeribitOptionsClient>,
     alpaca: Option<crate::external_candles::AlpacaClient>,
     oanda: Option<crate::external_candles::OandaClient>,
+    external_scan_universe:
+        Arc<Mutex<Option<(Instant, crate::external_candles::ExternalScanUniverse)>>>,
 }
 
 impl WindowService {
@@ -193,6 +199,7 @@ impl WindowService {
             deribit_options: None,
             alpaca: None,
             oanda: None,
+            external_scan_universe: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -226,6 +233,65 @@ impl WindowService {
     pub fn with_oanda(mut self, client: crate::external_candles::OandaClient) -> Self {
         self.oanda = Some(client);
         self
+    }
+
+    /// Discover configured external provider instruments for a market scan.
+    ///
+    /// The result is cached for five minutes to avoid polling provider
+    /// instrument endpoints on every scan request. Provider failures are
+    /// returned as warnings alongside any other provider's usable symbols.
+    pub async fn external_scan_universe(&self) -> crate::external_candles::ExternalScanUniverse {
+        let mut cache = self.external_scan_universe.lock().await;
+        if let Some((saved_at, universe)) = cache.as_ref() {
+            if saved_at.elapsed() < EXTERNAL_SCAN_UNIVERSE_TTL {
+                return universe.clone();
+            }
+        }
+
+        let mut universe = crate::external_candles::ExternalScanUniverse::default();
+        let alpaca_request = async {
+            match &self.alpaca {
+                Some(client) => client
+                    .listed_symbols()
+                    .await
+                    .map(Some)
+                    .map_err(|error| format!("Alpaca instrument discovery failed: {error}")),
+                None => {
+                    Err("Alpaca discovery disabled: API credentials are not configured".to_string())
+                }
+            }
+        };
+        let oanda_request = async {
+            match &self.oanda {
+                Some(client) => match client.listed_symbols().await {
+                    Ok(Some(symbols)) => Ok(Some(symbols)),
+                    Ok(None) => Err(
+                        "OANDA instrument discovery needs OANDA_ACCOUNT_ID; explicit pair reads remain available"
+                            .to_string(),
+                    ),
+                    Err(error) => {
+                        Err(format!("OANDA instrument discovery failed: {error}"))
+                    }
+                },
+                None => {
+                    Err("OANDA discovery disabled: OANDA_API_TOKEN is not configured".to_string())
+                }
+            }
+        };
+        let (alpaca, oanda) = tokio::join!(alpaca_request, oanda_request);
+        match alpaca {
+            Ok(Some(symbols)) => universe.alpaca = symbols,
+            Ok(None) => {}
+            Err(warning) => universe.warnings.push(warning),
+        }
+        match oanda {
+            Ok(Some(symbols)) => universe.oanda = symbols,
+            Ok(None) => {}
+            Err(warning) => universe.warnings.push(warning),
+        }
+
+        *cache = Some((Instant::now(), universe.clone()));
+        universe
     }
 
     /// Fetch option chains for a Deribit settlement currency.

@@ -131,6 +131,17 @@ async fn main() -> anyhow::Result<()> {
     // delays a symbol lookup instead of delaying the whole process -- and so a
     // cold start's first chart does not wait on a 2 MB payload it does not need.
     let symbols = market_data::SymbolIndex::new();
+    let market_scan_symbols = match std::env::var("MARKET_SCAN_SYMBOLS") {
+        Ok(raw) => api_gateway::scan_routes::parse_symbols(&raw),
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if !market_scan_symbols.is_empty() {
+        info!(
+            count = market_scan_symbols.len(),
+            "MARKET_SCAN_SYMBOLS adds configured instruments to the default scan universe"
+        );
+    }
 
     let agent_limits = Arc::new(RateLimiter::new(RateLimit::from_env()));
     let limit = agent_limits.limit();
@@ -255,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         research,
         web_search,
+        market_scan_symbols,
         agent_limits,
         metrics: Registry::global_handle(),
         binance_base_url: trading_engine::binance_base_url(),

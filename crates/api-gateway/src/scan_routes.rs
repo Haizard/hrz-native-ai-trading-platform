@@ -31,25 +31,27 @@
 //! so a scan that bypassed the buffer would make opening a chart slower every
 //! time someone ran one.
 //!
-//! ## The universe defaults to the venue, not to `MARKET_SYMBOLS`
+//! ## The universe defaults to the venue plus configured scan symbols
 //!
 //! `MARKET_SYMBOLS` is a *watchlist* -- "keep these feeds warm" -- and using it
 //! as the set of things that exist was a defect this repo already fixed once
 //! (see `market_routes::watchlist`). A scan defaulting to it would answer about
 //! three symbols while the venue trades eight hundred, and the user would have
-//! no way to tell that from a quiet market. The default universe is the venue's
-//! indexed instruments; `symbols=` narrows it explicitly.
+//! no way to tell that from a quiet market. The default universe combines
+//! active Binance instruments, configured Alpaca/OANDA account instruments,
+//! and the optional `MARKET_SCAN_SYMBOLS` list. `symbols=` replaces that
+//! default explicitly.
 
-use axum::extract::State;
 use axum::Json;
+use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use analytics_core::types::Timeframe;
 use market_data::scanner::{self, ScanMetric};
 
+use crate::AppState;
 use crate::error::ApiError;
 use crate::extract::ApiQuery;
-use crate::AppState;
 
 /// Which measurement to rank by, when the caller does not say.
 ///
@@ -171,15 +173,15 @@ pub struct ScanResponse {
     pub complete: bool,
     /// The sentence to show a user, with the consequences named.
     pub summary: String,
-    /// Where the universe came from: `explicit` or `venue`.
+    /// Where the universe came from: `explicit`, `venue`, or `multi-provider`.
     ///
     /// Part of the contract because the two mean different things. A venue
     /// universe is "the top 50 of everything listed"; an explicit one is "these
     /// 50 you named". A client that could not tell them apart would present a
     /// narrow scan as a market-wide one.
     pub universe: String,
-    /// How many instruments the venue has indexed, when the universe was the
-    /// venue's. `null` for an explicit list.
+    /// How many instruments are in the selected default universe. `null` for
+    /// an explicit list.
     pub universe_size: Option<usize>,
     /// A caution, when there is one worth giving.
     pub note: Option<String>,
@@ -287,36 +289,73 @@ async fn resolve_universe(
         }
     }
 
-    // The venue's universe. Refreshed best-effort first, exactly as the search
-    // route does: a scan should answer from the copy already held rather than
-    // fail because the venue is briefly unreachable.
+    // Refresh provider indexes best-effort. Partial universes stay usable, and
+    // each provider failure is included in the response note.
     state.symbols.refresh_if_stale(&state.backfill).await;
+    let external = state.windows.external_scan_universe().await;
 
     let take = universe
         .unwrap_or(DEFAULT_UNIVERSE)
         .clamp(1, MAX_REQUESTED_SYMBOLS);
     let indexed = state.symbols.all();
-    let total = indexed.len();
-
-    // Only instruments the venue will actually trade. A ranking that included a
-    // halted instrument would put a symbol at the top of the list that the user
-    // cannot act on, which is worse than leaving it out -- and it is not a
-    // silent filter, it is the definition of a tradeable universe.
-    let symbols: Vec<String> = indexed
+    // Only Binance instruments the venue will actually trade. Configured
+    // provider symbols stay in the universe so missing credentials or an
+    // unsupported instrument appears as a named failure rather than vanishing.
+    let venue_symbols: Vec<String> = indexed
         .into_iter()
         .filter(|instrument| instrument.trading)
         .map(|instrument| instrument.symbol)
-        .take(take)
         .collect();
+    let all_symbols = merge_scan_universe(&[
+        state.market_scan_symbols.clone(),
+        external.alpaca.clone(),
+        external.oanda.clone(),
+        venue_symbols,
+    ]);
+    let total = all_symbols.len();
+    let symbols: Vec<String> = all_symbols.into_iter().take(take).collect();
 
-    let note = (symbols.len() < total).then(|| {
-        format!(
-            "ranked {} of {total} instruments the venue lists; pass `symbols=` to choose your own or `universe=` to widen this",
+    let has_external_symbols = !state.market_scan_symbols.is_empty()
+        || !external.alpaca.is_empty()
+        || !external.oanda.is_empty();
+    let universe_name = if has_external_symbols {
+        "multi-provider"
+    } else {
+        "venue"
+    };
+    let mut notes = external.warnings;
+    if !state.market_scan_symbols.is_empty() {
+        notes.push(format!(
+            "{} MARKET_SCAN_SYMBOLS entries supplement provider discovery",
+            state.market_scan_symbols.len()
+        ));
+    }
+    if symbols.len() < total {
+        notes.push(format!(
+            "ranked {} of {total} instruments in the selected universe; pass `symbols=` to choose your own or `universe=` to widen this",
             symbols.len()
-        )
-    });
+        ));
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
 
-    Ok((symbols, "venue".to_string(), Some(total), note))
+    Ok((symbols, universe_name.to_string(), Some(total), note))
+}
+
+fn merge_scan_universe(groups: &[Vec<String>]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let max_group_len = groups.iter().map(Vec::len).max().unwrap_or_default();
+    let mut merged = Vec::new();
+    for index in 0..max_group_len {
+        for group in groups {
+            if let Some(symbol) = group.get(index) {
+                let symbol = symbol.to_uppercase();
+                if seen.insert(symbol.clone()) {
+                    merged.push(symbol);
+                }
+            }
+        }
+    }
+    merged
 }
 
 /// Split a comma-separated symbol list, uppercased and de-duplicated in order.
@@ -325,7 +364,7 @@ async fn resolve_universe(
 /// would occupy two concurrency permits and two rows in the ranking, so the
 /// user would see a symbol listed twice and reasonably conclude the scan is
 /// broken.
-fn parse_symbols(raw: &str) -> Vec<String> {
+pub fn parse_symbols(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for part in raw.split(',') {
         let symbol = part.trim().to_uppercase();
@@ -358,6 +397,25 @@ mod tests {
         // input being tolerated.
         let parsed = parse_symbols(" btcusdt, ETHUSDT ,btcusdt, ,SOLUSDT ");
         assert_eq!(parsed, vec!["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
+    }
+
+    #[test]
+    fn configured_symbols_precede_and_deduplicate_the_venue_universe() {
+        let universe = merge_scan_universe(&[
+            parse_symbols("alpaca:aapl, BTCUSDT"),
+            parse_symbols("ALPACA:MSFT, OANDA:EUR_USD"),
+            parse_symbols("BTCUSDT, ETHUSDT"),
+        ]);
+        assert_eq!(
+            universe,
+            vec![
+                "ALPACA:AAPL",
+                "ALPACA:MSFT",
+                "BTCUSDT",
+                "OANDA:EUR_USD",
+                "ETHUSDT"
+            ]
+        );
     }
 
     #[test]
