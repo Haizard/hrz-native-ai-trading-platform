@@ -1973,7 +1973,7 @@ impl Agent {
                 // with a model that fumbles schemas, this path is the
                 // difference between a corrected answer and no answer.
                 // A thesis requires a successful master conclusion, including
-                // timeframe-aware model, research, indicator, and specialist reports.
+                // market-state discovery, advanced research, indicator, and specialist reports.
                 // Other evidence tools cannot substitute for this step.
                 if !has_successful_market_conclusion(&trace) {
                     if last {
@@ -1991,7 +1991,7 @@ impl Agent {
                         content: json!({
                             "accepted": false,
                             "error": "a successful analyze_market_conclusion result is required before accepting a thesis",
-                            "instruction": "Call analyze_market_conclusion for the requested symbol and timeframe ladder. Read the conclusion, per-frame MarketState metrics and provenance, Markov hierarchy and alignment, opportunity-policy decisions, per-timeframe research findings, indicator families, pattern/zone/liquidity/order-flow reports, scanner alignment, and conflicts. Treat Kronos output only as an optional scenario, not direction; note unavailable inputs before submitting the thesis again.",
+                            "instruction": "Call analyze_market_conclusion for the requested symbol and timeframe ladder. Read research_lab.market_state_discovery alongside research_lab.frame_reports[].advanced and research_lab.cross_scale_advanced, the conclusion, per-frame MarketState metrics and provenance, Markov hierarchy and alignment, opportunity-policy decisions, indicator families, pattern/zone/liquidity/order-flow reports, scanner alignment, and conflicts. Use relevant state/session/auction/zone evidence and limitations in a dedicated 'market state discovery' thesis check; mark unavailable or insufficient methods unknown. Treat all research as exploratory context, not standalone directional signals or proof of edge. For a directional setup provide explicit entry, stop, and target price zones; for stand-aside, do not invent levels. Treat Kronos output only as an optional scenario, not direction; note unavailable inputs before submitting the thesis again.",
                         }),
                         is_error: true,
                     }]));
@@ -2020,6 +2020,27 @@ impl Agent {
                         return Err(err);
                     }
                 };
+                if !has_market_state_discovery_check(&thesis) {
+                    if last {
+                        return Err(AgentError::ToolFailed {
+                            tool: "submit_thesis".into(),
+                            reason: "a thesis must include a market-state-discovery check grounded in analyze_market_conclusion".into(),
+                        });
+                    }
+                    progress.report(Progress::Correcting {
+                        reason: "the thesis did not address market state discovery evidence".into(),
+                    });
+                    messages.push(Message::tool_results(vec![ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: json!({
+                            "accepted": false,
+                            "error": "the thesis omitted a market-state-discovery check",
+                            "instruction": "Add a higher_timeframe_checks item labeled 'market state discovery', cite source 'analyze_market_conclusion', and summarize the applicable current state, higher-timeframe relationship, session/auction observations, and price zones from research_lab.market_state_discovery. State labels are fixed-rule candle-based hypotheses, not institutional intent, manipulation proof, calibrated probabilities, or standalone trade signals. Use status 'unknown' with the reason when the report is unavailable or has insufficient data. Keep explicit entry, stop, and target zones for a directional setup.",
+                        }),
+                        is_error: true,
+                    }]));
+                    continue;
+                }
                 thesis.skill_used = skill_used.clone();
                 thesis.provenance = trace.clone();
 
@@ -2866,7 +2887,7 @@ fn ask_system_prompt(
     out.push_str(
         "6. Every trade thesis requires a successful `analyze_market_conclusion` \
          result. It includes the statistical, structural and Markov hierarchies; \
-         per-frame MarketState metrics with data provenance; per-timeframe \
+         per-frame MarketState metrics with data provenance;          per-timeframe \
          research-lab findings, including BOCPD run length, local-level particle \
          uncertainty, Haar/multifractal structure, fixed-kernel jump clustering, \
          empirical tail estimates, and one-step conformal intervals when \
@@ -2882,7 +2903,22 @@ fn ask_system_prompt(
          historical reliability only, cross-scale circular-shift diagnostics \
          are exploratory rather than causal, conformal coverage is not \
          guaranteed under regime change, and evidence strength is not a \
-         probability. If required master report objects are missing, do not \
+         probability. Read `research_lab.frame_reports[].advanced` and \
+         `research_lab.cross_scale_advanced` as well as \
+         `research_lab.market_state_discovery`. Every thesis must include a \
+         dedicated `higher_timeframe_checks` item labeled `market state \
+         discovery`, sourced from `analyze_market_conclusion`, summarizing \
+         applicable state, higher-timeframe relationship, session/auction \
+         observations, price zones, and limitations; mark insufficient or \
+         unavailable data unknown. State labels and transition shares are \
+         fixed-rule candle-based hypotheses, not institutional-intent claims, \
+         calibrated probabilities, or standalone trade signals. These \
+         exploratory metrics are not standalone \
+         directional signals or evidence of trading edge. For every directional \
+         thesis, provide explicit entry, stop and target price zones grounded \
+         in the observed setup; pending setups must say price is waiting to \
+         reach the entry zone. A stand-aside thesis must not invent zones. If \
+         required master report objects are missing, do not \
          submit a trade thesis; explicitly unavailable sub-evidence is a data \
          limitation, not a neutral signal.\n\n",
     );
@@ -3668,7 +3704,22 @@ fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
                 .is_some()
             && entry
                 .result
+                .pointer("/research_lab/frame_reports/0/advanced")
+                .and_then(serde_json::Value::as_object)
+                .is_some()
+            && entry
+                .result
+                .pointer("/research_lab/cross_scale_advanced")
+                .and_then(serde_json::Value::as_object)
+                .is_some()
+            && entry
+                .result
                 .pointer("/research_lab/cross_scale_dependencies")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/research_lab/market_state_discovery/frames")
                 .and_then(serde_json::Value::as_array)
                 .is_some()
             && entry
@@ -3717,6 +3768,21 @@ fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
                 .and_then(serde_json::Value::as_array)
                 .is_some()
     })
+}
+
+fn has_market_state_discovery_check(thesis: &TradeThesis) -> bool {
+    thesis
+        .higher_timeframe_checks
+        .iter()
+        .chain(&thesis.order_flow_checks)
+        .any(|check| {
+            check
+                .label
+                .to_ascii_lowercase()
+                .contains("market state discovery")
+                && check.source == "analyze_market_conclusion"
+                && !check.detail.trim().is_empty()
+        })
 }
 
 /// Draw a thesis's own entry/stop/target zones after the thesis is accepted.
@@ -4553,7 +4619,8 @@ mod tests {
             "entry": entry, "stop": stop, "target": target,
             "invalidation": "5m close below the swept low",
             "higher_timeframe_checks": [
-                {"label": "1d trend", "status": "pass", "detail": "bullish", "source": "analyze_timeframe"}
+                {"label": "1d trend", "status": "pass", "detail": "bullish", "source": "analyze_timeframe"},
+                {"label": "market state discovery", "status": "unknown", "detail": "candle-derived state and session context unavailable for this example", "source": "analyze_market_conclusion"}
             ],
             "order_flow_checks": [
                 {"label": "absorption", "status": "unknown", "detail": "no tick data", "source": "detect_absorption"}
@@ -4668,6 +4735,10 @@ mod tests {
             system.contains("15m"),
             "the viewport resolution is missing from the ladder: {system}"
         );
+        assert!(system.contains("research_lab.frame_reports[].advanced"));
+        assert!(system.contains("research_lab.market_state_discovery"));
+        assert!(system.contains("market state discovery"));
+        assert!(system.contains("explicit entry, stop and target price zones"));
         assert!(
             system.contains("What the user is looking at"),
             "the viewport section is missing: {system}"
@@ -5318,8 +5389,10 @@ mod tests {
                 "markov_analysis": {"status": "available"},
                 "market_state_frames": [],
                 "research_lab": {
-                    "frame_reports": [],
+                    "frame_reports": [{"advanced": {}}],
                     "cross_scale_dependencies": [],
+                    "cross_scale_advanced": {},
+                    "market_state_discovery": {"frames": []},
                 },
                 "opportunity_unification": {"status": "available"},
                 "kronos_forecast": {"status": "not_requested"},
@@ -5333,6 +5406,36 @@ mod tests {
             }),
         }];
         assert!(has_successful_market_conclusion(&complete_master));
+
+        let mut missing_advanced = complete_master.clone();
+        missing_advanced[0].result["research_lab"]["frame_reports"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("advanced");
+        assert!(!has_successful_market_conclusion(&missing_advanced));
+
+        let mut missing_state_discovery = complete_master.clone();
+        missing_state_discovery[0].result["research_lab"]
+            .as_object_mut()
+            .unwrap()
+            .remove("market_state_discovery");
+        assert!(!has_successful_market_conclusion(&missing_state_discovery));
+    }
+
+    #[test]
+    fn thesis_must_cite_market_state_discovery_in_its_checks() {
+        let response = thesis_call(100_100.0, 100_000.0, 100_400.0);
+        let ContentBlock::ToolUse { input, .. } = &response.message.content[0] else {
+            panic!("fixture should submit a thesis");
+        };
+        let thesis = parse_thesis(input).unwrap();
+        assert!(has_market_state_discovery_check(&thesis));
+
+        let mut missing_check = thesis;
+        missing_check
+            .higher_timeframe_checks
+            .retain(|check| !check.label.contains("market state discovery"));
+        assert!(!has_market_state_discovery_check(&missing_check));
     }
 
     #[tokio::test]

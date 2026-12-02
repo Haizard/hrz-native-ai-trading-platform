@@ -46,6 +46,7 @@
 #![deny(missing_docs)]
 
 pub mod absorption;
+pub mod advanced_research;
 pub mod bar_delta;
 pub mod candlesticks;
 pub mod causal_discovery;
@@ -75,6 +76,7 @@ pub mod liquidity;
 pub mod liquidity_forensics;
 pub mod market_conclusion;
 pub mod market_mechanics;
+pub mod market_state_discovery;
 pub mod market_structure;
 pub mod multiplier;
 pub mod multiscale;
@@ -113,6 +115,14 @@ pub mod vpin;
 pub mod vwap;
 
 pub use absorption::{detect_absorption, AbsorptionConfig, AbsorptionEvent};
+pub use advanced_research::{
+    analyze_cross_scale as analyze_advanced_cross_scale, analyze_frame as analyze_advanced_frame,
+    copula_dependence, random_matrix_report, spectral_graph_report, AdvancedFrameReport,
+    CopulaDependenceReport, CrossScaleAdvancedReport, CrossScaleCopulaReport,
+    InformationGeometryReport, KoopmanReport, MpcReport, OptimalTransportReport,
+    PathSignatureReport, RandomMatrixReport, SpectralGraphReport, StochasticVolatilityReport,
+    SurvivalReport, SymbolicRegressionReport, TopologyReport,
+};
 pub use bar_delta::{bar_delta_stats, bar_delta_stats_window, BarDeltaStats};
 pub use causal_discovery::{
     discover_lagged_causal_candidates, CausalCandidateEdge, CausalDiscoveryConfig,
@@ -177,6 +187,13 @@ pub use market_conclusion::{
 pub use market_mechanics::{
     cross_market_transfer_entropy, estimate_dealer_state, estimate_participant_mix,
     simulate_participants, DealerState, ParticipantMix, SimulationConfig,
+};
+pub use market_state_discovery::{
+    discover_market_states, AuctionBehavior, AuctionBehaviorKind, DiscoveredPriceZone,
+    HierarchicalStateRelation, HigherStateContext, HistoricalTransition,
+    MarketStateDiscoveryConfig, MarketStateDiscoveryReport, MarketStateFrameReport,
+    PriceZoneSource, SessionInteraction, SessionRangeBehavior, SessionSummary, StateAssessment,
+    StateMetrics, TransitionValidation, ZoneRelation,
 };
 pub use market_structure::{
     detect_market_structure, BreakKind, MarketStructure, StructureBreak, StructureConfig,

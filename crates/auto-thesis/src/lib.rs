@@ -437,6 +437,10 @@ pub fn generate_setup_with_calibration(
         research_lab.consensus
     ));
     for frame in &research_lab.frame_reports {
+        evidence.push(format!(
+            "{} advanced research (exploratory context, not a standalone directional signal): {:?}",
+            frame.timeframe, frame.advanced
+        ));
         evidence.extend(frame.findings.iter().map(|finding| {
             format!(
                 "{} research {}: {:?}, strength {:.2}; {}",
@@ -457,6 +461,30 @@ pub fn generate_setup_with_calibration(
                 scenario.steps
             ));
         }
+    }
+    evidence.push(format!(
+        "cross-scale advanced research (exploratory context): {:?}",
+        research_lab.cross_scale_advanced
+    ));
+    evidence.push(format!(
+        "market state discovery limitations: {:?}",
+        research_lab.market_state_discovery.limitations
+    ));
+    for frame in &research_lab.market_state_discovery.frames {
+        evidence.push(format!(
+            "{} market state discovery: state={:?}, rule_score={:.2}, higher_timeframe={:?}, session={:?}, session_interactions={:?}, price_zones={:?}, auction_behaviors={:?}, previous_state={:?}, transitions={:?}, chronological_validation={:?}",
+            frame.timeframe,
+            frame.assessment.state,
+            frame.assessment.heuristic_score,
+            frame.higher_timeframe_context,
+            frame.current_session,
+            frame.session_interactions,
+            frame.price_zones.iter().take(6).collect::<Vec<_>>(),
+            frame.auction_behaviors.iter().take(6).collect::<Vec<_>>(),
+            frame.previous_state,
+            frame.historical_next_state_patterns,
+            frame.transition_validation
+        ));
     }
 
     let jump_reports = jump_process_by_timeframe(&observation, 0.002, 0.95)?;
@@ -580,6 +608,19 @@ mod tests {
             line.contains("consolidated market conclusion")
                 && line.contains("Historical calibration was not provided")
         }));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("advanced research (exploratory context")));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("cross-scale advanced research")));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("market state discovery")));
+        assert!(setup.entry_low > 0.0 && setup.entry_high >= setup.entry_low);
         assert!(setup
             .evidence
             .iter()

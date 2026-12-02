@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use analytics_core::complexity_methods::{market_network, TransmissionEdge};
 use analytics_core::types::{Candle, Timeframe};
 use analytics_core::{
-    discover_lagged_causal_candidates, CausalCandidateEdge, CausalDiscoveryConfig,
+    copula_dependence, discover_lagged_causal_candidates, random_matrix_report,
+    spectral_graph_report, CausalCandidateEdge, CausalDiscoveryConfig, CopulaDependenceReport,
+    RandomMatrixReport, SpectralGraphReport,
 };
 use axum::extract::State;
 use axum::Json;
@@ -103,6 +105,15 @@ pub struct MarketNetworkResponse {
     pub as_of_ms: Option<i64>,
     /// Directed lagged information-dependence edges.
     pub edges: Vec<TransmissionEdge>,
+    /// Empirical rank and tail-dependence estimates for each symbol pair.
+    #[serde(default)]
+    pub copula_dependence: Vec<CopulaDependenceReport>,
+    /// Correlation-matrix random-matrix diagnostic, when sufficient data exist.
+    #[serde(default)]
+    pub random_matrix: Option<RandomMatrixReport>,
+    /// Spectral graph summary over the transfer-entropy network.
+    #[serde(default)]
+    pub spectral_graph: Option<SpectralGraphReport>,
     /// Requested symbols excluded due to fetch or overlap issues.
     pub failures: Vec<MarketNetworkFailure>,
     /// Interpretation limitation.
@@ -171,6 +182,13 @@ pub async fn get(
             .collect::<Vec<_>>(),
         bins,
     );
+    let aligned_refs = aligned
+        .iter()
+        .map(|(symbol, candles)| (symbol.as_str(), candles.as_slice()))
+        .collect::<Vec<_>>();
+    let copula = copula_dependence(&aligned_refs);
+    let random_matrix = random_matrix_report(&aligned_refs);
+    let spectral_graph = spectral_graph_report(&symbols, &edges);
 
     if aligned.len() < 2 || aligned_candles < MIN_ALIGNED_CANDLES {
         let reason = if aligned.len() < 2 {
@@ -193,6 +211,9 @@ pub async fn get(
             aligned_candles,
             as_of_ms: None,
             edges: Vec::new(),
+            copula_dependence: Vec::new(),
+            random_matrix: None,
+            spectral_graph: None,
             failures,
             limitation: "transfer entropy measures lagged information dependence in observational data; finite-sample bias is not permutation-tested, and edges are not causal proof, calibrated probabilities, or trading signals",
         }));
@@ -210,6 +231,9 @@ pub async fn get(
         aligned_candles,
         as_of_ms,
         edges,
+        copula_dependence: copula,
+        random_matrix,
+        spectral_graph,
         failures,
         limitation: "transfer entropy measures lagged information dependence in observational data; finite-sample bias is not permutation-tested, and edges are not causal proof, calibrated probabilities, or trading signals",
     }))

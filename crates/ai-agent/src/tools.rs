@@ -46,29 +46,29 @@ pub fn is_core_evidence_tool(name: &str) -> bool {
 }
 
 use async_trait::async_trait;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use tracing::debug;
 
-use analytics_core::OptionsChain;
 use analytics_core::types::{Candle, Timeframe, Trade};
 use analytics_core::volume_profile::VolumeNode;
+use analytics_core::OptionsChain;
 use analytics_core::{
-    ChartIntelligenceConfig, InstrumentProfile, LabConfig, MarketState, MarketStateConfig,
-    MarkovEvidence, MultiTimeframeObservation, OpportunityCandidate, SetupProposal, SizeClass,
-    SizeClassConfig, SpecializedStrategy, StrategyPolicy, TimeframeCalibrationObservation,
-    VpinConfig, all_disciplines, analyze_hierarchy, analyze_specialized_ladder,
-    bar_delta_stats_window, build_market_state, calculate_cvd_by_size,
-    calculate_volume_profile_from_candles, calculate_vpin_series, consolidate_market_conclusion,
-    delta_by_size_per_candle, detect_absorption, detect_imbalances_with,
-    detect_liquidity_levels_with, detect_market_structure, empirical_calibration_by_timeframe,
-    jump_process_by_timeframe, run_lab, strategy_for_symbol,
+    all_disciplines, analyze_hierarchy, analyze_specialized_ladder, bar_delta_stats_window,
+    build_market_state, calculate_cvd_by_size, calculate_volume_profile_from_candles,
+    calculate_vpin_series, consolidate_market_conclusion, delta_by_size_per_candle,
+    detect_absorption, detect_imbalances_with, detect_liquidity_levels_with,
+    detect_market_structure, empirical_calibration_by_timeframe, jump_process_by_timeframe,
+    run_lab, strategy_for_symbol, ChartIntelligenceConfig, InstrumentProfile, LabConfig,
+    MarketState, MarketStateConfig, MarkovEvidence, MultiTimeframeObservation,
+    OpportunityCandidate, SetupProposal, SizeClass, SizeClassConfig, SpecializedStrategy,
+    StrategyPolicy, TimeframeCalibrationObservation, VpinConfig,
 };
 
 use analytics_core::opportunity_scanner::scan_instrument;
 use analytics_core::strategy_intelligence::unify_opportunities as unify_core;
 use hierarchical_intelligence::{
-    HierarchicalHmmConfig, HierarchicalMarkovConfig, analyze_hierarchy as analyze_markov_hierarchy,
-    fit_hierarchical_hmm,
+    analyze_hierarchy as analyze_markov_hierarchy, fit_hierarchical_hmm, HierarchicalHmmConfig,
+    HierarchicalMarkovConfig,
 };
 use kronos_intelligence::{ForecastConfig, KronosModel, ModelPaths};
 
@@ -6976,20 +6976,18 @@ mod tests {
                 .len(),
             2
         );
-        assert!(
-            consolidated["market_state_frames"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|frame| frame["market_state"]["cvd"].is_number()
-                    && frame["market_state"]["vwap"].is_number()
-                    && frame["market_state"]["provenance"].is_object()
-                    && frame["trade_ticks"]["status"] == "unavailable"
-                    && frame["market_state"]["absorption"]
-                        .as_array()
-                        .unwrap()
-                        .is_empty())
-        );
+        assert!(consolidated["market_state_frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["market_state"]["cvd"].is_number()
+                && frame["market_state"]["vwap"].is_number()
+                && frame["market_state"]["provenance"].is_object()
+                && frame["trade_ticks"]["status"] == "unavailable"
+                && frame["market_state"]["absorption"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()));
         assert_eq!(consolidated["markov_analysis"]["status"], "available");
         assert_eq!(
             consolidated["markov_analysis"]["report"]["frames"]
@@ -7006,18 +7004,24 @@ mod tests {
             2
         );
         assert!(consolidated["research_lab"]["cross_scale_dependencies"].is_array());
-        assert!(
-            consolidated["research_lab"]["frame_reports"]
+        assert_eq!(
+            consolidated["research_lab"]["market_state_discovery"]["frames"]
                 .as_array()
                 .unwrap()
-                .iter()
-                .all(|frame| frame["wavelet_scales"].is_array()
-                    && frame.get("particle_filter").is_some()
-                    && frame.get("extreme_value").is_some()
-                    && frame.get("hawkes").is_some()
-                    && frame.get("conformal_one_step_return").is_some()
-                    && frame.get("bocpd_run_length").is_some())
+                .len(),
+            2
         );
+        assert!(consolidated["research_lab"]["market_state_discovery"]["limitations"].is_array());
+        assert!(consolidated["research_lab"]["frame_reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["wavelet_scales"].is_array()
+                && frame.get("particle_filter").is_some()
+                && frame.get("extreme_value").is_some()
+                && frame.get("hawkes").is_some()
+                && frame.get("conformal_one_step_return").is_some()
+                && frame.get("bocpd_run_length").is_some()));
         assert_eq!(
             consolidated["opportunity_unification"]["status"],
             "available"
@@ -7059,15 +7063,13 @@ mod tests {
                 .len(),
             2
         );
-        assert!(
-            consolidated["top_down_specialists"]["order_flow"]["frames"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|frame| frame["status"] == "insufficient_data"
-                    && frame["evidence"]["net_delta"].is_null()
-                    && frame["evidence"]["unavailable_reason"].is_string())
-        );
+        assert!(consolidated["top_down_specialists"]["order_flow"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["status"] == "insufficient_data"
+                && frame["evidence"]["net_delta"].is_null()
+                && frame["evidence"]["unavailable_reason"].is_string()));
         assert!(consolidated["conclusion"]["pattern_alignment"].is_string());
         assert!(consolidated["conclusion"]["liquidity_alignment"].is_string());
         assert_eq!(
@@ -7689,13 +7691,11 @@ mod tests {
         assert_eq!(out["timeframe_results"].as_array().unwrap().len(), 2);
         assert_eq!(out["evidence"].as_array().unwrap().len(), 2);
         assert_eq!(out["uncertainty"]["probability_calibrated"], false);
-        assert!(
-            out["uncertainty"]["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|line| line.as_str().unwrap().contains("probability"))
-        );
+        assert!(out["uncertainty"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("probability")));
     }
 
     #[tokio::test]
@@ -7723,23 +7723,17 @@ mod tests {
             .map(|f| f["engine"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(findings.len(), 6, "engines: {names:?}");
-        assert!(
-            findings
-                .iter()
-                .any(|f| f["engine"] == "structural_discovery")
-        );
-        assert!(
-            findings
-                .iter()
-                .any(|f| f["engine"] == "prediction_validation")
-        );
-        assert!(
-            out["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l.as_str().unwrap().contains("probabilit"))
-        );
+        assert!(findings
+            .iter()
+            .any(|f| f["engine"] == "structural_discovery"));
+        assert!(findings
+            .iter()
+            .any(|f| f["engine"] == "prediction_validation"));
+        assert!(out["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("probabilit")));
     }
 
     #[tokio::test]

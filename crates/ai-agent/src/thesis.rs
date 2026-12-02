@@ -760,7 +760,11 @@ pub fn submit_thesis_spec() -> ToolSpec {
             required, including confidence_pct: a number from 0 to 100. Set pending=true \
             (or status='pending') when the setup is not live yet and price must reach \
             the entry first; wait_minutes may say how long the pending entry stays valid. \
-            Copy numbers \
+            For a directional thesis, provide explicit entry, stop and target price \
+            zones; use low/high bands when the analysis supports an area and do not \
+            invent a band around a single supported price. A stand-aside thesis must \
+            not invent levels. Use the advanced research report as contextual evidence, \
+            not as a standalone directional signal or proof of edge. Copy numbers \
             verbatim from tool output -- never round, reformat or estimate them."
             .into(),
         input_schema: check_schema(),
@@ -883,7 +887,10 @@ fn confidence_from_args(args: &Value) -> f64 {
             }
             let parts: Vec<&str> = cleaned.split('/').collect();
             if parts.len() == 2 {
-                if let (Ok(top), Ok(bottom)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
+                if let (Ok(top), Ok(bottom)) = (
+                    parts[0].trim().parse::<f64>(),
+                    parts[1].trim().parse::<f64>(),
+                ) {
                     if bottom > 0.0 {
                         return Some(top / bottom * 100.0);
                     }
@@ -927,7 +934,10 @@ fn confidence_from_args(args: &Value) -> f64 {
     for key in ["higher_timeframe_checks", "order_flow_checks"] {
         if let Some(items) = args.get(key).and_then(Value::as_array) {
             for item in items {
-                let status = item.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                let status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
                 total += match status {
                     "pass" => 1.0,
                     "fail" => 0.0,
@@ -965,13 +975,14 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
     // thesis over a field name. A missing value is still refused: confidence is
     // the user-facing claim about the thesis and must come from the model.
 
-
     let zone = |key: &str| parse_zone(args.get(key));
-    let missing_zone = |key: &str| AgentError::InvalidToolArgs {
+    let missing_zone = |key: &str| {
+        AgentError::InvalidToolArgs {
         tool: TOOL.into(),
         reason: format!(
             "`{key}` is required as a number, a {{\"low\": .., \"high\": ..}} pair, a [low, high] array, or {key}_low/{key}_high fields"
         ),
+    }
     };
 
     let pending = args
@@ -1065,7 +1076,12 @@ fn zone_from_edges(args: &Value, prefix: &str) -> Option<PriceZone> {
 fn parse_zone(value: Option<&Value>) -> Option<PriceZone> {
     match value? {
         Value::Number(number) => number.as_f64().map(PriceZone::point),
-        Value::String(text) => text.trim().replace(',', "").parse::<f64>().ok().map(PriceZone::point),
+        Value::String(text) => text
+            .trim()
+            .replace(',', "")
+            .parse::<f64>()
+            .ok()
+            .map(PriceZone::point),
         Value::Array(items) => match items.as_slice() {
             [single] => zone_number(single).map(PriceZone::point),
             [first, second] => {
@@ -1076,8 +1092,16 @@ fn parse_zone(value: Option<&Value>) -> Option<PriceZone> {
             _ => None,
         },
         Value::Object(map) => {
-            let low = map.get("low").or_else(|| map.get("min")).or_else(|| map.get("from")).and_then(zone_number);
-            let high = map.get("high").or_else(|| map.get("max")).or_else(|| map.get("to")).and_then(zone_number);
+            let low = map
+                .get("low")
+                .or_else(|| map.get("min"))
+                .or_else(|| map.get("from"))
+                .and_then(zone_number);
+            let high = map
+                .get("high")
+                .or_else(|| map.get("max"))
+                .or_else(|| map.get("to"))
+                .and_then(zone_number);
             match (low, high) {
                 (Some(low), Some(high)) => Some(PriceZone::new(low, high)),
                 (Some(value), None) | (None, Some(value)) => Some(PriceZone::point(value)),
@@ -1498,9 +1522,13 @@ mod tests {
         });
         let mut thesis = parse_thesis(&args).unwrap();
         let observed = PriceRange::new();
-        thesis.finalize(&observed).expect("a pending target may be outside the observed window");
+        thesis
+            .finalize(&observed)
+            .expect("a pending target may be outside the observed window");
         assert!(thesis.is_pending());
-        assert!(thesis.fallback_narrative().contains("wait for price to reach the entry"));
+        assert!(thesis
+            .fallback_narrative()
+            .contains("wait for price to reach the entry"));
     }
 
     #[test]
@@ -1513,7 +1541,10 @@ mod tests {
         for alias in ["confidence_pct", "confidence", "confidence_percent"] {
             let mut args = base.clone();
             args[alias] = json!("62.5%");
-            assert!((parse_thesis(&args).unwrap().confidence_pct - 62.5).abs() < 1e-9, "{alias}");
+            assert!(
+                (parse_thesis(&args).unwrap().confidence_pct - 62.5).abs() < 1e-9,
+                "{alias}"
+            );
         }
         assert_eq!(parse_thesis(&base).unwrap().confidence_pct, 0.0);
         let mut with_checks = base.clone();

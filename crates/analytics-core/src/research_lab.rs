@@ -11,6 +11,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::advanced_research::{
+    analyze_cross_scale as analyze_advanced_cross_scale, analyze_frame as analyze_advanced_frame,
+    AdvancedFrameReport, CrossScaleAdvancedReport,
+};
 use crate::complexity_methods::{
     hawkes_from_returns, multifractal_exponents, HawkesConfig, HawkesReport, MultifractalReport,
 };
@@ -19,6 +23,9 @@ use crate::disciplines::{analyze_hidden_state, analyze_structure};
 use crate::forecast::{bootstrap_forecast, ForecastSpec};
 use crate::hierarchy::Direction;
 use crate::market_mechanics::{estimate_dealer_state, estimate_participant_mix};
+use crate::market_state_discovery::{
+    discover_market_states, MarketStateDiscoveryConfig, MarketStateDiscoveryReport,
+};
 use crate::multiscale::{MultiTimeframeObservation, TimeframeObservation};
 use crate::research_methods::{
     bocpd, extreme_value_tail, hurst_exponent, particle_filter_distribution,
@@ -128,6 +135,9 @@ pub struct LabFrameReport {
     /// BOCPD's newest most-probable run length, in completed bars.
     #[serde(default)]
     pub bocpd_run_length: Option<usize>,
+    /// Additional deterministic methods, conditioned on strictly higher frames.
+    #[serde(default)]
+    pub advanced: AdvancedFrameReport,
 }
 
 /// Result of running all six engines.
@@ -146,6 +156,12 @@ pub struct LabReport {
     /// enough aligned samples are available.
     #[serde(default)]
     pub cross_scale_dependencies: Vec<CrossScaleDependency>,
+    /// Research methods that compare adjacent timeframes and distribution geometry.
+    #[serde(default)]
+    pub cross_scale_advanced: CrossScaleAdvancedReport,
+    /// Independent fixed-rule state, auction, session, and price-zone research.
+    #[serde(default)]
+    pub market_state_discovery: MarketStateDiscoveryReport,
     /// Scenario cone, when the bootstrap engine had enough returns.
     pub scenarios: Option<ScenarioSummary>,
     /// Majority direction of finest-frame and cross-scale evidence findings;
@@ -439,7 +455,26 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
     let frame_reports: Vec<_> = observation
         .frames
         .iter()
-        .map(|frame| {
+        .enumerate()
+        .map(|(frame_index, frame)| {
+            let higher_bias_score = observation.frames[..frame_index]
+                .iter()
+                .filter_map(analyze_structure)
+                .map(|analysis| match analysis.direction {
+                    Direction::Bullish => analysis.evidence_strength.clamp(0.0, 1.0),
+                    Direction::Bearish => -analysis.evidence_strength.clamp(0.0, 1.0),
+                    Direction::Neutral => 0.0,
+                })
+                .sum::<f64>();
+            let higher_timeframe_bias = if higher_bias_score > 0.1 {
+                Some(Direction::Bullish)
+            } else if higher_bias_score < -0.1 {
+                Some(Direction::Bearish)
+            } else if frame_index > 0 {
+                Some(Direction::Neutral)
+            } else {
+                None
+            };
             let mut findings = Vec::with_capacity(4);
             if let Some(finding) = structural_finding(frame, config.min_bars) {
                 findings.push(finding);
@@ -474,6 +509,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
                 hawkes,
                 conformal_one_step_return,
                 bocpd_run_length,
+                advanced: analyze_advanced_frame(frame, higher_timeframe_bias),
             }
         })
         .collect();
@@ -510,6 +546,11 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
         findings,
         frame_reports,
         cross_scale_dependencies: reconstruction.dependencies,
+        cross_scale_advanced: analyze_advanced_cross_scale(observation),
+        market_state_discovery: discover_market_states(
+            observation,
+            &MarketStateDiscoveryConfig::default(),
+        ),
         scenarios,
         consensus,
         limitations: vec![
@@ -519,6 +560,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
             "scenario cones are resampled history, not forecasts of a fitted model".to_string(),
             "per-frame findings are not merged into a cross-frame directional vote".to_string(),
             "no engine in this report was validated against out-of-sample outcomes".to_string(),
+            "advanced-method outputs are exploratory measurements; they do not establish an edge or authorize execution".to_string(),
         ],
     }
 }
@@ -602,8 +644,29 @@ mod tests {
             assert!(frame.hawkes.is_some());
             assert!(frame.conformal_one_step_return.is_some());
             assert!(frame.bocpd_run_length.is_some());
+            assert_eq!(frame.advanced.timeframe, Some(frame.timeframe));
         }
+        assert_eq!(report.frame_reports[0].advanced.higher_timeframe_bias, None);
+        assert!(report.frame_reports[1]
+            .advanced
+            .higher_timeframe_bias
+            .is_some());
         assert_eq!(report.cross_scale_dependencies.len(), 3);
+        assert_eq!(report.market_state_discovery.frames.len(), 3);
+        assert!(report.market_state_discovery.frames[0]
+            .higher_timeframe_context
+            .is_none());
+        assert!(report.market_state_discovery.frames[1]
+            .higher_timeframe_context
+            .is_some());
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            serialized
+                .pointer("/market_state_discovery/frames")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(3)
+        );
     }
 
     #[test]

@@ -28,12 +28,44 @@ reader can distinguish working code from research intent.
 | Agent tools | `ai-agent/src/tools.rs`, `modes.rs` | `analyze_multiscale`, `analyze_heatmap`, `reverse_engineer_market`, `analyze_markov_hierarchy`, `unify_opportunities`, `kronos_forecast`, `fit_hierarchical_hmm` |
 | HTTP and shell | `api-gateway/src/multiscale_routes.rs`, `analytics_routes.rs`, `kronos_routes.rs`, `frontend/app/app.js` | `GET /scan/multiscale`, `/analytics/*`, `GET /kronos/forecast`, **Core scan** button, chart overlays |
 | Public Deribit options context | `market-data/src/deribit_options.rs`, `api-gateway/src/market_data.rs` | BTC/ETH option chains in `analyze_market_conclusion`; open interest is delayed eight hours and dealer fields remain proxies |
-| Cross-instrument information network | `analytics-core/src/complexity_methods.rs`, `api-gateway/src/market_network_routes.rs` | `GET /market-network?symbols=BTCUSDT,ETHUSDT&timeframe=1h`; transfer-entropy edges require exact candle alignment and are lagged dependence, not causal evidence |
+| Cross-instrument information network | `analytics-core/src/complexity_methods.rs`, `analytics-core/src/advanced_research.rs`, `api-gateway/src/market_network_routes.rs` | `GET /market-network?symbols=BTCUSDT,ETHUSDT&timeframe=1h` returns transfer-entropy edges plus empirical copula, random-matrix, and spectral graph diagnostics; these are dependence summaries, not causal evidence |
 | Deterministic lagged causal-candidate screen | `analytics-core/src/causal_discovery.rs`, `api-gateway/src/market_network_routes.rs` | `GET /causal-network`; bounded Fisher-z conditional-independence tests over aligned returns produce lagged candidate edges, without training or fitted parameters; observational edges are not causal proof |
+| Market State Discovery Engine | `analytics-core/src/market_state_discovery.rs`, `analytics-core/src/research_lab.rs` | `research_lab.market_state_discovery` reports fixed-rule state labels, adjacent-timeframe relationships, configured UTC session ranges, candle-derived auction observations, historical state transitions with chronological holdout comparison, and price zones; included in `analyze_market_conclusion` and automatic thesis evidence |
 | Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<stock-symbol>` using the free IEX feed; crypto pairs are live-stream-only in this integration; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
 | Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN` and optionally `OANDA_ACCOUNT_ID` for instrument discovery; quote counts are not treated as traded volume |
 | External live market data | `market-data/src/external_streams.rs`, `market-data/src/bus.rs`, `api-gateway/src/ws.rs` | Alpaca stock IEX trades/BBO quotes and Alpaca crypto trades/quotes/order-book stream are available on `/ws/ticks`, `/ws/quotes`, and `/ws/orderbook`; active WebSocket subscriptions are reference-counted and released on disconnect. OANDA streams broker pricing/liquidity levels to `/ws/quotes` (up to 4 updates/s), not individual trades or a consolidated FX book. Closed candles remain bounded REST polls (30s–10m); no missing data is synthesized |
 | Multi-provider historical scan universe | `api-gateway/src/scan_routes.rs`, `market-data/src/scanner.rs`, `market-data/src/external_candles.rs` | `/scan` combines active Binance listings, Alpaca tradable equities, account-scoped OANDA currency instruments, and optional `MARKET_SCAN_SYMBOLS`; listing/fetch failures are reported |
+
+## Additional deterministic quantitative research methods
+
+These 15 methods were added or connected as bounded research outputs. Per-frame
+results are attached to `research_lab::LabFrameReport.advanced` and therefore
+travel with `run_lab` consumers; adjacent-frame comparisons are attached to
+`LabReport.cross_scale_advanced`. Cross-instrument reports extend
+`GET /market-network`. None changes directional consensus, promotes a setup,
+or authorizes execution.
+
+| # | Method | Implementation and boundary |
+|---:|---|---|
+| 1 | Koopman-inspired dynamics | Two-state finite-window DMD estimate of return and absolute-return dynamics; not a validated forecast. |
+| 2 | Path signatures | Bounded level-two signature over return, candle range, and OHLCV imbalance proxies. |
+| 3 | Topological data analysis | Delay-embedded H0 persistence and one-scale graph cycle rank; not a full persistent H1 barcode. |
+| 4 | Optimal transport | Empirical one-dimensional Wasserstein shift between adjacent chronological return windows; no significance test. |
+| 5 | Symbolic regression | Six fixed candidate expressions, coefficients estimated on a chronological training segment, and a later holdout; no multiple-testing correction or cost model. |
+| 6 | Model predictive control | Three-step fixed-grid hypothetical exposure plan with a higher-frame directional constraint; never an order or execution input. |
+| 7 | Recurrence quantification | Existing `complexity_methods::recurrence_quantification` reused on a fixed delay embedding. |
+| 8 | Survival analysis | Empirical Kaplan-Meier-style time-to-large-return event summary with the current spell right-censored; not a calibrated forecast. |
+| 9 | Game-theoretic proxy | Conditional next-return table by candle buy/sell-volume imbalance; it cannot identify participants or strategic behavior. |
+| 10 | Fractional differentiation | Fixed order and truncation applied to trailing returns; no order selection or long-memory claim. |
+| 11 | Stochastic-volatility / jump diagnostics | AR(1) squared-return variance proxy and realized-versus-bipower variation; not a fitted stochastic-volatility model. |
+| 12 | Copula dependence | Pairwise rank correlation and empirical 10% tail co-exceedance on aligned cross-instrument returns. |
+| 13 | Cross-scale dependence geometry | Adjacent timeframe tail co-exceedance and Fisher-Rao distance, using exact interval alignment and aggregation of lower-frame log returns. |
+| 14 | Random Matrix Theory | Correlation eigenvalues and a Marchenko-Pastur reference edge; serial dependence and small panels limit interpretation. |
+| 15 | Spectral graph analysis | Laplacian connectivity and degree centrality over the symmetrized transfer-entropy network; edge bias remains. |
+
+Methods have minimum-sample requirements and bounded windows. Missing or
+insufficient input yields an omitted result, not a fabricated estimate. The
+reports are descriptive and exploratory; they do not establish an edge.
 
 ## Existing statistical models
 
@@ -55,6 +87,18 @@ candidate endpoint is separate from the conclusion pipeline and reports
 conditional dependence only. Existing
 HHSMM duration summaries exclude the right-censored current regime run and
 report a conditional duration hazard.
+
+The Market State Discovery Engine is a separate research lane in the master
+conclusion and automatic thesis context. It labels completed-candle patterns
+with fixed rules (including accumulation-like/distribution-like analogies),
+relates neighboring timeframes, summarizes caller-configurable UTC sessions,
+surfaces observed ranges and price zones, and compares historical state
+transitions on a chronological holdout against persistence. Transition shares
+and scores are descriptive, not calibrated probabilities. Session windows are
+not DST- or exchange-calendar-aware; OHLCV-derived sweeps, acceptance, volume
+imbalance, and VWAP do not establish participant intent or manipulation.
+Thesis checks must cite this lane and use its zones only as context; its state
+labels cannot independently create or redirect a setup.
 
 Run the discipline competition against stored candle history with:
 
@@ -169,6 +213,11 @@ rejecting the thesis. The Core Analytics prelude runs `analyze_multiscale`,
 `reverse_engineer_market`, `kronos_forecast` and `unify_opportunities` in Rust
 on every run before the model speaks, so the platform's own evidence is always
 present in the trace and handed to the model as a tool result. The
+thesis instruction requires reviewing `research_lab.frame_reports[].advanced`
+and `research_lab.cross_scale_advanced`, using applicable findings and
+limitations in its checks, and keeping these research metrics separate from
+directional proof. Every directional thesis supplies entry, stop, and target
+price zones; accepted levels are auto-drawn from the structured thesis. The
 accepted thesis's narrative names the evidence engines used and an
 `evidence_summary` trace entry records them, so the shell's step log shows the
 work.
@@ -180,8 +229,12 @@ monitor every 60 seconds using only closed candles already in memory, generates
 pending setups with `crates/auto-thesis`, stores them in migration `0026`, draws
 their zones for the owning user, settles them as price reaches the entry/stop/
 target or the pending window expires, and removes their zones when the use is
-over. `GET/POST /auto-setups` lists or forces a scan; the watchlist pane shows
-the pending setups. No LLM is involved.
+over. Their evidence includes the per-frame and cross-scale advanced research
+reports as exploratory context, while entry/stop/target zones remain the
+scanner's explicit setup levels. It also receives Market State Discovery state,
+hierarchy, session, auction, price-zone, and transition summaries as
+descriptive context, never as standalone signals. `GET/POST /auto-setups` lists or forces a
+scan; the watchlist pane shows the pending setups. No LLM is involved.
 
 ## Not implemented (deliberate)
 
@@ -221,6 +274,21 @@ the pending setups. No LLM is involved.
   holdout but **failed on an untouched older time window**.
 - Every variant is net-negative after a 10 bps round-trip cost; slippage is not
   modelled. No trading edge is claimed.
+
+Any future trading-edge claim must preserve all six safeguards:
+
+1. Specify and freeze the strategy before evaluating it.
+2. Include realistic transaction costs, and model slippage rather than assuming
+   the spread or fee estimate is sufficient.
+3. Use chronological, genuinely unseen data with leakage controls.
+4. Compare against simple baselines and test robustness across instruments,
+   periods, and regimes.
+5. Report uncertainty and account for multiple testing and selection bias.
+6. Forward-test in paper mode before risking capital.
+
+The current validation evidence does not meet these safeguards: slippage is
+not modeled and forward paper testing is not established by the reported
+historical comparisons.
 
 ## Running locally
 
