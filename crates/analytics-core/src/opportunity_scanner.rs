@@ -109,28 +109,44 @@ impl InstrumentRegistry {
             "precious_metal",
             vec![Timeframe::M5, Timeframe::M15, Timeframe::H1, Timeframe::H4],
             vec!["candle_range_theory"],
-            ExecutionCost { spread_bps: 3.0, commission_bps: 0.0, slippage_bps: 3.0 },
+            ExecutionCost {
+                spread_bps: 3.0,
+                commission_bps: 0.0,
+                slippage_bps: 3.0,
+            },
         );
         registry.register_preset(
             "BTCUSDT",
             "crypto",
             vec![Timeframe::M1, Timeframe::M5, Timeframe::M15, Timeframe::H1],
             vec!["configurable_smc", "order_flow"],
-            ExecutionCost { spread_bps: 2.0, commission_bps: 2.0, slippage_bps: 2.0 },
+            ExecutionCost {
+                spread_bps: 2.0,
+                commission_bps: 2.0,
+                slippage_bps: 2.0,
+            },
         );
         registry.register_preset(
             "BOOM1000",
             "synthetic_jump",
             vec![Timeframe::M1, Timeframe::M5, Timeframe::M15],
             vec!["jump_event_research"],
-            ExecutionCost { spread_bps: 5.0, commission_bps: 0.0, slippage_bps: 5.0 },
+            ExecutionCost {
+                spread_bps: 5.0,
+                commission_bps: 0.0,
+                slippage_bps: 5.0,
+            },
         );
         registry.register_preset(
             "VOLATILITY70",
             "synthetic",
             vec![Timeframe::M1, Timeframe::M5, Timeframe::M15],
             vec!["msnr"],
-            ExecutionCost { spread_bps: 3.0, commission_bps: 0.0, slippage_bps: 3.0 },
+            ExecutionCost {
+                spread_bps: 3.0,
+                commission_bps: 0.0,
+                slippage_bps: 3.0,
+            },
         );
         registry
     }
@@ -190,9 +206,7 @@ impl Default for ExecutionCost {
 impl ExecutionCost {
     /// Sum all cost assumptions into round-trip basis points.
     pub fn round_trip_bps(self) -> f64 {
-        (self.spread_bps.max(0.0)
-            + self.commission_bps.max(0.0)
-            + self.slippage_bps.max(0.0))
+        (self.spread_bps.max(0.0) + self.commission_bps.max(0.0) + self.slippage_bps.max(0.0))
             .max(0.0)
     }
 }
@@ -342,11 +356,7 @@ pub fn expected_value(
 
 /// Advance a setup lifecycle using the latest close.
 #[must_use]
-pub fn monitor_setup(
-    setup: &SetupProposal,
-    latest_close: f64,
-    _now_ns: i64,
-) -> SetupLifecycle {
+pub fn monitor_setup(setup: &SetupProposal, latest_close: f64, _now_ns: i64) -> SetupLifecycle {
     if !latest_close.is_finite() {
         return setup.lifecycle;
     }
@@ -441,13 +451,7 @@ fn build_setup(
         Direction::Neutral => 0.0,
     };
     let loss = (stop - midpoint).abs() / midpoint.max(f64::EPSILON);
-    let expected_value = expected_value(
-        0.5,
-        gain,
-        loss,
-        profile.execution_cost,
-        false,
-    );
+    let expected_value = expected_value(0.5, gain, loss, profile.execution_cost, false);
 
     Some(SetupProposal {
         symbol: profile.symbol.clone(),

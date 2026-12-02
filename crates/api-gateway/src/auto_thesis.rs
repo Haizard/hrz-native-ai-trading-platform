@@ -10,12 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auto_thesis::{
-    generate_setup, AutoSetup, AutoSetupStatus, AutoThesisConfig,
+    generate_setup_with_calibration, AutoSetup, AutoSetupStatus, AutoThesisConfig,
 };
-use serde_json::json;
+use analytics_core::{Timeframe, TimeframeCalibrationObservation};
+use ai_agent::{DrawingWriter, UserDrawingsSource};
 use axum::extract::State;
 use axum::Json;
-use ai_agent::{DrawingWriter, UserDrawingsSource};
+use serde_json::json;
 
 use crate::error::ApiError;
 use crate::AppState;
@@ -27,6 +28,7 @@ const BASE_TIMEFRAMES: [analytics_core::Timeframe; 3] = [
     analytics_core::Timeframe::M5,
 ];
 const LOOKBACK: usize = 180;
+const CALIBRATION_HISTORY_LIMIT: i64 = 1000;
 
 /// Start the background thesis engine.
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
@@ -138,7 +140,65 @@ pub async fn tick_once(state: &AppState) -> Result<usize, String> {
             })
             .max()
             .unwrap_or_else(crate::now_ns);
-        let Some(setup) = generate_setup(&symbol, &series, observed_at, &config) else {
+        let calibration_observations = match db::list_settled_core_predictions(
+            pool,
+            user_id,
+            &symbol,
+            "statistical",
+            "1.0",
+            CALIBRATION_HISTORY_LIMIT,
+        )
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|row| match (
+                    row.timeframe.parse::<Timeframe>(),
+                    row.hit,
+                ) {
+                    (Ok(timeframe), Some(outcome)) => Some(TimeframeCalibrationObservation {
+                        timeframe,
+                        score: row.evidence_strength,
+                        outcome,
+                    }),
+                    (Err(error), _) => {
+                        tracing::warn!(
+                            target: "api_gateway",
+                            %error,
+                            stored_timeframe = %row.timeframe,
+                            %symbol,
+                            "ignoring prediction with unsupported timeframe during thesis calibration"
+                        );
+                        None
+                    }
+                    (Ok(_), None) => {
+                        tracing::warn!(
+                            target: "api_gateway",
+                            prediction_id = %row.id,
+                            %symbol,
+                            "ignoring settled prediction without an outcome during thesis calibration"
+                        );
+                        None
+                    }
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    target: "api_gateway",
+                    %error,
+                    %symbol,
+                    "thesis calibration history unavailable"
+                );
+                Vec::new()
+            }
+        };
+        let Some(setup) = generate_setup_with_calibration(
+            &symbol,
+            &series,
+            observed_at,
+            &config,
+            &calibration_observations,
+        ) else {
             continue;
         };
         let stored = match db::auto_setups::insert_setup(

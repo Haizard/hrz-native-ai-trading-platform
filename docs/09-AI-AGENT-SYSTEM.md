@@ -29,8 +29,9 @@ detect_market_structure(symbol, timeframe)
 analyze_timeframe(symbol, timeframe)          -> MarketState
 analyze_multi_timeframe(symbol, timeframes[]) -> per-timeframe MarketState + synthesis
 analyze_multiscale(symbol, timeframes[], discipline) -> top-down Core Analytics result
-analyze_heatmap(symbol, timeframes[])          -> five-family indicator confluence
-analyze_concepts_multiscale(symbol, timeframes[]) -> per-frame concept readings + agreement
+analyze_market_conclusion(symbol, timeframes[], strategy?) -> required master report + explainable top-down synthesis
+analyze_heatmap(symbol, timeframes[])          -> five indicator families + top-down family conflicts
+analyze_concepts_multiscale(symbol, timeframes[]) -> six raw per-frame indicator series; slope agreement is descriptive
 reverse_engineer_market(symbol, timeframes[])     -> six-engine research hypotheses
 backtest_strategy(strategy_doc, symbol, range) -> BacktestReport
 backtest_similar_setups(skill_ref, conditions) -> historical base-rate stats
@@ -45,6 +46,32 @@ drawings ride on `AskRequest`, never the wire.
 Each tool's implementation is a thin wrapper calling the Rust functions from
 `docs/05-ANALYTICS-ENGINE.md` / `docs/07-BACKTESTING-ENGINE.md` — no logic duplicated in
 the agent layer.
+
+The indicator heatmap contains the five chart taxonomy families (`trend`,
+`momentum`, `volatility`, `volume`, and `statistical`) and their registered
+indicator readings. Its top-down report anchors each directional family on the
+highest available timeframe, checks lower frames against that family context,
+and reports cross-family disagreement as mixed rather than averaging unlike
+readings. Volatility remains risk context and does not vote on direction.
+Trade theses require a successful `analyze_market_conclusion` result, which
+includes the separate market-structure hierarchy and the same family report
+alongside scanner, specialized strategy, jump, and optional calibration
+evidence. The master also reconciles confirmed chart patterns, liquidity
+reclaims, and trade-backed order flow over the same completed timeframe ladder.
+Supply/demand and support/resistance zones are reported per frame with their
+geometry and overlap against the coarsest available zone context, not flattened
+into directional votes. Footprint order flow requires real trade ticks; missing
+or failed tick queries are reported as unavailable instead of inferred from
+OHLCV. A failed or missing master result blocks thesis submission.
+
+For a consolidated market thesis, `analyze_market_conclusion` preserves the
+statistical direction, scanner and specialized setup agreement/conflict,
+frame-local jump activity, pattern and liquidity-reclaim alignment, order-flow
+alignment, and optional historical calibration as separate components. Jump
+activity is not a directional vote; calibration only qualifies historical
+reliability; evidence strength is never presented as probability. The thesis
+must carry forward the tool's conflicts and data limitations rather than
+flattening the components into an unsupported score.
 
 ## LLM client abstraction
 ```rust

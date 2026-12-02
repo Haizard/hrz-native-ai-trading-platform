@@ -42,13 +42,31 @@
     if (state.destination !== "charts") return;
     if (state.inspectorOpen) window.Shell.setInspectorOpen(false);
     if (!state.watchlistCollapsed) window.Shell.setWatchlistCollapsed(true);
+    // The bottom dock is the third sheet. A saved session that restores it on
+    // a phone leaves roughly a third of the screen for the chart it is docked
+    // under, so it starts closed there too.
+    if (state.dockOpen && window.Shell.closeDock) window.Shell.closeDock();
   };
   let compact = compactNow();
-  if (compact) closeSheets();
+  // The load-time pass can run before the shell has restored its route, so the
+  // destination still reads "dashboard" and the guard below skips it. Retry a
+  // few times over the first two seconds; each pass is a no-op once the sheets
+  // are already shut.
+  if (compact) {
+    closeSheets();
+    [250, 800, 1600].forEach((delay) => window.setTimeout(() => {
+      if (compactNow()) closeSheets();
+    }, delay));
+  }
   window.addEventListener("resize", () => {
     const next = compactNow();
     if (next && !compact) closeSheets();
     compact = next;
+  });
+  // Arriving at the charts destination on a phone is the other moment the
+  // sheets need to be shut.
+  window.addEventListener("hashchange", () => {
+    if (compactNow()) closeSheets();
   });
 
   // The left drawing rail is scrollable, so its hover tooltip cannot be a child

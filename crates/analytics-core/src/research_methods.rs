@@ -233,6 +233,17 @@ pub struct JumpProcessReport {
     pub tail_threshold: f64,
 }
 
+/// Jump summary associated with one timeframe in a top-down observation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TimeframeJumpProcessReport {
+    /// Resolution analyzed.
+    pub timeframe: crate::types::Timeframe,
+    /// Number of completed candles available to the analysis.
+    pub completed_bars: usize,
+    /// Summary when the frame has enough candles and qualifying jumps.
+    pub report: Option<JumpProcessReport>,
+}
+
 /// Analyze candle jumps using a caller-supplied threshold.
 ///
 /// No distribution is fitted. The report is a reproducible point-process
@@ -271,8 +282,7 @@ pub fn jump_process(
         return None;
     }
     magnitudes.sort_by(f64::total_cmp);
-    let tail_index =
-        (tail_quantile * (magnitudes.len() - 1) as f64).round() as usize;
+    let tail_index = (tail_quantile * (magnitudes.len() - 1) as f64).round() as usize;
     let tail_threshold = magnitudes[tail_index.min(magnitudes.len() - 1)];
     let mean_inter_arrival = if arrivals.is_empty() {
         None
@@ -287,6 +297,38 @@ pub fn jump_process(
         max_jump_magnitude: magnitudes[magnitudes.len() - 1],
         tail_threshold,
     })
+}
+
+/// Analyze jump arrivals independently on every frame, ordered coarsest-first.
+///
+/// The function deliberately does not pool returns across resolutions. A frame
+/// with too few observations or no qualifying jumps remains in the output with
+/// `report: None`.
+#[must_use]
+pub fn jump_process_by_timeframe(
+    observation: &crate::multiscale::MultiTimeframeObservation,
+    threshold_fraction: f64,
+    tail_quantile: f64,
+) -> Option<Vec<TimeframeJumpProcessReport>> {
+    if !threshold_fraction.is_finite()
+        || threshold_fraction <= 0.0
+        || !tail_quantile.is_finite()
+        || !(0.0..1.0).contains(&tail_quantile)
+    {
+        return None;
+    }
+
+    Some(
+        observation
+            .frames
+            .iter()
+            .map(|frame| TimeframeJumpProcessReport {
+                timeframe: frame.timeframe,
+                completed_bars: frame.completed().len(),
+                report: jump_process(frame.completed(), threshold_fraction, tail_quantile),
+            })
+            .collect(),
+    )
 }
 
 fn variance(values: &[f64]) -> f64 {

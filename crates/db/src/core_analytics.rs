@@ -132,6 +132,31 @@ pub async fn list_predictions(
     rows.iter().map(from_row).collect()
 }
 
+/// List settled predictions from one symbol and discipline for comparable
+/// timeframe-local calibration.
+pub async fn list_settled_predictions(
+    pool: &PgPool,
+    user_id: Uuid,
+    symbol: &str,
+    discipline: &str,
+    model_version: &str,
+    limit: i64,
+) -> Result<Vec<CorePredictionRow>, DbError> {
+    let rows = sqlx::query(&format!(
+        "{SELECT} WHERE user_id = $1 AND symbol = $2 AND discipline = $3 \
+         AND model_version = $4 AND settled_at IS NOT NULL \
+         ORDER BY decision_at DESC LIMIT $5"
+    ))
+    .bind(user_id)
+    .bind(symbol.to_uppercase())
+    .bind(discipline)
+    .bind(model_version)
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(from_row).collect()
+}
+
 /// Settle an unsettled prediction exactly once.
 ///
 /// Returns `None` when the row does not belong to the user or was already

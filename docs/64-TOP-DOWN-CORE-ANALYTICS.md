@@ -165,13 +165,89 @@ prevents hindsight from entering a reliability report. `GET /analytics/predictio
 lists a user's rows; `GET /analytics/drift` rebuilds the in-memory outcome ledger
 from those rows and reports the core's drift and promotion decision. Promotion
 requires explicit operator authorisation and remains a recommendation only.
+Its empirical calibration is grouped by each prediction's original timeframe,
+reported coarse-to-fine, and never pooled across resolutions. Each frame needs
+20 valid settled samples before it gets a calibration report.
+
+The agent's specialized-strategy and jump-process tools use the same validated,
+coarse-to-fine `MultiTimeframeObservation` loader as the other multiscale reads.
+Specialized candidates are reported per frame, with higher-frame conflicts
+called out; jump statistics remain frame-local. Probability calibration likewise
+requires each historical outcome to carry its prediction timeframe and reports
+each frame independently. Its current market hierarchy is context only and does
+not alter historical calibration samples.
+
+`analyze_market_conclusion` computes the statistical and market-structure
+hierarchies, an applicable
+specialized profile, jump activity, and optional historical calibration in one
+call. It returns all detailed reports plus a deterministic
+`ConsolidatedMarketConclusion`.
+The hierarchy supplies the directional context; a scanner proposal and
+specialized evidence can align or conflict with it; jump activity remains
+non-directional; calibration only qualifies historical reliability and never
+changes the direction. The summary does not average these unlike measurements into a probability. Calibration
+observations are optional, must be real settled outcomes, and must match the
+finest decision timeframe because the tool has one current evidence score to
+calibrate; absent or insufficient samples are reported explicitly.
+
+The same master call now evaluates the indicator heatmap on the validated
+observation's completed candles. Its five chart concept families (trend,
+momentum, volatility, volume, and statistical) retain their own per-frame
+scores, indicator readings, metrics, and data caveats. Each directional family
+anchors on its highest available directional timeframe and compares every
+lower frame against that context; neutral or unavailable readings do not
+silently become votes. Opposing family anchors or lower-frame conflicts make
+the indicator-family result `mixed`. Volatility remains a risk regime and
+never contributes a bullish or bearish direction. The six-value
+`analyze_concepts_multiscale` helper remains a raw-series diagnostic: rising or
+falling oscillator values are not interpreted as directional evidence.
+
+The market conclusion compares the structural hierarchy and family result with
+the statistical hierarchy and marks the overall status `mixed` when those
+directional contexts oppose one another or when the families themselves conflict. Indicator
+confluence is not treated as an independent probability and does not rewrite
+scanner entry/stop/target geometry. Automatic thesis evidence uses the same
+top-down family report. The AI thesis submission gate requires a successful
+master result, including the family analysis; other tools alone cannot satisfy
+that reconciliation step. The default thesis prelude does not fit the optional
+hierarchical HMM on market data.
+
+The same master result now runs the candle-based pattern, zone, and liquidity
+detectors across the synchronized completed-candle ladder. Pattern direction
+anchors on the coarsest frame with a confirmed directional pattern; conflicting
+patterns within a frame or lower-frame reversals remain explicit. Liquidity
+direction is limited to the tool's deterministic swept-level reclaim checks;
+unreclaimed pools are reported as levels, not directional signals. Supply,
+demand, and support/resistance zones retain their own per-frame geometry rather
+than being collapsed into directional votes. Lower-frame zones also report how
+many bands overlap the coarsest available zone context; a lack of overlap is
+reported as distinct geometry, not an opposing directional signal.
+
+Order-flow is also reported per timeframe from real executed trade ticks:
+signed aggressor volume, footprint imbalances, and absorption. The master
+does not infer per-price flow from OHLCV candles. A missing or failed trade
+query is represented as unavailable for that frame, while the candle-based
+specialists remain usable. Pattern, liquidity, and order-flow lanes are compared
+independently with the statistical hierarchy; a conflict makes the consolidated
+status mixed. The thesis gate requires these specialist reports and their
+alignment fields, but unavailable trade ticks are not silently treated as
+neutral or as a bullish/bearish signal.
+
+The automatic thesis engine uses the same conclusion builder. For calibration,
+the gateway loads only settled `statistical` / model `1.0` predictions for the
+same user and symbol, then calibrates the finest-frame hierarchy evidence only
+against outcomes from that same timeframe. These samples add evidence to the
+thesis but do not change scanner ranking or price geometry; conflicts between
+the proposed setup and top-down context are stated in the conclusion.
+When history is unavailable, the thesis labels calibration as unavailable.
 
 ## What is explicitly not claimed
 
 - no trained neural network, foundation model or learned weights;
 - no information-transfer measurement across frames (only descriptive
   relationships);
-- no calibrated probability of success;
+- no universal or forward-looking calibrated probability of success; empirical
+  calibration is historical, frame-specific and withheld below its sample minimum;
 - no automatic trade generation — candidates still require the strategy rules,
   opportunity validation and the existing risk gate;
 - no evidence that multiscale analysis outperforms a single-timeframe baseline

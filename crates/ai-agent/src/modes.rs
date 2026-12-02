@@ -61,6 +61,7 @@ impl AgentMode {
                 "kronos_forecast",
                 "fit_hierarchical_hmm",
                 "analyze_markov",
+                "analyze_market_conclusion",
                 "fuse_intelligence",
                 "get_candles",
                 "get_vwap",
@@ -87,6 +88,7 @@ impl AgentMode {
                 "analyze_concepts_multiscale",
                 "reverse_engineer_market",
                 "analyze_markov_hierarchy",
+                "analyze_market_conclusion",
                 "unify_opportunities",
                 "kronos_forecast",
                 "fit_hierarchical_hmm",
@@ -105,6 +107,7 @@ impl AgentMode {
                 "analyze_concepts_multiscale",
                 "reverse_engineer_market",
                 "analyze_markov_hierarchy",
+                "analyze_market_conclusion",
                 "unify_opportunities",
                 "kronos_forecast",
                 "fit_hierarchical_hmm",
@@ -127,6 +130,7 @@ impl AgentMode {
                 "analyze_concepts_multiscale",
                 "reverse_engineer_market",
                 "analyze_markov_hierarchy",
+                "analyze_market_conclusion",
                 "unify_opportunities",
                 "kronos_forecast",
                 "fit_hierarchical_hmm",
@@ -218,6 +222,19 @@ mod tests {
                 assert_ne!(mode.as_str(), other.as_str());
             }
         }
+    }
+
+    #[test]
+    fn analysis_specialists_can_call_the_consolidated_market_tool() {
+        for mode in [
+            AgentMode::MarketAnalyst,
+            AgentMode::WhaleFlow,
+            AgentMode::Smc,
+            AgentMode::Risk,
+        ] {
+            assert!(mode.allows_tool("analyze_market_conclusion"));
+        }
+        assert!(!AgentMode::Strategy.allows_tool("analyze_market_conclusion"));
     }
 
     #[test]

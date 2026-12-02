@@ -93,10 +93,16 @@ async fn a_prediction_is_recorded_settled_once_and_reported() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["settled"], 1, "{body}");
     assert_eq!(body["promotion"]["promote"], false, "{body}");
-    assert!(body["note"]
-        .as_str()
-        .unwrap()
-        .contains("risk review"));
+    assert_eq!(
+        body["calibration"]["frames"][0]["timeframe"], "1m",
+        "{body}"
+    );
+    assert_eq!(body["calibration"]["frames"][0]["samples"], 1, "{body}");
+    assert!(
+        body["calibration"]["frames"][0]["report"].is_null(),
+        "one sample must not be reported as calibrated: {body}"
+    );
+    assert!(body["note"].as_str().unwrap().contains("risk review"));
 }
 
 #[tokio::test]

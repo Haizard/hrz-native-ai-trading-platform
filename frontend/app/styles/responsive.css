@@ -22,6 +22,18 @@
 /* Not part of the desktop frame; the 767 block turns it on. */
 .phoneNav { display: none; }
 
+/* Inspector tabs keep their full names on a desk and their short names on a
+   phone, so all six fit in one strip instead of hiding Details off-screen. */
+#inspectorTabs .tabShort { display: none; }
+
+/* Touch devices get the touch copy regardless of viewport width: a tablet in
+   landscape is still a finger. This swaps the two pairs of paragraphs in
+   #chartCoach; the keyboard-shortcut sheet is left alone. */
+@media (pointer: coarse) {
+  .chartCoach .coachMouse { display: none !important; }
+  .chartCoach .coachTouch { display: block !important; }
+}
+
 /* ---- 1279: narrower columns ---------------------------------------------- */
 @media (max-width: 1279px) {
   /* Through the custom properties, not a hard width: the splitters write
@@ -153,6 +165,23 @@
   #inspectorHost { height: min(70vh, 600px); max-height: 70vh; }
   #dock { height: min(50vh, 360px); }
 
+  /* A grabber says "this is a sheet" before a person tries to drag the page.
+     Drawn on the sheet itself so none of the three needs a wrapper node. */
+  #sideWatch, #inspectorHost, #dock { padding-top: 10px; }
+  #sideWatch::before, #inspectorHost::before, #dock::before {
+    content: "";
+    position: absolute;
+    top: 4px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--line-strong);
+    z-index: 2;
+    pointer-events: none;
+  }
+
   /* The wall is a column of screens, not two 170px charts. It scrolls; each
      pane keeps a height a candle can be read at. */
   #dest-charts { flex-direction: column; overflow: hidden; }
@@ -171,6 +200,43 @@
     grid-auto-rows: minmax(300px, 70dvh);
   }
   #charts.gridLayout > .chartPane { height: auto; min-height: 300px; }
+
+  /* The drawing rail lies down. A 44px column eats an eleventh of a 390px
+     screen and runs most of its height; as a scrollable strip under the
+     instrument bar the same tools cost 44px once, and the candles get the
+     full width. Flyouts open downwards from their trigger (see
+     `positionRailFlyout`) and the rail still closes them when it scrolls. */
+  #chartStage { flex-direction: column; }
+  .globalTools {
+    order: 0;
+    flex: 0 0 44px;
+    width: auto;
+    height: 44px;
+    flex-direction: row;
+    align-items: center;
+    gap: 1px;
+    padding: 0 var(--space-2);
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    -webkit-overflow-scrolling: touch;
+  }
+  .globalTools > button,
+  .globalTools .toolGroupTrigger {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+  }
+  .globalTools .toolGroup { flex: 0 0 auto; }
+  .globalTools .railSep { width: 1px; height: 20px; margin: 0 5px; }
+  .globalTools .toolFlyout { min-width: 190px; }
+  #charts { flex: 1 1 auto; }
+
+  .chartRow .chartPane {
+    height: calc(100vh - var(--topbar-h) - var(--phone-nav-h) - var(--bar-h) - 44px);
+    height: calc(100dvh - var(--topbar-h) - var(--phone-nav-h) - var(--bar-h) - 44px);
+  }
 
   /* Six controls do not fit; the toolbar is an overlay, so anything past the
      edge is unreachable rather than merely clipped. It scrolls, with the
@@ -193,6 +259,26 @@
     padding-left: var(--space-2); background: var(--bg-panel);
   }
   .barPop { max-width: calc(100vw - 2 * var(--space-2)); }
+
+  /* The coach is a card, not a tooltip: on a phone it gets real padding and
+     only the touch vocabulary. A mouse instruction on a touch screen is a
+     promise the device cannot keep. */
+  .chartCoach {
+    left: var(--space-3);
+    right: var(--space-3);
+    bottom: var(--space-3);
+    width: auto;
+    padding: var(--space-3) var(--space-3) var(--space-2);
+    gap: 6px;
+  }
+  .chartCoach .coachTitle { font-size: var(--text-xs); }
+  .chartCoach .coachBody { font-size: 11px; line-height: 1.5; }
+  .chartCoach .coachFoot { margin-top: 2px; }
+  .chartCoach .coachFoot button { min-height: 36px; }
+
+  #inspectorTabs .tabFull { display: none; }
+  #inspectorTabs .tabShort { display: inline; }
+  #inspectorTabs .hrz-tab { padding: 0 7px; letter-spacing: 0.04em; }
 
   /* A dialog is a sheet on a phone. The palette and the shortcut sheet are
      the two that open from the top bar. */

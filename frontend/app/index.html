@@ -3086,6 +3086,11 @@
         <button type="button" class="railHide" id="railHide" title="Hide the watchlist rail"
                 aria-label="Hide the watchlist rail"><span data-icon="panel-left" aria-hidden="true"></span></button>
       </div>
+      <div class="wlColumns" aria-hidden="true">
+        <span>Symbol</span>
+        <span>Last</span>
+        <span>Chg</span>
+      </div>
       <div id="wlRows"></div>
       <p class="empty" id="wlEmpty" hidden></p>
       <h2 class="wlSectionTitle">Auto setups</h2>
@@ -3546,13 +3551,20 @@
         gestures no menu can teach: a wheel that zooms has to be tried.
       -->
       <div id="chartCoach" class="chartCoach" role="note" aria-label="Chart gestures" hidden>
-        <p class="coachTitle">This chart answers to the mouse</p>
-        <p class="coachBody">
+        <!-- One coach, two vocabularies. A phone has no wheel, no shift key and
+             no right button; telling it to "right-click" is worse than silence. -->
+        <p class="coachTitle coachMouse">This chart answers to the mouse</p>
+        <p class="coachBody coachMouse">
           Scroll to zoom the time axis, <span class="coachKey">shift</span> + scroll
           to stretch price, drag to pan, right-click for this chart's own menu.
         </p>
+        <p class="coachTitle coachTouch" hidden>Pinch, drag, tap</p>
+        <p class="coachBody coachTouch" hidden>
+          Pinch to zoom, drag to pan, and tap <b>…</b> above the chart for its
+          symbol, timeframe and drawing tools.
+        </p>
         <div class="coachFoot">
-          <button id="coachKeys" class="hrz-btn hrz-btn--ghost hrz-btn--sm" type="button">See all gestures</button>
+          <button id="coachKeys" class="hrz-btn hrz-btn--ghost hrz-btn--sm coachMouse" type="button">See all gestures</button>
           <button id="coachAgree" class="hrz-btn hrz-btn--secondary hrz-btn--sm" type="button">Got it</button>
         </div>
       </div>
@@ -3675,11 +3687,11 @@
     <div class="inspectorHead">
       <div class="hrz-tabs" id="inspectorTabs" role="tablist" aria-label="Inspector">
         <button role="tab" type="button" class="hrz-tab" data-inspector="ai" aria-selected="true">AI</button>
-        <button role="tab" type="button" class="hrz-tab" data-inspector="indicator" aria-selected="false">Indicator</button>
-        <button role="tab" type="button" class="hrz-tab" data-inspector="heatmap" aria-selected="false">Heatmap</button>
+        <button role="tab" type="button" class="hrz-tab" data-inspector="indicator" aria-selected="false"><span class="tabFull">Indicator</span><span class="tabShort">Ind</span></button>
+        <button role="tab" type="button" class="hrz-tab" data-inspector="heatmap" aria-selected="false"><span class="tabFull">Heatmap</span><span class="tabShort">Heat</span></button>
         <button role="tab" type="button" class="hrz-tab" data-inspector="book" aria-selected="false">Book</button>
         <button role="tab" type="button" class="hrz-tab" data-inspector="trade" aria-selected="false">Trade</button>
-        <button role="tab" type="button" class="hrz-tab" data-inspector="details" aria-selected="false">Details</button>
+        <button role="tab" type="button" class="hrz-tab" data-inspector="details" aria-selected="false"><span class="tabFull">Details</span><span class="tabShort">Info</span></button>
       </div>
       <button type="button" id="asideHide" class="hrz-btn hrz-btn--ghost hrz-btn--sm hrz-btn--icon"
               aria-label="Hide the inspector" title="Hide inspector">
@@ -3738,9 +3750,9 @@
     over the stream and closes on any click elsewhere.
   -->
   <div class="chat-head">
-    <button id="chatNew" type="button" title="Start a new chat">＋ New chat</button>
+    <button id="chatNew" type="button" title="Start a new chat"><span data-icon="plus" aria-hidden="true"></span><span>New chat</span></button>
     <span class="chat-toolbar-spacer"></span>
-    <button id="chatHistory" type="button" title="Past conversations" aria-haspopup="true">🕘 History</button>
+    <button id="chatHistory" type="button" title="Past conversations" aria-haspopup="true"><span data-icon="clock" aria-hidden="true"></span><span>History</span></button>
     <div id="chatHistoryCard" class="chat-history-card" hidden>
       <h4>Conversations</h4>
       <div id="chatHistoryRows" class="chat-history-rows"></div>
@@ -3759,12 +3771,12 @@
     <input type="file" id="chatFileImage" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif" />
     <input type="file" id="chatFileDoc" hidden accept=".pdf,.txt,.md,.markdown,.log" />
     <div class="chat-toolbar">
-      <button id="chatAttach" type="button" title="Attach an image or a document">＋</button>
+      <button id="chatAttach" type="button" title="Attach an image or a document" aria-label="Attach"><span data-icon="paperclip" aria-hidden="true"></span></button>
       <div id="chatAttachMenu" class="chat-attach-menu" hidden>
-        <button type="button" data-kind="image"><span class="ico">🖼</span><span><b>Image</b><small>A chart screenshot or pattern photo — up to 3 per message</small></span></button>
-        <button type="button" data-kind="doc"><span class="ico">📄</span><span><b>Document</b><small>PDF or text for the agent to read — one per message</small></span></button>
+        <button type="button" data-kind="image"><span class="ico" data-icon="image" aria-hidden="true"></span><span><b>Image</b><small>A chart screenshot or pattern photo — up to 3 per message</small></span></button>
+        <button type="button" data-kind="doc"><span class="ico" data-icon="file-text" aria-hidden="true"></span><span><b>Document</b><small>PDF or text for the agent to read — one per message</small></span></button>
       </div>
-      <button id="chatAgent" type="button" title="Choose which agent answers">🤖</button>
+      <button id="chatAgent" type="button" title="Choose which agent answers" aria-label="Agent"><span data-icon="bots" aria-hidden="true"></span></button>
       <span id="chatAgentLabel" class="chat-agent-label">any</span>
       <div id="chatAgentMenu" class="chat-attach-menu" hidden></div>
       <!--
@@ -3775,9 +3787,9 @@
         for every one of them.
       -->
       <button id="mentorMode" type="button" aria-pressed="false"
-              title="Mentor: the agent walks you through this chart, drawing each point as it explains it">🎓 Mentor</button>
+              title="Mentor: the agent walks you through this chart, drawing each point as it explains it"><span data-icon="graduation-cap" aria-hidden="true"></span><span>Mentor</span></button>
       <span class="chat-toolbar-spacer"></span>
-      <button id="chatModel" type="button" title="Model settings">⚙️</button>
+      <button id="chatModel" type="button" title="Model settings" aria-label="Model settings"><span data-icon="settings" aria-hidden="true"></span></button>
       <div id="chatModelCard" class="chat-model-card" hidden>
         <h4>Model</h4>
         <div id="cmCurrent" class="cm-current"></div>
@@ -3792,7 +3804,7 @@
         </div>
         <div id="cmMsg" class="muted"></div>
       </div>
-      <button id="chatSend" class="primary" type="button" title="Send (Enter)">➤</button>
+      <button id="chatSend" class="primary" type="button" title="Send (Enter)" aria-label="Send"><span data-icon="arrow-up" aria-hidden="true"></span></button>
     </div>
   </div>
 </div>

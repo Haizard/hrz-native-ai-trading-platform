@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::Timeframe;
+
 /// One chronological score/outcome observation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationObservation {
@@ -28,6 +30,90 @@ pub struct CalibrationReport {
     pub calibration_error: f64,
 }
 
+/// One settled score/outcome observation associated with its decision timeframe.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimeframeCalibrationObservation {
+    /// Resolution the prediction described.
+    pub timeframe: Timeframe,
+    /// Raw model score or evidence strength.
+    pub score: f64,
+    /// Observed binary outcome.
+    pub outcome: bool,
+}
+
+/// Calibration report for one rung of a coarse-to-fine timeframe ladder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeframeCalibrationFrame {
+    /// Resolution this report describes.
+    pub timeframe: Timeframe,
+    /// Number of valid settled observations on this resolution.
+    pub samples: usize,
+    /// Empirical report, absent when this frame has fewer than 20 samples.
+    pub report: Option<CalibrationReport>,
+}
+
+/// Frame-local calibration results ordered from coarsest to finest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiTimeframeCalibrationReport {
+    /// Score being calibrated independently on each frame.
+    pub score: f64,
+    /// The reports in top-down, coarse-to-fine order.
+    pub frames: Vec<TimeframeCalibrationFrame>,
+}
+
+/// Calibrate each timeframe independently without pooling outcomes across
+/// resolutions.
+///
+/// The returned ladder is sorted coarsest-first, matching the market-analysis
+/// hierarchy. A frame with too few valid observations remains present with no
+/// report so callers can distinguish insufficient history from a missing rung.
+#[must_use]
+pub fn empirical_calibration_by_timeframe(
+    observations: &[TimeframeCalibrationObservation],
+    timeframes: &[Timeframe],
+    score: f64,
+    bins: usize,
+) -> Option<MultiTimeframeCalibrationReport> {
+    if timeframes.is_empty()
+        || bins == 0
+        || !score.is_finite()
+        || !(0.0..=1.0).contains(&score)
+        || observations
+            .iter()
+            .any(|item| !timeframes.contains(&item.timeframe))
+    {
+        return None;
+    }
+
+    let mut ordered = timeframes.to_vec();
+    ordered.sort_unstable_by(|a, b| b.cmp(a));
+    ordered.dedup();
+    let frames = ordered
+        .into_iter()
+        .map(|timeframe| {
+            let frame_observations: Vec<_> = observations
+                .iter()
+                .filter(|item| item.timeframe == timeframe)
+                .map(|item| CalibrationObservation {
+                    score: item.score,
+                    outcome: item.outcome,
+                })
+                .collect();
+            let samples = frame_observations
+                .iter()
+                .filter(|item| item.score.is_finite() && (0.0..=1.0).contains(&item.score))
+                .count();
+            TimeframeCalibrationFrame {
+                timeframe,
+                samples,
+                report: empirical_calibration(&frame_observations, score, bins),
+            }
+        })
+        .collect();
+
+    Some(MultiTimeframeCalibrationReport { score, frames })
+}
+
 /// Binned empirical calibration using a fixed chronological sample.
 ///
 /// This is isotonic-like partitioning: equal-width bins are replaced by the
@@ -38,8 +124,7 @@ pub fn empirical_calibration(
     score: f64,
     bins: usize,
 ) -> Option<CalibrationReport> {
-    if observations.is_empty() || bins == 0 || !score.is_finite() || !(0.0..=1.0).contains(&score)
-    {
+    if observations.is_empty() || bins == 0 || !score.is_finite() || !(0.0..=1.0).contains(&score) {
         return None;
     }
     let mut valid = observations
@@ -68,7 +153,11 @@ pub fn empirical_calibration(
             .filter(|item| item.score <= score)
             .map(|item| if item.outcome { 1.0 } else { 0.0 })
             .sum::<f64>()
-            / valid.iter().filter(|item| item.score <= score).count().max(1) as f64
+            / valid
+                .iter()
+                .filter(|item| item.score <= score)
+                .count()
+                .max(1) as f64
     };
     for item in &valid {
         let bucket = ((item.score * bins as f64) as usize).min(bins - 1);
@@ -113,7 +202,13 @@ mod tests {
 
     #[test]
     fn calibration_requires_enough_settled_observations() {
-        let short = vec![CalibrationObservation { score: 0.7, outcome: true }; 10];
+        let short = vec![
+            CalibrationObservation {
+                score: 0.7,
+                outcome: true
+            };
+            10
+        ];
         assert!(empirical_calibration(&short, 0.7, 10).is_none());
     }
 
@@ -130,5 +225,40 @@ mod tests {
         assert!((0.0..=1.0).contains(&report.probability));
         assert!(report.brier_score >= 0.0);
         assert!(report.calibration_error >= 0.0);
+    }
+
+    #[test]
+    fn multi_timeframe_calibration_orders_frames_and_never_pools_samples() {
+        let observations = [Timeframe::D1, Timeframe::M5]
+            .into_iter()
+            .flat_map(|timeframe| {
+                (0..20).map(move |index| TimeframeCalibrationObservation {
+                    timeframe,
+                    score: 0.8,
+                    outcome: timeframe == Timeframe::D1 || index < 5,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let report = empirical_calibration_by_timeframe(
+            &observations,
+            &[Timeframe::M5, Timeframe::D1],
+            0.8,
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report
+                .frames
+                .iter()
+                .map(|frame| frame.timeframe)
+                .collect::<Vec<_>>(),
+            vec![Timeframe::D1, Timeframe::M5]
+        );
+        assert_eq!(report.frames[0].samples, 20);
+        assert_eq!(report.frames[1].samples, 20);
+        assert_eq!(report.frames[0].report.as_ref().unwrap().probability, 1.0);
+        assert_eq!(report.frames[1].report.as_ref().unwrap().probability, 0.25);
     }
 }

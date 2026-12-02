@@ -9206,6 +9206,46 @@ function labelledToolButton(button, iconName, label, labelClass = "toolLabel") {
   return button;
 }
 
+/// Place a rail flyout from the button that opened it. The flyout is fixed
+/// because the rail is a scroll box that would clip an absolute child; a
+/// fixed child needs real viewport coordinates, and has to be re-checked
+/// against the edges so a long Fib list never runs off the screen.
+function positionRailFlyout(trigger, flyout) {
+  const anchor = trigger.getBoundingClientRect();
+  const width = flyout.offsetWidth;
+  const height = flyout.offsetHeight;
+  const gap = 8;
+  let left, top;
+  if (window.matchMedia("(max-width: 767px)").matches) {
+    // The rail lies down on a phone, so a menu to its right would run off the
+    // screen. Open below the trigger instead, flipping above it when the list
+    // is taller than the space left, and keep the whole card in view.
+    top = anchor.bottom + gap;
+    if (top + height > window.innerHeight - gap) {
+      top = Math.max(gap, anchor.top - height - gap);
+    }
+    left = Math.max(gap, Math.min(anchor.left, window.innerWidth - width - gap));
+  } else {
+    left = anchor.right + gap;
+    if (left + width > window.innerWidth - gap) {
+      left = Math.max(gap, anchor.left - width - gap);
+    }
+    top = Math.max(gap, Math.min(anchor.top, window.innerHeight - height - gap));
+  }
+  flyout.style.left = `${Math.round(left)}px`;
+  flyout.style.top = `${Math.round(top)}px`;
+}
+
+/// A fixed flyout does not follow its trigger when the rail scrolls or the
+/// window resizes, so it is closed on both rather than left floating.
+function closeRailFlyouts(node) {
+  for (const flyout of node.querySelectorAll(".toolFlyout")) {
+    flyout.hidden = true;
+    const trigger = flyout.parentElement && flyout.parentElement.querySelector(".toolGroupTrigger");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+  }
+}
+
 const globalTools = {
   node: null,
   built: false,
@@ -9278,6 +9318,7 @@ const globalTools = {
         for (const other of node.querySelectorAll(".toolFlyout")) other.hidden = true;
         flyout.hidden = open;
         trigger.setAttribute("aria-expanded", String(!flyout.hidden));
+        if (!flyout.hidden) positionRailFlyout(trigger, flyout);
       });
       flyout.addEventListener("click", () => {
         flyout.hidden = true;
@@ -9342,6 +9383,8 @@ const globalTools = {
     }
 
     node.replaceChildren(frag);
+    node.addEventListener("scroll", () => closeRailFlyouts(node), { passive: true });
+    window.addEventListener("resize", () => closeRailFlyouts(node));
     // One delegated listener for the whole row, at the row: buttons are
     // generated, so binding each would be a rebuild away from drifting.
     node.addEventListener("click", (event) => {
@@ -11512,24 +11555,39 @@ function renderChatMirror() {
   const html = turns.map((turn, index) => {
     const parts = [];
     const attachLine = turn.attachments
-      ? `<div class="meta">📎 ${escapeHtml([...(turn.attachments.images || []), turn.attachments.document].filter(Boolean).join(", "))}</div>`
+      ? `<div class="meta">${escapeHtml([...(turn.attachments.images || []), turn.attachments.document].filter(Boolean).join(", "))}</div>`
       : "";
     parts.push(`<div class="msg user"><div class="avatar">🧑</div><div class="bubble"><p>${escapeHtml(turn.question)}</p>${attachLine}</div></div>`);
     const running = index === turns.length - 1 && !turn.answer && !turn.error;
     if (turn.answer) {
-      const checks = (turn.answer.conditions || []).filter((c) => c.status === "pass").length;
-      const total = (turn.answer.conditions || []).length;
-      parts.push(`<div class="msg ai"><div class="avatar">✦</div><div class="bubble">`);
-      parts.push(thesisHtml(turn.answer.thesis));
-      if (total) parts.push(`<div class="meta">${checks}/${total} checks passed · bias: ${escapeHtml(turn.answer.bias || "—")}</div>`);
-      parts.push(`</div></div>`);
+      // An answer is a report, not a chat balloon: it is wide, sectioned and
+      // read left to right, and squeezing it into a 52ch bubble is what made
+      // it clip on both sides of the rail.
+      parts.push(`<div class="msg ai msg--report"><div class="avatar">✦</div>${chatAnswerHtml(turn.answer)}</div>`);
     } else if (turn.error) {
-      parts.push(`<div class="msg ai"><div class="avatar">✦</div><div class="bubble"><p class="fail">${escapeHtml(turn.error)}</p></div></div>`);
+      // A provider chain failure used to land in the bubble verbatim: ~2,000
+      // characters of URLs, JSON and rate-limit prose. What a person needs is
+      // which providers refused and whether trying again is worth it.
+      parts.push(`<div class="msg ai msg--error"><div class="avatar">✦</div>${chatErrorHtml(turn.error, index)}</div>`);
     } else if (running) {
+      // While the agent works, one live line says what it is doing and the
+      // rest is folded away. The old version printed every tool call as a
+      // 10px monospace list, which read as a log leak rather than progress.
       const steps = turn.steps.map((step) => `<li>${escapeHtml(progressText(step))}</li>`).join("");
-      parts.push(`<div class="msg ai"><div class="avatar">✦</div><div class="bubble">`);
-      parts.push(`<div class="skl-line skeleton w70"></div><div class="skl-line skeleton w45"></div>`);
-      if (steps) parts.push(`<ul class="steps">${steps}</ul>`);
+      const latest = turn.steps.length
+        ? progressText(turn.steps[turn.steps.length - 1])
+        : "Thinking about this chart…";
+      parts.push(`<div class="msg ai"><div class="avatar">✦</div><div class="bubble bubble--status">`);
+      parts.push(
+        `<div class="think"><span class="think__dots" aria-hidden="true"><i></i><i></i><i></i></span>` +
+        `<span class="think__text">${escapeHtml(latest)}</span></div>`
+      );
+      if (steps) {
+        parts.push(
+          `<details class="steps-wrap"><summary>${turn.steps.length} step${turn.steps.length === 1 ? "" : "s"}</summary>` +
+          `<ul class="steps">${steps}</ul></details>`
+        );
+      }
       parts.push(`</div></div>`);
     }
     return parts.join("");
@@ -11539,10 +11597,157 @@ function renderChatMirror() {
   const keep = [...stream.querySelectorAll(".msg.pipeline")];
   stream.innerHTML = html;
   for (const row of keep) stream.appendChild(row);
-  stream.scrollTop = stream.scrollHeight;
+  // Park the newest question at the top of the rail rather than the bottom of
+  // its answer. An answer card runs several screens tall, and scrolling to its
+  // last line hid the call the reader came for.
+  const lastQuestion = stream.querySelector(".msg.user:last-of-type");
+  if (lastQuestion) stream.scrollTop = Math.max(0, lastQuestion.offsetTop - 8);
+  // Starter prompts are for a fresh chat; once anything has been asked they
+  // sat on top of the transcript with no backdrop.
+  const suggest = document.querySelector(".chatSuggest");
+  if (suggest) suggest.classList.toggle("chatSuggest--hidden", turns.length > 0);
 }
 
-/// A pipeline bubble outside the transcript (indicator builds, scans).
+/// One answer, as a card a person can scan.
+///
+/// `thesisHtml` is the *thesis pane's* renderer: a definition list under a
+/// column of `<h2>`s, sized for a document column. In the chat rail it had to
+/// be readable at 300px and scannable in two seconds, so this is its own
+/// composition: the call at the top, the numbers as tiles, then evidence,
+/// checks and the narrative under small labels.
+function chatAnswerHtml(answer) {
+  const t = answer.thesis || {};
+  const dirRaw = String(t.direction || answer.bias || "none").toLowerCase();
+  const dirClass = /long|bull/.test(dirRaw) ? "long" : /short|bear/.test(dirRaw) ? "short" : "flat";
+  const dirLabel = dirClass === "flat" ? "No trade" : dirRaw.toUpperCase();
+  const confidence = Number.isFinite(t.confidence_pct) ? `${Math.round(t.confidence_pct)}%` : "—";
+  const rr = Number.isFinite(t.risk_reward) ? t.risk_reward.toFixed(2) : "—";
+
+  const checks = [...(t.higher_timeframe_checks || []), ...(t.order_flow_checks || [])];
+  const passed = checks.filter((c) => c.status === "pass").length;
+
+  const checkRows = checks
+    .map((check) => {
+      const status = String(check.status || "unknown");
+      const cls = STATUS_CLASS[status] || "unknown";
+      return `<li class="rcheck">
+        <span class="rcheck__dot ${cls}" aria-hidden="true"></span>
+        <span class="rcheck__body">
+          <span class="rcheck__label">${escapeHtml(check.label || status)}</span>
+          <span class="rcheck__detail">${escapeHtml(check.detail || "")}</span>
+        </span>
+        <span class="rcheck__state ${cls}">${escapeHtml(status)}</span>
+      </li>`;
+    })
+    .join("");
+
+  // Provenance is a receipt, not an argument, so each entry gets one line:
+  // the tool on the left, what it returned on the right. `prelude_timing` and
+  // `analyze_timeframe` are bookkeeping -- they produced no finding, and
+  // listing them pushed the real tools below the fold.
+  const BOOKKEEPING = new Set(["analyze_timeframe", "prelude_timing"]);
+  const evidence = (t.provenance || [])
+    .filter((entry) => entry && entry.tool && !BOOKKEEPING.has(entry.tool))
+    .map((entry) => {
+      const result = entry.result || {};
+      const timing = (t.provenance || []).find(
+        (item) => item.tool === "prelude_timing" && item.result?.tool === entry.tool
+      );
+      const headline =
+        result.consensus?.signal ||
+        (typeof result.conditioned_bias === "number" ? `bias ${result.conditioned_bias.toFixed(2)}` : "") ||
+        (result.frames ? `${result.frames.length} frames` : "") ||
+        (result.stored === false ? result.error || "failed" : "");
+      const ms = timing?.result?.elapsed_ms;
+      return `<li class="revidence">
+        <span class="revidence__tool">${escapeHtml(entry.tool)}</span>
+        <span class="revidence__what">${escapeHtml(String(headline || "ok"))}${ms !== undefined ? `<em>${ms}ms</em>` : ""}</span>
+      </li>`;
+    })
+    .join("");
+
+  const zone = (value) => zoneText(value);
+
+  return `<article class="report report--${dirClass}">
+    <header class="report__head">
+      <span class="report__bias">${escapeHtml(dirLabel)}</span>
+      <div class="report__metrics">
+        <span class="report__stat"><small>Confidence</small><b>${confidence}</b></span>
+        <span class="report__stat"><small>R:R</small><b>${rr}</b></span>
+      </div>
+    </header>
+    <div class="report__levels">
+      <div><small>Entry</small><b>${escapeHtml(zone(t.entry ?? t.entry_price))}</b></div>
+      <div><small>Stop</small><b>${escapeHtml(zone(t.stop ?? t.stop_price))}</b></div>
+      <div><small>Target</small><b>${escapeHtml(zone(t.target ?? t.target_price))}</b></div>
+    </div>
+    ${checks.length ? `<section class="report__section"><h3>Checks <span class="report__count">${passed}/${checks.length}</span></h3><ul class="rcheck-list">${checkRows}</ul></section>` : ""}
+    ${t.invalidation ? `<section class="report__section"><h3>Invalidation</h3><p class="report__note">${escapeHtml(t.invalidation)}</p></section>` : ""}
+    ${t.narrative ? `<section class="report__section"><h3>Narrative</h3><p class="report__prose">${escapeHtml(t.narrative)}</p></section>` : ""}
+    ${evidence ? `<details class="report__fold"><summary>Provenance ${(t.provenance || []).filter((e) => e && e.tool && !BOOKKEEPING.has(e.tool)).length}</summary><ul class="revidence-list">${evidence}</ul></details>` : ""}
+    ${t.skill_used ? `<footer class="report__foot">${escapeHtml(t.skill_used)}</footer>` : ""}
+  </article>`;
+}
+
+/// One failed turn, as a short explanation plus a way forward.
+///
+/// The provider chain reports every rung it tried, which is right for an
+/// operator reading logs and wrong for a person reading chat. This keeps the
+/// verdict ("nothing answered, and here is roughly why"), lists each provider
+/// as a single line, and folds the raw text away for when it is needed.
+function chatErrorHtml(message, index) {
+  const raw = String(message || "").trim();
+  // The chain arrives as "... -- a(...): ... | b(...): ... | c(...): ...".
+  const body = raw.includes("--") ? raw.slice(raw.indexOf("--") + 2) : raw;
+  const rungs = body
+    .split("|")
+    .map((chunk) => chunk.trim())
+    .filter(Boolean)
+    .map((chunk) => {
+      const provider = (chunk.match(/^(?:llm provider error:\s*)?([^(]+)\(([^)]+)\)/) || []);
+      const providerName = (provider[1] || "provider").trim();
+      const modelName = (provider[2] || "").trim();
+      const name = modelName ? `${providerName} · ${modelName}` : providerName;
+      const code = (chunk.match(/HTTP\s*(\d{3})/) || [])[1] || "";
+      const hint = /quota|allocation|exceed|limit 7000|too many/i.test(chunk) ? "quota"
+        : /capacity|529|overload/i.test(chunk) ? "capacity"
+        : /payload too large|413/i.test(chunk) ? "too large"
+        : /api key|unauthor|401|403/i.test(chunk) ? "auth"
+        : "error";
+      return { name: name || "provider", code, hint };
+    });
+
+  // One sentence that says whether retrying is the right move.
+  const hints = new Set(rungs.map((rung) => rung.hint));
+  const verdict = rungs.length === 0
+    ? "The agent did not answer."
+    : hints.has("auth")
+      ? "A provider rejected the credentials. Retrying will not help until the key is fixed."
+      : hints.has("quota") || hints.has("capacity")
+        ? "Every configured model provider is out of capacity or quota right now. Trying again shortly usually works."
+        : "Every configured model provider refused the request.";
+
+  const rows = rungs
+    .map((rung) => `<li class="rerror__rung"><span class="rerror__name">${escapeHtml(rung.name)}</span><span class="rerror__code">${escapeHtml([rung.code, rung.hint].filter(Boolean).join(" "))}</span></li>`)
+    .join("");
+
+  return `<div class="rerror">
+    <div class="rerror__head">
+      <span class="rerror__mark" aria-hidden="true">!</span>
+      <div>
+        <p class="rerror__title">No answer this time</p>
+        <p class="rerror__verdict">${escapeHtml(verdict)}</p>
+      </div>
+    </div>
+    ${rows ? `<ul class="rerror__rungs">${rows}</ul>` : ""}
+    <div class="rerror__actions">
+      <button type="button" class="rerror__retry" data-chat-retry="${index}">Try again</button>
+    </div>
+    <details class="rerror__detail"><summary>Provider detail</summary><pre>${escapeHtml(raw)}</pre></details>
+  </div>`;
+}
+
+
 function chatBubble(html, cls) {
   const stream = el("chatStream");
   const row = document.createElement("div");
@@ -11551,6 +11756,19 @@ function chatBubble(html, cls) {
   stream.appendChild(row);
   stream.scrollTop = stream.scrollHeight;
   return row;
+}
+
+/// Retry a failed turn in place: the failed exchange is dropped from the
+/// transcript so the retry reads as one attempt, not as two.
+async function chatRetry(index) {
+  const turn = turns[index];
+  if (!turn || asking) return;
+  turns.splice(index, 1);
+  renderChatMirror();
+  const input = el("chatInput");
+  if (!input) return;
+  input.value = turn.question || "";
+  await chatSend();
 }
 
 async function chatSend() {
@@ -14477,22 +14695,15 @@ async function fetchWatchlistTickers() {
   // place; the first visible tick repaints from cache and then from the venue.
   if (document.hidden) return;
   const rows = watchlistRows().map((row) => row.symbol);
-  if (rows.length > 500) {
-    // More rows than one venue call can filter for: ask for the venue's most
-    // active markets instead and keep whatever overlaps this list. The named
-    // form caps at 100 symbols server-side, and a multi-thousand-symbol URL
-    // would be a worse request than the summary one.
-    try {
-      const response = await api("/tickers?limit=1000");
-      for (const ticker of response.tickers || []) watchlistTickers.set(ticker.symbol, ticker);
-      watchlistTickersAt = Date.now();
-      renderWatchlist();
-    } catch {
-      // The list keeps its last prices and its age note, as below.
-    }
-    return;
-  }
-  const symbols = [...new Set([...rows, activeSymbol()].filter(Boolean))];
+  // Price what the rail can actually show. Asking for "the venue's most
+  // active 1,000" sounds equivalent and is not: that answer is sorted by quote
+  // volume across every quote currency, so it arrives full of IDR and ARS
+  // pairs and can contain none of the majors the user is watching -- which is
+  // how a watchlist of BTC/ETH/SOL ended up with a dash in every row. The
+  // venue filters for at most 100 names in one small call; that covers the
+  // head of the list, the favourites and the active chart.
+  const head = rows.slice(0, 100);
+  const symbols = [...new Set([...head, ...watchlistFavorites(), activeSymbol()].filter(Boolean))].slice(0, 100);
   if (!symbols.length) return;
   try {
     const response = await api(`/tickers?symbols=${encodeURIComponent(symbols.join(","))}`);
@@ -14624,16 +14835,23 @@ function renderWatchlist() {
       : "star a row to pin it here, or search every symbol the venue lists.";
   }
 
+  // The meta row is one line in a narrow rail, so it says the count and the
+  // freshness compactly and keeps the full sentence in the tooltip.
   el("wlCount").textContent = watchlistSearch
-    ? `${rows.length} of ${watchlistSearch.indexed} listed symbols`
-    : `${rows.length} instrument${rows.length === 1 ? "" : "s"}` +
-      (watchlistUniverse.length ? " · venue" : "");
+    ? `${rows.length}/${watchlistSearch.indexed}`
+    : `${rows.length.toLocaleString()} symbols`;
+  el("wlCount").title = watchlistSearch
+    ? `${rows.length} of ${watchlistSearch.indexed} listed symbols match "${watchlistSearch.query}"`
+    : `${rows.length.toLocaleString()} instruments${watchlistUniverse.length ? " on this venue" : ""}`;
   // "Prices 2s ago" -- the age is the honest part. A watchlist whose clock
   // stopped showing an age has silently stopped ticking, and the number going
   // stale is how that is discovered.
-  el("wlSource").textContent = watchlistTickersAt
-    ? `prices ${Math.max(0, Math.round((Date.now() - watchlistTickersAt) / 1000))}s ago`
-    : "";
+  const priceAge = watchlistTickersAt
+    ? Math.max(0, Math.round((Date.now() - watchlistTickersAt) / 1000))
+    : null;
+  el("wlSource").textContent = priceAge === null ? "" : `${priceAge}s`;
+  el("wlSource").title =
+    priceAge === null ? "No prices received yet" : `Prices updated ${priceAge}s ago`;
 
   for (const row of rows) {
     const ticker = watchlistTickers.get(row.symbol);
@@ -18386,6 +18604,12 @@ async function main() {
   Theme.onChange(() => paintIcons(document));
 
   wireWatchlist();
+  // The rail is part of the Charts destination, not of the legacy "watchlist"
+  // pane, so selecting that pane is not what turns its clock on. Starting it
+  // here means a trader who lands straight on `#/charts` sees live prices
+  // instead of a column of dashes; `fetchWatchlistTickers` already stops
+  // itself while the tab is hidden.
+  startWatchlistTicker();
   wireDock();
   wireDashboard();
   // The Indicators panel is a projection of the active chart, so it is repainted
@@ -18735,6 +18959,12 @@ el("authorChips").addEventListener("click", (event) => {
   el("watchToggle").addEventListener("click", toggleWatch);
   renderChatMirror();
   el("chatSend").addEventListener("click", chatSend);
+  // Retry lives on the error card, so it is delegated from the transcript
+  // rather than bound to a node the next render throws away.
+  document.addEventListener("click", (e) => {
+    const retry = e.target.closest("[data-chat-retry]");
+    if (retry) chatRetry(Number(retry.dataset.chatRetry));
+  });
   el("chatNew").addEventListener("click", newChat);
   el("chatHistory").addEventListener("click", (e) => {
     e.stopPropagation();

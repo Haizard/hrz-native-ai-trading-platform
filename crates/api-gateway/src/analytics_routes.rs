@@ -7,8 +7,8 @@
 use analytics_core::hierarchy::Direction;
 use analytics_core::validation::ForwardOutcome;
 use analytics_core::{
-    detect_drift, empirical_calibration, evaluate_promotion, CalibrationObservation, DriftConfig,
-    OutcomeLog, PredictionRecord, Timeframe,
+    detect_drift, empirical_calibration_by_timeframe, evaluate_promotion, DriftConfig, OutcomeLog,
+    PredictionRecord, Timeframe, TimeframeCalibrationObservation,
 };
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -401,15 +401,33 @@ pub async fn drift_report(
         &DriftConfig::default(),
         query.operator_authorized.unwrap_or(false),
     );
-    let observations: Vec<CalibrationObservation> = rows
+    let observations: Vec<TimeframeCalibrationObservation> = rows
         .iter()
-        .filter(|row| row.realized_return.is_some() && row.realized_direction.is_some())
-        .map(|row| CalibrationObservation {
-            score: row.evidence_strength,
-            outcome: row.hit.unwrap_or(false),
+        .filter(|row| {
+            row.realized_return.is_some() && row.realized_direction.is_some() && row.hit.is_some()
         })
+        .map(|row| {
+            let timeframe = row.timeframe.parse::<Timeframe>().map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "stored prediction {} has unsupported timeframe `{}`",
+                        row.id, row.timeframe
+                    ),
+                )
+            })?;
+            Ok(TimeframeCalibrationObservation {
+                timeframe,
+                score: row.evidence_strength,
+                outcome: row.hit.is_some_and(|hit| hit),
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let timeframes: Vec<Timeframe> = observations
+        .iter()
+        .map(|observation| observation.timeframe)
         .collect();
-    let calibration = empirical_calibration(&observations, 0.5, 10);
+    let calibration = empirical_calibration_by_timeframe(&observations, &timeframes, 0.5, 10);
     Ok(Json(json!({
         "drift": drift,
         "promotion": promotion,

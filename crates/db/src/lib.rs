@@ -104,7 +104,9 @@ pub use community::{
 };
 pub use config::DatabaseConfig;
 pub use core_analytics::{
-    insert_prediction as insert_core_prediction, list_predictions as list_core_predictions,
+    insert_prediction as insert_core_prediction,
+    list_predictions as list_core_predictions,
+    list_settled_predictions as list_settled_core_predictions,
     settle_prediction as settle_core_prediction, CorePredictionRow, NewCorePrediction,
 };
 pub use drawings::{

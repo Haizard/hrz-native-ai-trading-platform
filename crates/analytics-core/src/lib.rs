@@ -72,6 +72,7 @@ pub mod indicator_signals;
 pub mod indicators;
 pub mod liquidity;
 pub mod liquidity_forensics;
+pub mod market_conclusion;
 pub mod market_mechanics;
 pub mod market_structure;
 pub mod multiplier;
@@ -80,8 +81,8 @@ pub mod neuro_market;
 pub mod opportunity_memory;
 pub mod opportunity_scanner;
 pub mod options_positioning;
-pub mod probability_calibration;
 pub mod patterns;
+pub mod probability_calibration;
 pub mod profile_memory;
 pub mod regime;
 pub mod regions;
@@ -94,11 +95,13 @@ pub mod rsi_pca;
 pub mod sessions;
 pub mod size_classes;
 pub mod smt;
-pub mod sr_zones;
 pub mod specialized_strategies;
+pub mod sr_zones;
 pub mod state;
 pub mod strategy_discovery;
 pub mod strategy_intelligence;
+pub mod top_down_indicators;
+pub mod top_down_specialists;
 pub mod tpo;
 pub mod types;
 pub mod validation;
@@ -157,6 +160,11 @@ pub use liquidity::{
 pub use liquidity_forensics::{
     analyze_liquidity_forensics, observe_book, BookObservation, LiquidityForensics,
 };
+pub use market_conclusion::{
+    consolidate_market_conclusion, CalibrationAvailability, CalibrationFrameAvailability,
+    ConceptAlignment, ConsolidatedMarketConclusion, MarketConclusionStatus, ScannerAlignment,
+    SpecialistEvidenceAlignment, SpecializedAlignment, StructureAlignment,
+};
 pub use market_mechanics::{
     cross_market_transfer_entropy, estimate_dealer_state, estimate_participant_mix,
     simulate_participants, DealerState, ParticipantMix, SimulationConfig,
@@ -174,23 +182,26 @@ pub use neuro_market::{
 };
 pub use opportunity_memory::{OpportunityMemory, RememberedOpportunity};
 pub use opportunity_scanner::{
-    expected_value, monitor_setup, scan_instrument, ExecutionCost, InstrumentProfile,
-    InstrumentIntelligenceProfile, InstrumentRegistry, RequiredData, ScanRecommendation,
-    ScanVerdict, ScreeningLevel, SetupExpectedValue, SetupLifecycle, SetupProposal,
+    expected_value, monitor_setup, scan_instrument, ExecutionCost, InstrumentIntelligenceProfile,
+    InstrumentProfile, InstrumentRegistry, RequiredData, ScanRecommendation, ScanVerdict,
+    ScreeningLevel, SetupExpectedValue, SetupLifecycle, SetupProposal,
 };
 pub use options_positioning::{analyze_positioning, OptionStrike, OptionsChain, PositioningReport};
-pub use probability_calibration::{
-    empirical_calibration, CalibrationObservation, CalibrationReport,
-};
 pub use patterns::{detect_patterns, PatternConfig, PatternDirection, PatternKind, PatternMatch};
+pub use probability_calibration::{
+    empirical_calibration, empirical_calibration_by_timeframe, CalibrationObservation,
+    CalibrationReport, MultiTimeframeCalibrationReport, TimeframeCalibrationFrame,
+    TimeframeCalibrationObservation,
+};
 pub use profile_memory::{build_profile_memory, LevelDeltaVisit, LevelMemory, ProfileMemory};
 pub use regions::{detect_zones, Region, RegionKind, ZoneConfig};
 pub use resample::{resample, resample_all};
 pub use research_lab::{run_lab, LabConfig, LabFinding, LabReport, ScenarioSummary, ENGINE_NAMES};
 pub use research_methods::{
-    bocpd, conditional_mutual_information, egarch, hurst_exponent, particle_filter,
-    jump_process, permutation_transfer_entropy, recurrence_rate, transfer_entropy,
-    wavelet_energy, InformationSignificance, JumpProcessReport,
+    bocpd, conditional_mutual_information, egarch, hurst_exponent, jump_process,
+    jump_process_by_timeframe, particle_filter, permutation_transfer_entropy, recurrence_rate,
+    transfer_entropy, wavelet_energy, InformationSignificance, JumpProcessReport,
+    TimeframeJumpProcessReport,
 };
 pub use rsi_divergence::{
     latest_rsi_divergence, rsi_divergences, rsi_series, RsiDivergence, RsiDivergenceConfig,
@@ -199,12 +210,14 @@ pub use rsi_divergence::{
 pub use sessions::{
     minute_of_day, session_of, SessionEngine, SessionKind, SessionWindow, MINUTES_PER_DAY,
 };
-pub use specialized_strategies::{
-    boom_crash, candle_range_theory, msnr, SpecializedSetup, SpecializedStrategy,
-};
 pub use size_classes::{
     calculate_cvd_by_size, calculate_volume_profile_for_class, delta_by_size,
     delta_by_size_per_candle, SizeClass, SizeClassConfig, SizeClassCvdPoint, SizeDeltaBreakdown,
+};
+pub use specialized_strategies::{
+    analyze_specialized_ladder, boom_crash, candle_range_theory, msnr, strategy_for_symbol,
+    SpecializedFrameResult, SpecializedLadderReport, SpecializedLadderStatus, SpecializedSetup,
+    SpecializedStrategy,
 };
 pub use sr_zones::{detect_sr_zones, SrKind, SrZone, SrZoneConfig};
 pub use state::{
@@ -216,6 +229,16 @@ pub use strategy_discovery::{
 pub use strategy_intelligence::{
     discover_strategies, evaluate_policy, unify_opportunities, ChartIntelligenceConfig,
     DiscoveredStrategy, PolicyDecision, StrategyPolicy, UnifiedOpportunity,
+};
+pub use top_down_indicators::{
+    analyze_top_down_families, FamilyFrameRelation, TopDownFamilyAnalysis, TopDownFamilyFrame,
+    TopDownFamilyStatus, TopDownIndicatorAnalysis, TopDownIndicatorStatus,
+};
+pub use top_down_specialists::{
+    analyze_top_down_specialists, LiquidityFrameEvidence, OrderFlowFrameEvidence,
+    PatternFrameEvidence, SpecialistAnalysisConfig, SpecialistFrame, SpecialistFrameInput,
+    SpecialistFrameRelation, SpecialistStatus, TopDownSignal, TopDownSpecialistReport,
+    ZoneFrameEvidence,
 };
 pub use types::{Candle, FootprintCell, OrderBookLevel, OrderBookSnapshot, Side, Timeframe, Trade};
 pub use validation::{

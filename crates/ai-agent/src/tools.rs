@@ -37,6 +37,7 @@ pub fn is_core_evidence_tool(name: &str) -> bool {
             | "analyze_jump_process"
             | "calibrate_probability"
             | "analyze_specialized_strategy"
+            | "analyze_market_conclusion"
             | "unify_opportunities"
             | "kronos_forecast"
             | "analyze_heatmap"
@@ -51,15 +52,15 @@ use tracing::debug;
 use analytics_core::types::{Candle, Timeframe, Trade};
 use analytics_core::volume_profile::VolumeNode;
 use analytics_core::{
-    all_disciplines, analyze_hierarchy, bar_delta_stats_window, build_market_state,
-    calculate_cvd_by_size, calculate_volume_profile_from_candles, calculate_vpin_series,
-    delta_by_size_per_candle, detect_absorption, detect_imbalances_with,
-    detect_liquidity_levels_with, detect_market_structure, run_lab, ChartIntelligenceConfig,
-    InstrumentProfile, LabConfig, MarketState, MarketStateConfig,
-    MultiTimeframeObservation, OpportunityCandidate, ScanVerdict, SetupProposal, SizeClass,
-    SizeClassConfig, StrategyPolicy, VpinConfig,
-    CalibrationObservation, boom_crash, candle_range_theory, empirical_calibration,
-    jump_process, msnr,
+    all_disciplines, analyze_hierarchy, analyze_specialized_ladder, bar_delta_stats_window,
+    build_market_state, calculate_cvd_by_size, calculate_volume_profile_from_candles,
+    calculate_vpin_series, consolidate_market_conclusion, delta_by_size_per_candle,
+    detect_absorption, detect_imbalances_with, detect_liquidity_levels_with,
+    detect_market_structure, empirical_calibration_by_timeframe, jump_process_by_timeframe,
+    run_lab, strategy_for_symbol, ChartIntelligenceConfig, InstrumentProfile, LabConfig,
+    MarketState, MarketStateConfig, MultiTimeframeObservation, OpportunityCandidate, SetupProposal,
+    SizeClass, SizeClassConfig, SpecializedStrategy, StrategyPolicy,
+    TimeframeCalibrationObservation, VpinConfig,
 };
 
 use analytics_core::opportunity_scanner::scan_instrument;
@@ -748,6 +749,12 @@ impl ToolRegistry {
                     exposed_tool: None,
                 },
                 ToolSpec {
+                    name: "analyze_market_conclusion".into(),
+                    description: ANALYZE_MARKET_CONCLUSION.into(),
+                    input_schema: market_conclusion_schema(),
+                    exposed_tool: None,
+                },
+                ToolSpec {
                     name: "get_candles".into(),
                     description: GET_CANDLES.into(),
                     input_schema: symbol_timeframe_schema(Some("limit")),
@@ -1230,7 +1237,10 @@ impl ToolRegistry {
             "fit_hierarchical_hmm" => fit_hierarchical_hmm_tool(ctx, &call.input).await,
             "analyze_jump_process" => analyze_jump_process_tool(ctx, &call.input).await,
             "calibrate_probability" => calibrate_probability_tool(ctx, &call.input).await,
-            "analyze_specialized_strategy" => analyze_specialized_strategy_tool(ctx, &call.input).await,
+            "analyze_specialized_strategy" => {
+                analyze_specialized_strategy_tool(ctx, &call.input).await
+            }
+            "analyze_market_conclusion" => analyze_market_conclusion_tool(ctx, &call.input).await,
             "get_candles" => get_candles(ctx, &call.input).await,
             "get_volume_profile" => get_volume_profile(ctx, &call.input).await,
             "get_footprint" => get_footprint(ctx, &call.input).await,
@@ -1445,53 +1455,114 @@ fn multiscale_schema() -> Value {
 }
 
 fn jump_process_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "symbol": {"type": "string"},
-            "timeframe": {"type": "string", "enum": timeframe_enum()},
-            "lookback": {"type": "integer", "minimum": 10},
-            "threshold_fraction": {"type": "number", "minimum": 0.000001, "description": "Minimum absolute log return treated as a jump"},
-            "tail_quantile": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0},
-        },
-        "required": ["symbol", "timeframe"],
-    })
+    let mut schema = multi_timeframe_schema();
+    let properties = schema["properties"]
+        .as_object_mut()
+        .expect("multi_timeframe_schema is an object");
+    properties.insert(
+        "threshold_fraction".into(),
+        json!({"type": "number", "minimum": 0.000001, "description": "Minimum absolute log return treated as a jump"}),
+    );
+    properties.insert(
+        "tail_quantile".into(),
+        json!({"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0}),
+    );
+    schema["description"] =
+        json!("Measure jump behavior separately on each timeframe in a top-down ladder");
+    schema
 }
 
 fn calibration_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "observations": {
-                "type": "array",
-                "minItems": 20,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                        "outcome": {"type": "boolean"},
-                    },
-                    "required": ["score", "outcome"],
+    let mut schema = multi_timeframe_schema();
+    let properties = schema["properties"]
+        .as_object_mut()
+        .expect("multi_timeframe_schema is an object");
+    properties.insert(
+        "observations".into(),
+        json!({
+            "type": "array",
+            "minItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "timeframe": {"type": "string", "enum": timeframe_enum()},
+                    "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "outcome": {"type": "boolean"},
                 },
+                "required": ["timeframe", "score", "outcome"],
             },
-            "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-            "bins": {"type": "integer", "minimum": 2, "maximum": 100},
-        },
-        "required": ["observations", "score"],
-    })
+            "description": "Settled historical outcomes tagged with the timeframe of each original prediction; each frame is calibrated independently",
+        }),
+    );
+    properties.insert(
+        "score".into(),
+        json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+    );
+    properties.insert(
+        "bins".into(),
+        json!({"type": "integer", "minimum": 2, "maximum": 100}),
+    );
+    schema["required"] = json!(["symbol", "timeframes", "observations", "score"]);
+    schema["description"] = json!(
+        "Calibrate settled outcomes separately per timeframe, ordered top-down; never pool resolutions"
+    );
+    schema
 }
 
 fn specialized_strategy_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "symbol": {"type": "string"},
-            "timeframe": {"type": "string", "enum": timeframe_enum()},
-            "strategy": {"type": "string", "enum": ["candle_range_theory", "msnr", "boom_crash"]},
-            "lookback": {"type": "integer", "minimum": 30},
+    let mut schema = multi_timeframe_schema();
+    schema["properties"]["strategy"] = json!({
+        "type": "string",
+        "enum": ["candle_range_theory", "msnr", "boom_crash"],
+    });
+    schema["required"] = json!(["symbol", "timeframes", "strategy"]);
+    schema["description"] = json!(
+        "Run one specialized setup profile per timeframe and compare lower-frame setups with higher-frame evidence"
+    );
+    schema
+}
+
+fn market_conclusion_schema() -> Value {
+    let mut schema = multi_timeframe_schema();
+    schema["properties"]["strategy"] = json!({
+        "type": "string",
+        "enum": ["candle_range_theory", "msnr", "boom_crash"],
+        "description": "Optional override; defaults to the recognized instrument's existing profile",
+    });
+    schema["properties"]["threshold_fraction"] = json!({
+        "type": "number",
+        "minimum": 0.000001,
+        "description": "Minimum absolute log return classified as a jump",
+    });
+    schema["properties"]["tail_quantile"] = json!({
+        "type": "number",
+        "minimum": 0.0,
+        "exclusiveMaximum": 1.0,
+    });
+    schema["properties"]["bins"] = json!({
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 100,
+        "description": "Calibration bins when historical observations are supplied",
+    });
+    schema["properties"]["calibration_observations"] = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "timeframe": {"type": "string", "enum": timeframe_enum()},
+                "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "outcome": {"type": "boolean"},
+            },
+            "required": ["timeframe", "score", "outcome"],
         },
-        "required": ["symbol", "timeframe", "strategy"],
-    })
+        "description": "Optional real, settled outcomes from the same statistical evidence source on the finest requested timeframe only; do not fabricate examples",
+    });
+    schema["required"] = json!(["symbol", "timeframes"]);
+    schema["description"] = json!(
+        "Compute a synchronized top-down market conclusion with scanner and specialized setup comparisons, per-timeframe jump and calibration reports, and all five indicator concept families analyzed coarse-to-fine. Conflicts and unavailable readings remain explicit; it never invents a combined probability or trade instruction."
+    );
+    schema
 }
 
 /// Indicator tool schema: symbol + timeframe + lookback, with per-tool knobs
@@ -1941,9 +2012,8 @@ const ANALYZE_MULTI_TIMEFRAME: &str = "Run analyze_timeframe across several time
     once, ordered coarse to fine. Use it to check higher-timeframe context before \
     an entry trigger. Returns one state per timeframe.";
 
-const ANALYZE_CONCEPTS_MULTISCALE: &str = "Run the platform's indicator concepts independently on every requested timeframe and report their readings plus cross-frame agreement. Each concept computes its own values from that frame's completed candles.";
-
-const ANALYZE_HEATMAP: &str = "Compute the indicator heatmap from completed candles across the requested timeframes. Returns five families (volume, trend, momentum, volatility, statistical) and a consensus, all derived in Rust. No quote-tick activity is assumed on venues that do not supply it.";
+const ANALYZE_CONCEPTS_MULTISCALE: &str = "Run six raw indicator series independently on each requested timeframe; rising/falling agreement is descriptive only and is not a directional signal. For all five chart indicator families and their top-down analysis, use analyze_heatmap or analyze_market_conclusion.";
+const ANALYZE_HEATMAP: &str = "Compute all five chart indicator families (volume, trend, momentum, volatility, statistical) and their 41 registered readings from completed candles across the requested timeframes. Returns detailed per-indicator diagnostics plus a coarse-to-fine family report that anchors on higher timeframes, flags lower-frame and cross-family conflicts, and keeps volatility as risk context rather than direction. No quote-tick activity is assumed on venues that do not supply it.";
 
 const ANALYZE_MULTISCALE: &str = "Pure-deterministic top-down Core Analytics read. Runs one \
     named mathematical discipline (structure, hidden_state, bayesian, volatility, \
@@ -1960,11 +2030,10 @@ const KRONOS_FORECAST: &str = "Run pretrained Kronos-mini inference on completed
 
 const FIT_HIERARCHICAL_HMM: &str = "Fit a genuine two-level hidden Markov model with Baum-Welch: the higher timeframe's hidden state conditions the lower timeframe's transition matrix. Returns fitted parameters and decoded paths, not a trade instruction.";
 
-const ANALYZE_JUMP_PROCESS: &str = "Measure deterministic jump intensity, inter-arrival times and tail magnitude from completed candles. It does not fit a distribution or claim future jump probability.";
-
-const CALIBRATE_PROBABILITY: &str = "Calibrate an existing settled score/outcome history. Returns empirical probability, Brier score and calibration error. It refuses tiny samples.";
-
-const ANALYZE_SPECIALIZED_STRATEGY: &str = "Run a deterministic instrument-specific CRT, MSNR or Boom/Crash profile and return its setup geometry and reasons. It does not validate edge or place an order.";
+const ANALYZE_JUMP_PROCESS: &str = "Measure deterministic jump intensity, inter-arrival times and tail magnitude independently on each completed timeframe in a coarse-to-fine ladder, with shared top-down market context. It does not fit a distribution or claim future jump probability.";
+const CALIBRATE_PROBABILITY: &str = "Calibrate settled score/outcome histories separately per prediction timeframe, ordered coarse-to-fine, alongside shared top-down market context. It never pools resolutions and refuses tiny per-frame samples.";
+const ANALYZE_SPECIALIZED_STRATEGY: &str = "Run a deterministic CRT, MSNR or Boom/Crash profile on every completed timeframe in a coarse-to-fine ladder, then compare the finest setup with higher-frame signals and shared top-down market context. It does not validate edge or place an order.";
+const ANALYZE_MARKET_CONCLUSION: &str = "Required master analysis for trade theses. Computes synchronized statistical and structural hierarchies, scanner and specialized setup comparisons, timeframe-local jump activity and optional historical calibration, plus top-down indicator families, chart patterns, zones, liquidity reclaims, and trade-backed order flow. Preserves detailed findings and conflicts without averaging unlike measures into a probability; footprint evidence is unavailable when real trade ticks are absent.";
 
 const REVERSE_ENGINEER_MARKET: &str = "Run the six-engine market reverse-engineering lab: \
     structural discovery, participant aggressor heuristics, hidden state, cross-scale \
@@ -2334,10 +2403,79 @@ async fn analyze_multi_timeframe(ctx: &ToolContext<'_>, args: &Value) -> Result<
     Ok(json!({ "symbol": symbol, "frames": frames }))
 }
 
+/// Load several rungs into one strict multiscale observation and retain the
+/// trade query result for callers that need real-tick analysis.
+async fn load_multiscale_observation_with_trades(
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    symbol: &str,
+    timeframes: &[Timeframe],
+    lookback: usize,
+) -> Result<
+    (
+        MultiTimeframeObservation,
+        Vec<(Timeframe, Result<Vec<Trade>, String>)>,
+    ),
+    AgentError,
+> {
+    let mut series = Vec::with_capacity(timeframes.len());
+    let mut trades_by_timeframe = Vec::with_capacity(timeframes.len());
+    let mut decision_timestamp = 0_i64;
+    for timeframe in timeframes {
+        let (from, to) = window(ctx, symbol, *timeframe, lookback)
+            .await
+            .map_err(|error| AgentError::ToolFailed {
+                tool: tool.into(),
+                reason: format!("{timeframe}: {error}"),
+            })?;
+        let candles = ctx
+            .data
+            .candles(symbol, *timeframe, from, to)
+            .await
+            .map_err(|error| AgentError::ToolFailed {
+                tool: tool.into(),
+                reason: format!("{timeframe}: {error}"),
+            })?;
+        if candles.is_empty() {
+            return Err(AgentError::ToolFailed {
+                tool: tool.into(),
+                reason: format!("{timeframe}: no candles are available"),
+            });
+        }
+        let trades = ctx
+            .data
+            .trades(symbol, from, to)
+            .await
+            .map_err(|error| error.to_string());
+        if trades.as_ref().map_or(true, Vec::is_empty) {
+            debug!(
+                target: "ai_agent",
+                %symbol, %timeframe,
+                "no trade history in window; footprint-level signals will be unavailable"
+            );
+        }
+        if let Some(last) = candles.last() {
+            decision_timestamp =
+                decision_timestamp.max(last.open_time.saturating_add(timeframe.nanos()));
+        }
+        series.push((*timeframe, candles));
+        trades_by_timeframe.push((*timeframe, trades));
+    }
+    let observation = MultiTimeframeObservation::from_series(
+        symbol.to_string(),
+        decision_timestamp,
+        series,
+        "agent-market-data",
+        2,
+    )
+    .map_err(|error| AgentError::ToolFailed {
+        tool: tool.into(),
+        reason: error.to_string(),
+    })?;
+    Ok((observation, trades_by_timeframe))
+}
+
 /// Load several rungs into one strict multiscale observation.
-///
-/// Both multiscale tools use this helper so there is a single definition of
-/// "the decision instant" and a single place where timeframes are validated.
 async fn load_multiscale_observation(
     ctx: &ToolContext<'_>,
     tool: &str,
@@ -2345,31 +2483,25 @@ async fn load_multiscale_observation(
     timeframes: &[Timeframe],
     lookback: usize,
 ) -> Result<MultiTimeframeObservation, AgentError> {
-    let mut series = Vec::with_capacity(timeframes.len());
-    let mut decision_timestamp = 0_i64;
-    for timeframe in timeframes {
-        let (candles, _) = load_window(ctx, symbol, *timeframe, lookback)
-            .await
-            .map_err(|e| AgentError::ToolFailed {
-                tool: tool.into(),
-                reason: format!("{timeframe}: {e}"),
-            })?;
-        if let Some(last) = candles.last() {
-            decision_timestamp =
-                decision_timestamp.max(last.open_time.saturating_add(timeframe.nanos()));
+    load_multiscale_observation_with_trades(ctx, tool, symbol, timeframes, lookback)
+        .await
+        .map(|(observation, _)| observation)
+}
+
+/// Run the shared statistical top-down read for a synchronized observation.
+fn top_down_market_context(
+    observation: &MultiTimeframeObservation,
+    tool: &str,
+) -> Result<Value, AgentError> {
+    let result = analyze_hierarchy(observation, "statistical", "1.0").ok_or_else(|| {
+        AgentError::ToolFailed {
+            tool: tool.into(),
+            reason: "the statistical top-down hierarchy could not be resolved".into(),
         }
-        series.push((*timeframe, candles));
-    }
-    MultiTimeframeObservation::from_series(
-        symbol.to_string(),
-        decision_timestamp,
-        series,
-        "agent-market-data",
-        2,
-    )
-    .map_err(|e| AgentError::ToolFailed {
+    })?;
+    serde_json::to_value(result).map_err(|error| AgentError::ToolFailed {
         tool: tool.into(),
-        reason: e.to_string(),
+        reason: error.to_string(),
     })
 }
 
@@ -2528,6 +2660,8 @@ async fn analyze_concepts_multiscale(
     let symbol = string_arg(args, "symbol", TOOL)?;
     let timeframes = timeframes_arg(args, TOOL)?;
     let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?);
+    let observation =
+        load_multiscale_observation(ctx, TOOL, &symbol, &timeframes, lookback).await?;
     let requested: Vec<String> = args
         .get("concepts")
         .and_then(Value::as_array)
@@ -2554,19 +2688,26 @@ async fn analyze_concepts_multiscale(
 
     let mut frames = Vec::with_capacity(timeframes.len());
     let mut readings: Vec<(String, String)> = Vec::new();
-    for timeframe in &timeframes {
-        let (candles, _) = load_window(ctx, &symbol, *timeframe, lookback).await?;
+    for frame in &observation.frames {
+        let timeframe = frame.timeframe;
+        let candles = &frame.candles;
         let mut concept_map = serde_json::Map::new();
         for concept in &concepts {
             let series = analytics_core::indicator_series::indicator_series_for_version(
                 concept,
                 "1.0.0",
-                &candles,
+                candles,
                 &std::collections::HashMap::new(),
             );
             let reading = series.and_then(|spec| {
                 let line = spec.lines.first()?;
-                let mut values: Vec<f64> = line.values.iter().rev().filter_map(|value| *value).take(2).collect();
+                let mut values: Vec<f64> = line
+                    .values
+                    .iter()
+                    .rev()
+                    .filter_map(|value| *value)
+                    .take(2)
+                    .collect();
                 values.reverse();
                 if values.is_empty() {
                     return None;
@@ -2619,7 +2760,8 @@ async fn analyze_concepts_multiscale(
             .into_iter()
             .max_by_key(|(_, count)| *count)
             .map_or("flat", |(state, _)| state);
-        let agreement = states.iter().filter(|state| **state == majority).count() as f64 / states.len() as f64;
+        let agreement =
+            states.iter().filter(|state| **state == majority).count() as f64 / states.len() as f64;
         cross_frame.push(json!({
             "concept": concept,
             "aligned_state": majority,
@@ -2630,10 +2772,10 @@ async fn analyze_concepts_multiscale(
 
     Ok(json!({
         "symbol": symbol,
-        "timeframes": timeframes.iter().map(Timeframe::to_string).collect::<Vec<_>>(),
+        "timeframes": observation.frames.iter().map(|frame| frame.timeframe.to_string()).collect::<Vec<_>>(),
         "frames": frames,
         "cross_frame": cross_frame,
-        "note": "each concept is computed in Rust from that frame's completed candles; agreement is descriptive, not a signal",
+        "note": "these six readings compare raw series slopes, not directional signals; use analyze_heatmap for all five indicator families with top-down directional context, per-indicator diagnostics, and explicit risk-only volatility",
     }))
 }
 
@@ -2643,22 +2785,16 @@ async fn analyze_heatmap(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, A
     let symbol = string_arg(args, "symbol", TOOL)?;
     let timeframes = timeframes_arg(args, TOOL)?;
     let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?);
-    let base = timeframes[0];
-    let mut inputs = Vec::with_capacity(timeframes.len());
-    let mut unavailable = Vec::new();
-    for timeframe in &timeframes {
-        match load_window(ctx, &symbol, *timeframe, lookback).await {
-            Ok((candles, _)) => inputs.push((*timeframe, candles, None)),
-            Err(error) => unavailable.push(json!({"timeframe": timeframe.to_string(), "reason": error.to_string()})),
-        }
-    }
-    if inputs.is_empty() {
-        return Err(AgentError::ToolFailed {
-            tool: TOOL.into(),
-            reason: "no timeframe had candles for a heatmap".into(),
-        });
-    }
+    let observation =
+        load_multiscale_observation(ctx, TOOL, &symbol, &timeframes, lookback).await?;
+    let base = observation.frames[0].timeframe;
+    let inputs: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| (frame.timeframe, frame.candles.clone(), None))
+        .collect();
     let heatmap = analytics_core::indicator_heatmap::calculate(&symbol, base, &inputs);
+    let top_down = analytics_core::analyze_top_down_families(&heatmap);
     let frames: Vec<Value> = heatmap
         .frames
         .iter()
@@ -2669,10 +2805,14 @@ async fn analyze_heatmap(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, A
                 .map(|family| {
                     json!({
                         "id": family.id,
+                        "name": family.name,
                         "state": family.state,
                         "score": family.score,
                         "confidence": family.confidence,
                         "basis": family.basis,
+                        "metrics": family.metrics,
+                        "indicators": family.indicators,
+                        "note": family.note,
                     })
                 })
                 .collect();
@@ -2684,6 +2824,7 @@ async fn analyze_heatmap(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, A
             })
         })
         .collect();
+    let top_down_summary = top_down.summary.clone();
     Ok(json!({
         "symbol": heatmap.symbol,
         "base_timeframe": heatmap.base_timeframe,
@@ -2695,8 +2836,12 @@ async fn analyze_heatmap(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, A
             "readings": heatmap.consensus.readings,
         },
         "frames": frames,
-        "unavailable_frames": unavailable,
-        "note": heatmap.consensus.note,
+        "top_down": top_down,
+        "unavailable_frames": [],
+        "note": format!(
+            "{} The top_down field is the synchronized coarse-to-fine family assessment. {}",
+            heatmap.consensus.note, top_down_summary
+        ),
     }))
 }
 
@@ -2748,44 +2893,146 @@ async fn analyze_jump_process_tool(
 ) -> Result<Value, AgentError> {
     const TOOL: &str = "analyze_jump_process";
     let symbol = string_arg(args, "symbol", TOOL)?;
-    let timeframe = timeframe_arg(args, TOOL)?;
-    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?).max(10);
+    let timeframes = timeframes_arg(args, TOOL)?;
+    let lookback = ctx
+        .clamp_lookback(optional_u64(args, "lookback", TOOL)?)
+        .max(10);
     let threshold = optional_f64(args, "threshold_fraction", TOOL)?.unwrap_or(0.002);
     let quantile = optional_f64(args, "tail_quantile", TOOL)?.unwrap_or(0.95);
-    let (candles, _) = load_window(ctx, &symbol, timeframe, lookback).await?;
-    let report = jump_process(&candles, threshold, quantile).ok_or_else(|| AgentError::ToolFailed {
-        tool: TOOL.into(),
-        reason: "not enough completed candles or finite returns to measure jumps".into(),
-    })?;
-    serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
-        tool: TOOL.into(),
-        reason: error.to_string(),
-    })
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return Err(AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "`threshold_fraction` must be finite and greater than zero".into(),
+        });
+    }
+    if !quantile.is_finite() || !(0.0..1.0).contains(&quantile) {
+        return Err(AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "`tail_quantile` must be greater than zero and less than one".into(),
+        });
+    }
+    let observation =
+        load_multiscale_observation(ctx, TOOL, &symbol, &timeframes, lookback).await?;
+    let reports =
+        jump_process_by_timeframe(&observation, threshold, quantile).ok_or_else(|| {
+            AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "invalid jump threshold or tail quantile".into(),
+            }
+        })?;
+    let frames: Vec<Value> = reports
+        .into_iter()
+        .map(|frame| {
+            let status = if frame.completed_bars < 10 {
+                "insufficient_history"
+            } else if frame.report.is_none() {
+                "no_qualifying_jumps"
+            } else {
+                "measured"
+            };
+            json!({
+                "timeframe": frame.timeframe,
+                "completed_bars": frame.completed_bars,
+                "status": status,
+                "report": frame.report,
+            })
+        })
+        .collect();
+    let top_down_market_context = top_down_market_context(&observation, TOOL)?;
+    Ok(json!({
+        "symbol": symbol,
+        "analysis_order": "coarse_to_fine",
+        "frames": frames,
+        "top_down_market_context": top_down_market_context,
+        "note": "jump statistics are independent per timeframe; market context is not a jump probability",
+    }))
 }
 
 fn optional_f64(args: &Value, key: &str, tool: &str) -> Result<Option<f64>, AgentError> {
     match args.get(key) {
         None => Ok(None),
-        Some(value) => value.as_f64().map(Some).ok_or_else(|| AgentError::InvalidToolArgs {
-            tool: tool.into(),
-            reason: format!("`{key}` must be a finite number"),
-        }),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| AgentError::InvalidToolArgs {
+                tool: tool.into(),
+                reason: format!("`{key}` must be a finite number"),
+            }),
     }
+}
+
+fn parse_calibration_observations(
+    observations: &[Value],
+    timeframes: &[Timeframe],
+    tool: &str,
+) -> Result<Vec<TimeframeCalibrationObservation>, AgentError> {
+    observations
+        .iter()
+        .map(|observation| {
+            let timeframe = observation
+                .get("timeframe")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AgentError::InvalidToolArgs {
+                    tool: tool.into(),
+                    reason: "every observation needs a string `timeframe`".into(),
+                })?
+                .parse::<Timeframe>()
+                .map_err(|_| AgentError::InvalidToolArgs {
+                    tool: tool.into(),
+                    reason: "every observation must use a supported timeframe".into(),
+                })?;
+            if !timeframes.contains(&timeframe) {
+                return Err(AgentError::InvalidToolArgs {
+                    tool: tool.into(),
+                    reason: format!(
+                        "observation timeframe `{timeframe}` is not in the requested ladder"
+                    ),
+                });
+            }
+            let score = observation
+                .get("score")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| AgentError::InvalidToolArgs {
+                    tool: tool.into(),
+                    reason: "every observation needs a numeric `score`".into(),
+                })?;
+            let outcome = observation
+                .get("outcome")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| AgentError::InvalidToolArgs {
+                    tool: tool.into(),
+                    reason: "every observation needs a boolean `outcome`".into(),
+                })?;
+            Ok(TimeframeCalibrationObservation {
+                timeframe,
+                score,
+                outcome,
+            })
+        })
+        .collect()
 }
 
 /// Calibrate a score from settled historical observations.
 async fn calibrate_probability_tool(
-    _ctx: &ToolContext<'_>,
+    ctx: &ToolContext<'_>,
     args: &Value,
 ) -> Result<Value, AgentError> {
     const TOOL: &str = "calibrate_probability";
-    let score = args
-        .get("score")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| AgentError::InvalidToolArgs {
+    let symbol = string_arg(args, "symbol", TOOL)?;
+    let timeframes = timeframes_arg(args, TOOL)?;
+    let score =
+        args.get("score")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "`score` is required and must be a number".into(),
+            })?;
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        return Err(AgentError::InvalidToolArgs {
             tool: TOOL.into(),
-            reason: "`score` is required and must be a number".into(),
-        })?;
+            reason: "`score` must be between zero and one".into(),
+        });
+    }
     let observations = args
         .get("observations")
         .and_then(Value::as_array)
@@ -2793,40 +3040,34 @@ async fn calibrate_probability_tool(
             tool: TOOL.into(),
             reason: "`observations` is required as an array".into(),
         })?;
-    let mut parsed = Vec::with_capacity(observations.len());
-    for observation in observations {
-        let observation_score = observation
-            .get("score")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| AgentError::InvalidToolArgs {
-                tool: TOOL.into(),
-                reason: "every observation needs a numeric `score`".into(),
-            })?;
-        let outcome = observation
-            .get("outcome")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| AgentError::InvalidToolArgs {
-                tool: TOOL.into(),
-                reason: "every observation needs a boolean `outcome`".into(),
-            })?;
-        parsed.push(CalibrationObservation {
-            score: observation_score,
-            outcome,
-        });
-    }
+    let parsed = parse_calibration_observations(observations, &timeframes, TOOL)?;
     let bins = args
         .get("bins")
         .and_then(Value::as_u64)
         .map_or(10, |value| value.clamp(2, 100) as usize);
     let report =
-        empirical_calibration(&parsed, score, bins).ok_or_else(|| AgentError::ToolFailed {
-            tool: TOOL.into(),
-            reason: "calibration needs at least 20 valid settled observations".into(),
+        empirical_calibration_by_timeframe(&parsed, &timeframes, score, bins).ok_or_else(|| {
+            AgentError::ToolFailed {
+                tool: TOOL.into(),
+                reason: "calibration could not be computed from the requested timeframe samples"
+                    .into(),
+            }
         })?;
-    serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
+    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?);
+    let market_observation =
+        load_multiscale_observation(ctx, TOOL, &symbol, &timeframes, lookback).await?;
+    let top_down_market_context = top_down_market_context(&market_observation, TOOL)?;
+    let calibration = serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
         tool: TOOL.into(),
         reason: error.to_string(),
-    })
+    })?;
+    Ok(json!({
+        "symbol": symbol,
+        "analysis_order": "coarse_to_fine",
+        "calibration": calibration,
+        "top_down_market_context": top_down_market_context,
+        "note": "settled outcomes are calibrated independently per prediction timeframe; current market context is descriptive and is not used to fit or alter those historical reports",
+    }))
 }
 
 /// Run a deterministic instrument-specific strategy profile.
@@ -2836,14 +3077,15 @@ async fn analyze_specialized_strategy_tool(
 ) -> Result<Value, AgentError> {
     const TOOL: &str = "analyze_specialized_strategy";
     let symbol = string_arg(args, "symbol", TOOL)?;
-    let timeframe = timeframe_arg(args, TOOL)?;
+    let timeframes = timeframes_arg(args, TOOL)?;
     let strategy = string_arg(args, "strategy", TOOL)?;
-    let lookback = ctx.clamp_lookback(optional_u64(args, "lookback", TOOL)?).max(30);
-    let (candles, _) = load_window(ctx, &symbol, timeframe, lookback).await?;
-    let setup = match strategy.as_str() {
-        "candle_range_theory" => candle_range_theory(&candles),
-        "msnr" => msnr(&candles),
-        "boom_crash" => boom_crash(&candles, timeframe),
+    let lookback = ctx
+        .clamp_lookback(optional_u64(args, "lookback", TOOL)?)
+        .max(30);
+    let strategy = match strategy.as_str() {
+        "candle_range_theory" => SpecializedStrategy::CandleRangeTheory,
+        "msnr" => SpecializedStrategy::Msnr,
+        "boom_crash" => SpecializedStrategy::BoomCrash,
         _ => {
             return Err(AgentError::InvalidToolArgs {
                 tool: TOOL.into(),
@@ -2851,12 +3093,263 @@ async fn analyze_specialized_strategy_tool(
             });
         }
     };
-    setup
-        .map(|value| serde_json::to_value(value).unwrap_or_else(|_| json!({ "error": "serialization failed" })))
-        .ok_or_else(|| AgentError::ToolFailed {
+    let observation =
+        load_multiscale_observation(ctx, TOOL, &symbol, &timeframes, lookback).await?;
+    let report = analyze_specialized_ladder(&observation, strategy);
+    let top_down_market_context = top_down_market_context(&observation, TOOL)?;
+    let specialized = serde_json::to_value(report).map_err(|error| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: error.to_string(),
+    })?;
+    Ok(json!({
+        "symbol": symbol,
+        "analysis_order": "coarse_to_fine",
+        "specialized": specialized,
+        "top_down_market_context": top_down_market_context,
+        "note": "the finest-frame setup remains unchanged; higher timeframe candidates are reported as confirmation or conflict evidence and do not rewrite setup geometry",
+    }))
+}
+
+async fn analyze_market_conclusion_tool(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    const TOOL: &str = "analyze_market_conclusion";
+    let symbol = string_arg(args, "symbol", TOOL)?;
+    let timeframes = timeframes_arg(args, TOOL)?;
+    let strategy = match args.get("strategy") {
+        None => strategy_for_symbol(&symbol),
+        Some(value) => {
+            let strategy = value.as_str().ok_or_else(|| AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "`strategy` must be a string".into(),
+            })?;
+            Some(match strategy {
+                "candle_range_theory" => SpecializedStrategy::CandleRangeTheory,
+                "msnr" => SpecializedStrategy::Msnr,
+                "boom_crash" => SpecializedStrategy::BoomCrash,
+                _ => {
+                    return Err(AgentError::InvalidToolArgs {
+                        tool: TOOL.into(),
+                        reason: "strategy must be candle_range_theory, msnr or boom_crash".into(),
+                    });
+                }
+            })
+        }
+    };
+    let lookback = ctx
+        .clamp_lookback(optional_u64(args, "lookback", TOOL)?)
+        .max(30);
+    let threshold = optional_f64(args, "threshold_fraction", TOOL)?.unwrap_or(0.002);
+    let quantile = optional_f64(args, "tail_quantile", TOOL)?.unwrap_or(0.95);
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return Err(AgentError::InvalidToolArgs {
             tool: TOOL.into(),
-            reason: "the specialized profile found no candidate from completed data".into(),
+            reason: "`threshold_fraction` must be finite and greater than zero".into(),
+        });
+    }
+    if !quantile.is_finite() || !(0.0..1.0).contains(&quantile) {
+        return Err(AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "`tail_quantile` must be greater than zero and less than one".into(),
+        });
+    }
+
+    let (observation, trades_by_timeframe) =
+        load_multiscale_observation_with_trades(ctx, TOOL, &symbol, &timeframes, lookback).await?;
+    let specialist_inputs: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| {
+            let trade_data = trades_by_timeframe
+                .iter()
+                .find(|(timeframe, _)| *timeframe == frame.timeframe)
+                .map(|(_, result)| result);
+            let (trades, trade_error) = match trade_data {
+                Some(Ok(trades)) => (Some(trades.as_slice()), None),
+                Some(Err(error)) => (None, Some(error.as_str())),
+                None => (None, Some("trade data was not loaded for this timeframe")),
+            };
+            analytics_core::SpecialistFrameInput {
+                timeframe: frame.timeframe,
+                candles: &frame.candles,
+                trades,
+                trade_error,
+            }
         })
+        .collect();
+    let specialist_analysis = analytics_core::analyze_top_down_specialists(
+        &specialist_inputs,
+        analytics_core::SpecialistAnalysisConfig {
+            bucket_size: ctx.config.bucket_size,
+            structure: ctx.config.structure,
+            liquidity: ctx.config.liquidity,
+            absorption: ctx.config.absorption,
+            imbalance: ctx.config.imbalance,
+        },
+    );
+    let heatmap_inputs: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| (frame.timeframe, frame.candles.clone(), None))
+        .collect();
+    let indicator_heatmap = analytics_core::indicator_heatmap::calculate(
+        &symbol,
+        observation.frames[0].timeframe,
+        &heatmap_inputs,
+    );
+    let indicator_concepts = analytics_core::analyze_top_down_families(&indicator_heatmap);
+    let hierarchy = analyze_hierarchy(&observation, "statistical", "1.0").ok_or_else(|| {
+        AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: "the statistical top-down hierarchy could not be resolved".into(),
+        }
+    })?;
+    let structure_hierarchy = analyze_hierarchy(&observation, "structure", "1.0");
+    let registry = analytics_core::InstrumentRegistry::new();
+    let profile = registry
+        .get(&symbol)
+        .map(|entry| entry.profile.clone())
+        .unwrap_or_else(|| InstrumentProfile::new(&symbol, timeframes.clone()));
+    let scanner_verdict = scan_instrument(&profile, &observation, "statistical");
+    let scanner_direction = scanner_verdict.setup.as_ref().map(|setup| setup.direction);
+    let scanner_setup =
+        serde_json::to_value(scanner_verdict.setup).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let specialized = strategy.map(|strategy| analyze_specialized_ladder(&observation, strategy));
+    let jumps = jump_process_by_timeframe(&observation, threshold, quantile).ok_or_else(|| {
+        AgentError::InvalidToolArgs {
+            tool: TOOL.into(),
+            reason: "invalid jump threshold or tail quantile".into(),
+        }
+    })?;
+    let calibration_observations = match args.get("calibration_observations") {
+        None => None,
+        Some(Value::Array(observations)) => Some(parse_calibration_observations(
+            observations,
+            &timeframes,
+            TOOL,
+        )?),
+        Some(_) => {
+            return Err(AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "`calibration_observations` must be an array of settled outcomes".into(),
+            });
+        }
+    };
+    let calibration = match calibration_observations {
+        None => None,
+        Some(observations) => {
+            let lower =
+                hierarchy
+                    .conditioned_lower
+                    .as_ref()
+                    .ok_or_else(|| AgentError::ToolFailed {
+                        tool: TOOL.into(),
+                        reason: "calibration requires a usable top-down evidence score".into(),
+                    })?;
+            if observations
+                .iter()
+                .any(|observation| observation.timeframe != lower.timeframe)
+            {
+                return Err(AgentError::InvalidToolArgs {
+                    tool: TOOL.into(),
+                    reason: format!(
+                        "consolidated calibration observations must match the finest decision timeframe `{}` because only that current score is available",
+                        lower.timeframe
+                    ),
+                });
+            }
+            Some(
+                empirical_calibration_by_timeframe(
+                    &observations,
+                    &[lower.timeframe],
+                    lower.evidence_strength,
+                    args.get("bins")
+                        .and_then(Value::as_u64)
+                        .map_or(10, |value| value.clamp(2, 100) as usize),
+                )
+                .ok_or_else(|| AgentError::ToolFailed {
+                    tool: TOOL.into(),
+                    reason:
+                        "calibration could not be computed from the requested timeframe samples"
+                            .into(),
+                })?,
+            )
+        }
+    };
+
+    let conclusion = consolidate_market_conclusion(
+        &hierarchy,
+        structure_hierarchy.as_ref(),
+        scanner_direction,
+        Some(&indicator_concepts),
+        specialized.as_ref(),
+        &jumps,
+        calibration.as_ref(),
+        Some(&specialist_analysis),
+    );
+    let top_down_market_context =
+        serde_json::to_value(hierarchy).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let structure_context =
+        serde_json::to_value(structure_hierarchy).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let specialized =
+        serde_json::to_value(specialized).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let jumps = serde_json::to_value(jumps).map_err(|error| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: error.to_string(),
+    })?;
+    let calibration =
+        serde_json::to_value(calibration).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let conclusion = serde_json::to_value(conclusion).map_err(|error| AgentError::ToolFailed {
+        tool: TOOL.into(),
+        reason: error.to_string(),
+    })?;
+    let indicator_heatmap =
+        serde_json::to_value(indicator_heatmap).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let indicator_concepts =
+        serde_json::to_value(indicator_concepts).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+    let top_down_specialists =
+        serde_json::to_value(specialist_analysis).map_err(|error| AgentError::ToolFailed {
+            tool: TOOL.into(),
+            reason: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "symbol": symbol,
+        "analysis_order": "coarse_to_fine",
+        "top_down_market_context": top_down_market_context,
+        "structure_context": structure_context,
+        "scanner_setup": scanner_setup,
+        "specialized": specialized,
+        "jump_analysis": jumps,
+        "calibration": calibration,
+        "indicator_heatmap": indicator_heatmap,
+        "indicator_concepts": indicator_concepts,
+        "top_down_specialists": top_down_specialists,
+        "conclusion": conclusion,
+        "note": "the conclusion preserves directional, pattern, zone, liquidity, order-flow, setup, jump, and calibration evidence as separate components; missing trade ticks make order-flow explicitly unavailable, and no combined probability or trade execution is fabricated",
+    }))
 }
 
 /// Pretrained Kronos inference: load one candle window and generate a forecast.
@@ -3506,7 +3999,6 @@ async fn detect_market_structure_tool(
 // Classic indicators and pattern tools (docs/45). Every value comes from the
 // analytics core -- the model cites readings, it never computes them.
 // ---------------------------------------------------------------------------
-
 
 /// The closes of a loaded window, in order.
 fn closes_of(candles: &[Candle]) -> Vec<f64> {
@@ -5896,6 +6388,10 @@ mod tests {
             "kronos_forecast",
             "fit_hierarchical_hmm",
             "analyze_markov",
+            "analyze_jump_process",
+            "calibrate_probability",
+            "analyze_specialized_strategy",
+            "analyze_market_conclusion",
             "backtest_strategy",
             "backtest_similar_setups",
             "get_user_drawings",
@@ -5965,6 +6461,172 @@ mod tests {
                 ("1h".into(), 3, 3),
             ],
             "one announcement per rung, in the order the ladder is read"
+        );
+    }
+
+    #[tokio::test]
+    async fn specialized_jumps_and_calibration_share_the_top_down_ladder() {
+        let fixture = LadderFixture { count: 64 };
+        let ctx = ToolContext::new(&fixture);
+
+        let specialized = analyze_specialized_strategy_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "strategy": "candle_range_theory",
+                "lookback": 40,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(specialized["analysis_order"], "coarse_to_fine");
+        assert_eq!(specialized["specialized"]["frames"][0]["timeframe"], "1h");
+        assert_eq!(specialized["specialized"]["frames"][1]["timeframe"], "5m");
+        assert!(specialized["top_down_market_context"].is_object());
+
+        let jumps = analyze_jump_process_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "lookback": 40,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jumps["frames"][0]["timeframe"], "1h");
+        assert_eq!(jumps["frames"][1]["timeframe"], "5m");
+        assert!(jumps["top_down_market_context"].is_object());
+
+        let observations = ["1h", "5m"]
+            .into_iter()
+            .flat_map(|timeframe| {
+                (0..20).map(move |index| {
+                    json!({"timeframe": timeframe, "score": 0.8, "outcome": index < 15})
+                })
+            })
+            .collect::<Vec<_>>();
+        let calibration = calibrate_probability_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "observations": observations.clone(),
+                "score": 0.8,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calibration["calibration"]["frames"][0]["timeframe"], "1h");
+        assert_eq!(calibration["calibration"]["frames"][1]["timeframe"], "5m");
+        assert_eq!(calibration["calibration"]["frames"][0]["samples"], 20);
+        assert_eq!(calibration["calibration"]["frames"][1]["samples"], 20);
+        assert!(calibration["top_down_market_context"].is_object());
+
+        let mixed_timeframe_calibration = analyze_market_conclusion_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "strategy": "candle_range_theory",
+                "lookback": 40,
+                "calibration_observations": observations,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            mixed_timeframe_calibration,
+            AgentError::InvalidToolArgs { .. }
+        ));
+
+        let finest_observations = (0..20)
+            .map(|index| json!({"timeframe": "5m", "score": 0.8, "outcome": index < 15}))
+            .collect::<Vec<_>>();
+        let consolidated = analyze_market_conclusion_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "strategy": "candle_range_theory",
+                "lookback": 40,
+                "calibration_observations": finest_observations,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(consolidated["analysis_order"], "coarse_to_fine");
+        assert!(consolidated["top_down_market_context"].is_object());
+        assert!(
+            consolidated["scanner_setup"].is_object() || consolidated["scanner_setup"].is_null()
+        );
+        assert!(consolidated["specialized"]["frames"].is_array());
+        assert_eq!(consolidated["jump_analysis"].as_array().unwrap().len(), 2);
+        assert_eq!(consolidated["calibration"]["frames"][0]["timeframe"], "5m");
+        assert!(consolidated["conclusion"]["summary"].is_string());
+        assert!(consolidated["conclusion"]["calibration_frames"].is_array());
+        assert!(consolidated["conclusion"]["scanner_alignment"].is_string());
+        assert!(consolidated["conclusion"]["concept_alignment"].is_string());
+        assert!(consolidated["conclusion"]["structure_alignment"].is_string());
+        assert!(
+            consolidated["structure_context"].is_object()
+                || consolidated["structure_context"].is_null()
+        );
+        assert_eq!(
+            consolidated["top_down_specialists"]["patterns"]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            consolidated["top_down_specialists"]["zones"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            consolidated["top_down_specialists"]["liquidity"]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            consolidated["top_down_specialists"]["order_flow"]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(consolidated["top_down_specialists"]["order_flow"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["status"] == "insufficient_data"
+                && frame["evidence"]["net_delta"].is_null()
+                && frame["evidence"]["unavailable_reason"].is_string()));
+        assert!(consolidated["conclusion"]["pattern_alignment"].is_string());
+        assert!(consolidated["conclusion"]["liquidity_alignment"].is_string());
+        assert_eq!(
+            consolidated["conclusion"]["order_flow_alignment"],
+            "unavailable"
+        );
+        assert_eq!(
+            consolidated["indicator_concepts"]["families"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            consolidated["indicator_heatmap"]["frames"][0]["timeframe"],
+            "1h"
+        );
+        assert!(
+            consolidated["indicator_heatmap"]["frames"][0]["families"][0]["indicators"].is_array()
         );
     }
 
@@ -6633,7 +7295,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_concepts_tool_runs_each_concept_on_every_timeframe() {
-        let fixture = Fixture::rising(300);
+        let fixture = LadderFixture { count: 300 };
         let ctx = ToolContext::new(&fixture);
         let out = ToolRegistry::market_analysis()
             .execute(
@@ -6647,16 +7309,20 @@ mod tests {
             .unwrap();
         assert_eq!(out["frames"].as_array().unwrap().len(), 3);
         assert!(out["frames"].as_array().unwrap().iter().all(|frame| {
-            frame["concepts"].as_object().is_some_and(|map| !map.is_empty())
+            frame["concepts"]
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
         }));
         assert!(out["cross_frame"].as_array().unwrap().iter().all(|entry| {
-            entry["agreement"].as_f64().is_some_and(|value| (0.0..=1.0).contains(&value))
+            entry["agreement"]
+                .as_f64()
+                .is_some_and(|value| (0.0..=1.0).contains(&value))
         }));
     }
 
     #[tokio::test]
     async fn the_heatmap_tool_returns_five_families_and_a_consensus() {
-        let fixture = Fixture::rising(300);
+        let fixture = LadderFixture { count: 300 };
         let ctx = ToolContext::new(&fixture);
         let out = ToolRegistry::market_analysis()
             .execute(
@@ -6673,7 +7339,10 @@ mod tests {
             assert_eq!(frame["families"].as_array().unwrap().len(), 5);
         }
         assert!(out["consensus"]["signal"].as_str().is_some());
-        assert!(out["note"].as_str().unwrap().contains("confluence") || !out["note"].as_str().unwrap().is_empty());
+        assert!(
+            out["note"].as_str().unwrap().contains("confluence")
+                || !out["note"].as_str().unwrap().is_empty()
+        );
     }
 
     #[tokio::test]

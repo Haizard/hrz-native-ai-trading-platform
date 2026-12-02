@@ -943,7 +943,10 @@ impl Agent {
             skills,
             config: self.config.clone(),
             prelude_cache: std::sync::Mutex::new(
-                self.prelude_cache.lock().map(|cache| cache.clone()).unwrap_or_default()
+                self.prelude_cache
+                    .lock()
+                    .map(|cache| cache.clone())
+                    .unwrap_or_default(),
             ),
         }
     }
@@ -1346,11 +1349,11 @@ impl Agent {
                 }),
             },
             ToolCall {
-                id: "hmm-prelude".into(),
-                name: "fit_hierarchical_hmm".into(),
+                id: "market-conclusion-prelude".into(),
+                name: "analyze_market_conclusion".into(),
                 input: json!({
                     "symbol": request.symbol,
-                    "timeframes": ["1h", "5m"],
+                    "timeframes": ["1h", "15m", "5m"],
                     "lookback": 120,
                 }),
             },
@@ -1969,21 +1972,26 @@ impl Agent {
                 // away a minute of analysis the user already waited for -- and
                 // with a model that fumbles schemas, this path is the
                 // difference between a corrected answer and no answer.
-                // A thesis must rest on the platform's own mathematical
-                // evidence, not only on the SMC pattern read. If none of the
-                // new engines ran, send the model back for one before accepting
-                // the thesis (the last turn still stands aside rather than
-                // looping forever).
-                if !last && !used_core_evidence(&trace) {
+                // A thesis requires a successful master conclusion, including
+                // timeframe-aware indicator families and specialist reports.
+                // Other evidence tools cannot substitute for this step.
+                if !has_successful_market_conclusion(&trace) {
+                    if last {
+                        return Err(AgentError::ToolFailed {
+                            tool: "submit_thesis".into(),
+                            reason: "a successful analyze_market_conclusion result is required before accepting a thesis".into(),
+                        });
+                    }
                     progress.report(Progress::Correcting {
-                        reason: "the thesis used no Core Analytics evidence tool".into(),
+                        reason: "the thesis has no successful consolidated top-down conclusion"
+                            .into(),
                     });
                     messages.push(Message::tool_results(vec![ToolResult {
                         tool_use_id: call.id.clone(),
                         content: json!({
                             "accepted": false,
-                            "error": "the thesis used no Core Analytics evidence tool",
-                            "instruction": "Call at least one of analyze_multiscale, reverse_engineer_market, analyze_markov_hierarchy, fit_hierarchical_hmm or unify_opportunities, read its result, then call submit_thesis again.",
+                            "error": "a successful analyze_market_conclusion result is required before accepting a thesis",
+                            "instruction": "Call analyze_market_conclusion for the requested symbol and timeframe ladder. Read its conclusion, indicator-family report, pattern/zone/liquidity/order-flow specialist reports, scanner alignment, and conflicts; note any unavailable trade-tick evidence, then submit the thesis again.",
                         }),
                         is_error: true,
                     }]));
@@ -2189,16 +2197,16 @@ impl Agent {
                 // undo the answer, and nothing is drawn for a stand-aside.
                 auto_draw_thesis_setup(
                     &thesis,
-                    request
-                        .drawings
-                        .as_ref()
-                        .map(|drawings| drawings.source()),
+                    request.drawings.as_ref().map(|drawings| drawings.source()),
                     request
                         .drawings
                         .as_ref()
                         .and_then(DrawingsContext::writer)
                         .map(|writer| writer.as_ref()),
-                    request.drawings.as_ref().map_or("", DrawingsContext::user_id),
+                    request
+                        .drawings
+                        .as_ref()
+                        .map_or("", DrawingsContext::user_id),
                     &mut trace,
                 )
                 .await;
@@ -2856,6 +2864,22 @@ fn ask_system_prompt(
     );
     out.push_str("5. Every check cites the tool that produced it in its `source` field.\n\n");
     out.push_str(
+        "6. Every trade thesis requires a successful `analyze_market_conclusion` \
+         result. It includes the statistical hierarchy, scanner and specialized \
+         setup comparison, a separate structural hierarchy, timeframe-local \
+         jumps, optional calibration, and top-down reports for the indicator \
+         concept families, confirmed patterns, zones, liquidity reclaims, and \
+         trade-backed order flow. Preserve each specialist’s distinct evidence \
+         and report lower-timeframe conflicts; zones are context, not a vote, \
+         and missing trade ticks make order flow unavailable rather than \
+         inferred. Volatility is risk context, not direction. Jump activity is \
+         not a directional vote, calibration qualifies historical reliability \
+         only, and evidence strength is not a probability. If the master result \
+         or required specialist report objects are missing, do not submit a \
+         trade thesis; explicitly unavailable sub-evidence may still be \
+         considered as a data limitation.\n\n",
+    );
+    out.push_str(
         "## One chat, every capability\n\
          The user talks to ONE chat. When they ask to BUILD an indicator, call \
          `create_indicator`; to BUILD a strategy, `create_strategy`; to SCAN \
@@ -3052,8 +3076,9 @@ fn ask_system_prompt(
     out.push_str(
         "These need no capability and can be called on any analysis turn: \
          analyze_timeframe, analyze_multi_timeframe, analyze_multiscale, \
-         analyze_heatmap, analyze_concepts_multiscale, reverse_engineer_market, analyze_markov_hierarchy, \
-         fit_hierarchical_hmm, unify_opportunities, kronos_forecast, \
+         analyze_market_conclusion, analyze_heatmap, analyze_concepts_multiscale, \
+         reverse_engineer_market, analyze_markov_hierarchy, \
+         unify_opportunities, kronos_forecast, \
          get_candles, detect_market_structure, detect_liquidity. \
          Call the ones that answer the question instead of reasoning from prose.\n\n",
     );
@@ -3578,21 +3603,78 @@ async fn try_draw(
     }
 }
 
-/// Whether this run actually used one of the new Core Analytics evidence tools.
-fn used_core_evidence(trace: &[ToolTrace]) -> bool {
-    const TOOLS: [&str; 7] = [
-        "analyze_multiscale",
-        "reverse_engineer_market",
-        "analyze_markov_hierarchy",
-        "fit_hierarchical_hmm",
-        "unify_opportunities",
-        "kronos_forecast",
-        // Indicator concepts are core evidence too: `analyze_concepts_multiscale`
-        // runs in the prelude on every thesis, and its cross-frame agreement is
-        // something a check must be able to cite without a special case.
-        "analyze_concepts_multiscale",
-    ];
-    trace.iter().any(|entry| TOOLS.contains(&entry.tool.as_str()))
+/// Whether this run has a complete, successful market conclusion to ground
+/// the submitted thesis.
+fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
+    trace.iter().any(|entry| {
+        entry.tool == "analyze_market_conclusion"
+            && entry
+                .result
+                .pointer("/conclusion/summary")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/indicator_concepts/status")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/status")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/concept_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/indicator_heatmap/frames")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry.result.get("structure_context").is_some()
+            && entry
+                .result
+                .pointer("/conclusion/structure_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/pattern_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/liquidity_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/order_flow_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/top_down_specialists/patterns/frames")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/top_down_specialists/zones")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/top_down_specialists/liquidity/frames")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/top_down_specialists/order_flow/frames")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+    })
 }
 
 /// Draw a thesis's own entry/stop/target zones after the thesis is accepted.
@@ -3631,10 +3713,7 @@ async fn auto_draw_thesis_setup(
         return;
     }
     let valid = |zone: &crate::thesis::PriceZone| {
-        zone.low.is_finite()
-            && zone.high.is_finite()
-            && zone.low > 0.0
-            && zone.high >= zone.low
+        zone.low.is_finite() && zone.high.is_finite() && zone.low > 0.0 && zone.high >= zone.low
     };
     if !valid(&thesis.entry) || !valid(&thesis.stop) || !valid(&thesis.target) {
         return;
@@ -4276,8 +4355,8 @@ mod tests {
     use crate::tools::MarketDataSource;
     use analytics_core::types::{Candle, Trade};
     use analytics_core::Timeframe;
+    use async_trait::async_trait;
     use std::collections::HashMap;
-use async_trait::async_trait;
 
     /// Serves candles on every timeframe, counting back from a fixed "now".
     struct Fixture {
@@ -5139,11 +5218,7 @@ use async_trait::async_trait;
             usage: Usage::default(),
         };
         let llm = Arc::new(ScriptedClient::new(vec![prose; 8]));
-        let agent = Agent::new(
-            llm.clone(),
-            SkillLibrary::new(),
-            AgentConfig::default(),
-        );
+        let agent = Agent::new(llm.clone(), SkillLibrary::new(), AgentConfig::default());
         let line = "[smc.bos v1] bullish bos at 123.45 -- confirmed";
         let request = AskRequest::new("BTCUSDT", "what do you see?")
             .with_concept_evidence(vec![line.to_string()]);
@@ -5160,20 +5235,53 @@ use async_trait::async_trait;
                 })
             })
         });
-        assert!(reached, "concept evidence never reached the model's messages");
+        assert!(
+            reached,
+            "concept evidence never reached the model's messages"
+        );
     }
 
     #[test]
-    fn concepts_prelude_counts_as_core_evidence() {
-        // A thesis which only ran analyze_concepts_multiscale must still count
-        // as having used Core Analytics evidence: its cross-frame agreement is
-        // a real check, not an optional extra.
-        let trace = vec![ToolTrace {
+    fn thesis_requires_a_successful_master_conclusion_with_concept_families() {
+        let concepts_only = vec![ToolTrace {
             tool: "analyze_concepts_multiscale".into(),
             args: json!({}),
             result: json!({"cross_frame": {}}),
         }];
-        assert!(used_core_evidence(&trace));
+        assert!(!has_successful_market_conclusion(&concepts_only));
+
+        let failed_master = vec![ToolTrace {
+            tool: "analyze_market_conclusion".into(),
+            args: json!({}),
+            result: json!({"error": "market data unavailable"}),
+        }];
+        assert!(!has_successful_market_conclusion(&failed_master));
+
+        let complete_master = vec![ToolTrace {
+            tool: "analyze_market_conclusion".into(),
+            args: json!({}),
+            result: json!({
+                "conclusion": {
+                    "summary": "mixed",
+                    "status": "mixed",
+                    "concept_alignment": "mixed",
+                    "structure_alignment": "aligns",
+                    "pattern_alignment": "aligns",
+                    "liquidity_alignment": "no_directional_context",
+                    "order_flow_alignment": "no_directional_context",
+                },
+                "indicator_concepts": {"status": "mixed"},
+                "indicator_heatmap": {"frames": []},
+                "top_down_specialists": {
+                    "patterns": {"frames": []},
+                    "zones": [],
+                    "liquidity": {"frames": []},
+                    "order_flow": {"frames": []},
+                },
+                "structure_context": null,
+            }),
+        }];
+        assert!(has_successful_market_conclusion(&complete_master));
     }
 
     #[tokio::test]
@@ -5201,6 +5309,14 @@ use async_trait::async_trait;
             .unwrap();
 
         assert!(answer.trace.iter().any(|t| t.tool == "get_vwap"));
+        assert!(answer
+            .trace
+            .iter()
+            .any(|t| t.tool == "analyze_market_conclusion"));
+        assert!(!answer
+            .trace
+            .iter()
+            .any(|t| t.tool == "fit_hierarchical_hmm"));
         assert_eq!(answer.turns, 2);
     }
 
@@ -5990,7 +6106,10 @@ invalidation: []
             _symbol: &str,
             id: &str,
         ) -> Result<bool, AgentError> {
-            self.deleted.lock().expect("lock poisoned").push(id.to_string());
+            self.deleted
+                .lock()
+                .expect("lock poisoned")
+                .push(id.to_string());
             Ok(true)
         }
     }
@@ -6046,21 +6165,54 @@ invalidation: []
             .with_writer(writer.clone());
         let request = AskRequest::new("BTCUSDT", "give me the entry setup").with_drawings(drawings);
         let agent = Agent::new(
-            Arc::new(ScriptedClient::new(vec![thesis_call(100_100.0, 100_000.0, 100_400.0)])),
+            Arc::new(ScriptedClient::new(vec![thesis_call(
+                100_100.0, 100_000.0, 100_400.0,
+            )])),
             SkillLibrary::new(),
             AgentConfig::default(),
         );
 
-        let answer = agent.ask(&request, &source).await.expect("thesis completes");
+        let answer = agent
+            .ask(&request, &source)
+            .await
+            .expect("thesis completes");
         assert_eq!(answer.thesis.direction, crate::thesis::Bias::Long);
         assert!(answer.thesis.narrative.contains("analyze_multiscale"));
-        assert!(answer.trace.iter().any(|entry| entry.tool == "evidence_summary"));
-        assert!(answer.trace.iter().any(|entry| entry.tool == "analyze_concepts_multiscale"));
+        assert!(answer
+            .trace
+            .iter()
+            .any(|entry| entry.tool == "evidence_summary"));
+        assert!(answer
+            .trace
+            .iter()
+            .any(|entry| entry.tool == "analyze_concepts_multiscale"));
         let created = writer.created.lock().expect("lock poisoned").clone();
-        assert_eq!(created.len(), 3, "entry + stop + take-profit zones: {created:?}");
-        assert_eq!(created.iter().filter(|drawing| drawing.kind == "demand_zone").count(), 1);
-        assert_eq!(created.iter().filter(|drawing| drawing.kind == "supply_zone").count(), 1);
-        assert_eq!(created.iter().filter(|drawing| drawing.kind == "take_profit_zone").count(), 1);
+        assert_eq!(
+            created.len(),
+            3,
+            "entry + stop + take-profit zones: {created:?}"
+        );
+        assert_eq!(
+            created
+                .iter()
+                .filter(|drawing| drawing.kind == "demand_zone")
+                .count(),
+            1
+        );
+        assert_eq!(
+            created
+                .iter()
+                .filter(|drawing| drawing.kind == "supply_zone")
+                .count(),
+            1
+        );
+        assert_eq!(
+            created
+                .iter()
+                .filter(|drawing| drawing.kind == "take_profit_zone")
+                .count(),
+            1
+        );
         assert!(created.iter().all(|drawing| drawing.points.len() == 2));
         // Twenty-four 5m bars ahead from the current bar: fixed width.
         assert!(created.iter().all(|drawing| {
@@ -6076,12 +6228,27 @@ invalidation: []
                 )
             })
             .collect();
-        let stop = bands.iter().find(|band| band.0 == "thesis STOPLOSS").unwrap();
+        let stop = bands
+            .iter()
+            .find(|band| band.0 == "thesis STOPLOSS")
+            .unwrap();
         let entry = bands.iter().find(|band| band.0 == "thesis ENTRY").unwrap();
-        let target = bands.iter().find(|band| band.0 == "thesis TAKE PROFIT").unwrap();
-        assert_eq!(stop.2, entry.1, "stop and entry zones must touch: {bands:?}");
-        assert_eq!(entry.2, target.1, "entry and target zones must touch: {bands:?}");
-        assert!(target.2 > stop.1, "the setup must span stop to target: {bands:?}");
+        let target = bands
+            .iter()
+            .find(|band| band.0 == "thesis TAKE PROFIT")
+            .unwrap();
+        assert_eq!(
+            stop.2, entry.1,
+            "stop and entry zones must touch: {bands:?}"
+        );
+        assert_eq!(
+            entry.2, target.1,
+            "entry and target zones must touch: {bands:?}"
+        );
+        assert!(
+            target.2 > stop.1,
+            "the setup must span stop to target: {bands:?}"
+        );
         assert_eq!(
             writer.deleted.lock().expect("lock poisoned").as_slice(),
             ["old-setup"],
@@ -6201,6 +6368,13 @@ invalidation: []
         assert!(
             system.contains("polyline"),
             "a freeform sketch is the whole point of the drawing contract"
+        );
+        assert!(
+            system.contains("analyze_market_conclusion")
+                && system
+                    .to_ascii_lowercase()
+                    .contains("jump activity is not a directional vote"),
+            "the thesis prompt must preserve the consolidated-evidence contract"
         );
     }
 

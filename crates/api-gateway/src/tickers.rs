@@ -243,7 +243,24 @@ async fn fetch_tickers(
     base_url: &str,
     asked: &[String],
 ) -> Result<HashMap<String, TickerResponse>, String> {
-    let filter = !asked.is_empty() && asked.len() <= MAX_FILTERED_FETCH;
+    // Only the venue's own symbol spelling can be filtered for. The watchlist
+    // is a mixed list -- `DERIV-FX:EURUSD` and `DERIV:BOOM 1000` share it with
+    // `BTCUSDT` -- and the venue answers 400 for the whole batch when one
+    // entry is not a symbol it lists. That turned every mixed watchlist into
+    // "prices 0s ago" with blank rows: one foreign symbol poisoned the query
+    // for all of them. Send only what the venue can answer for; the rest keep
+    // no ticker, which the UI already renders as a dash rather than a lie.
+    let venue_asked: Vec<&String> = asked
+        .iter()
+        .filter(|symbol| {
+            !symbol.is_empty()
+                && symbol.len() <= 20
+                && symbol
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric())
+        })
+        .collect();
+    let filter = !venue_asked.is_empty() && venue_asked.len() <= MAX_FILTERED_FETCH;
     let mut request = reqwest::Client::new()
         .get(format!("{base_url}/api/v3/ticker/24hr"))
         .timeout(FETCH_TIMEOUT);
@@ -251,7 +268,7 @@ async fn fetch_tickers(
         // The venue's `symbols` parameter is a JSON array, verbatim.
         request = request.query(&[(
             "symbols",
-            serde_json::to_string(asked).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&venue_asked).unwrap_or_else(|_| "[]".to_string()),
         )]);
     }
 

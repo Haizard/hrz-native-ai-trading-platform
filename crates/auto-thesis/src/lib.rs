@@ -1,19 +1,23 @@
 //! Deterministic thesis generation for watched symbols.
 //!
 //! No LLM is involved. The Core Analytics scanner proposes a setup from
-//! completed candles, the thesis stays **pending** until price reaches the
-//! entry, and a pure price check settles it as triggered, invalidated, hit or
-//! expired. The gateway owns persistence and scheduling; this crate owns the
-//! arithmetic and the lifecycle rules.
+//! completed candles, optional settled observations qualify its top-down
+//! context, the thesis stays **pending** until price reaches the entry, and a
+//! pure price check settles it as triggered, invalidated, hit or expired. The
+//! gateway owns persistence and scheduling; this crate owns the arithmetic
+//! and the lifecycle rules.
 
 use analytics_core::events::{detect_events, EventConfig};
 use analytics_core::multiscale::MultiTimeframeObservation;
-use analytics_core::opportunity_scanner::{scan_instrument, InstrumentProfile};
 use analytics_core::opportunity_scanner::InstrumentRegistry;
-use analytics_core::specialized_strategies::{
-    boom_crash, candle_range_theory, msnr, SpecializedStrategy,
-};
+use analytics_core::opportunity_scanner::{scan_instrument, InstrumentProfile};
+use analytics_core::specialized_strategies::{analyze_specialized_ladder, strategy_for_symbol};
 use analytics_core::types::{Candle, Timeframe};
+use analytics_core::{
+    analyze_hierarchy, analyze_top_down_families, analyze_top_down_specialists,
+    consolidate_market_conclusion, empirical_calibration_by_timeframe, jump_process_by_timeframe,
+    SpecialistAnalysisConfig, SpecialistFrameInput, TimeframeCalibrationObservation,
+};
 use market_data::concepts::concept_evidence_lines;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +73,10 @@ impl AutoSetup {
     /// Whether the setup is still usable.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        matches!(self.status, AutoSetupStatus::Pending | AutoSetupStatus::Triggered)
+        matches!(
+            self.status,
+            AutoSetupStatus::Pending | AutoSetupStatus::Triggered
+        )
     }
 
     /// Advance the setup from a price observation.
@@ -160,8 +167,20 @@ pub fn generate_setup(
     observed_at_ns: i64,
     config: &AutoThesisConfig,
 ) -> Option<AutoSetup> {
-    let ladder: Vec<Timeframe> = series.iter().map(|(timeframe, _)| *timeframe).collect();
-    if ladder.is_empty() {
+    generate_setup_with_calibration(symbol, series, observed_at_ns, config, &[])
+}
+
+/// Generate a setup and qualify its top-down summary with comparable,
+/// timeframe-local settled predictions when they are available.
+#[must_use]
+pub fn generate_setup_with_calibration(
+    symbol: &str,
+    series: &[(Timeframe, Vec<Candle>)],
+    observed_at_ns: i64,
+    config: &AutoThesisConfig,
+    calibration_observations: &[TimeframeCalibrationObservation],
+) -> Option<AutoSetup> {
+    if series.is_empty() {
         return None;
     }
     let observation = MultiTimeframeObservation::from_series(
@@ -172,20 +191,44 @@ pub fn generate_setup(
         2,
     )
     .ok()?;
+    let ladder: Vec<Timeframe> = observation
+        .frames
+        .iter()
+        .map(|frame| frame.timeframe)
+        .collect();
     let registry = InstrumentRegistry::new();
     let profile = registry
         .get(symbol)
         .map(|entry| entry.profile.clone())
         .unwrap_or_else(|| InstrumentProfile::new(symbol, ladder.clone()));
-    let verdict = scan_instrument(
-        &profile,
-        &observation,
-        "statistical",
-    );
+    let verdict = scan_instrument(&profile, &observation, "statistical");
     if verdict.ranking_score < config.min_score {
         return None;
     }
     let setup = verdict.setup?;
+    let indicator_inputs: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| (frame.timeframe, frame.candles.clone(), None))
+        .collect();
+    let indicator_heatmap = analytics_core::indicator_heatmap::calculate(
+        symbol,
+        observation.frames[0].timeframe,
+        &indicator_inputs,
+    );
+    let indicator_concepts = analyze_top_down_families(&indicator_heatmap);
+    let specialist_inputs: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| SpecialistFrameInput {
+            timeframe: frame.timeframe,
+            candles: &frame.candles,
+            trades: None,
+            trade_error: Some("auto-thesis receives candle-only inputs"),
+        })
+        .collect();
+    let specialist_report =
+        analyze_top_down_specialists(&specialist_inputs, SpecialistAnalysisConfig::default());
 
     // Concept Registry detections ride the deterministic setup as evidence as
     // well. They are facts about the same bars, formatted by the same helper
@@ -194,33 +237,147 @@ pub fn generate_setup(
     // override the scanner's geometry or turn a pending setup into an entry.
     let mut evidence = verdict.reasons;
     evidence.extend(concept_evidence(symbol, series));
-    if let Some(finest) = series.last().map(|(_, candles)| candles.as_slice()) {
-        let specialized = if symbol.to_ascii_uppercase().contains("BOOM")
-            || symbol.to_ascii_uppercase().contains("CRASH")
-        {
-            boom_crash(finest, setup.timeframe)
-                .map(|setup| (SpecializedStrategy::BoomCrash, setup.reasons))
-        } else if symbol.to_ascii_uppercase().contains("VOLATILITY70")
-            || symbol.to_ascii_uppercase().contains("VOLAT")
-        {
-            msnr(finest)
-                .map(|setup| (SpecializedStrategy::Msnr, setup.reasons))
-        } else if symbol.to_ascii_uppercase().contains("XAU")
-            || symbol.to_ascii_uppercase().contains("GOLD")
-        {
-            candle_range_theory(finest)
-                .map(|setup| (SpecializedStrategy::CandleRangeTheory, setup.reasons))
-        } else {
-            None
-        };
-        if let Some((strategy, reasons)) = specialized {
-            evidence.push(format!("specialized strategy: {}", strategy.id()));
-            evidence.extend(reasons);
+    evidence.push(format!(
+        "top-down indicator-family analysis: {}",
+        indicator_concepts.summary
+    ));
+    for family in &indicator_concepts.families {
+        evidence.push(format!(
+            "{} indicator family: context timeframe {:?}, direction {:?}, status {:?}, conflicts {:?}",
+            family.name,
+            family.context_timeframe,
+            family.direction,
+            family.status,
+            family.conflicting_timeframes
+        ));
+    }
+    evidence.push(format!(
+        "top-down specialist analysis: {}",
+        specialist_report.summary
+    ));
+    for frame in &specialist_report.zones {
+        evidence.push(format!(
+            "{} zone context: higher timeframe {:?}, {} overlapping bands",
+            frame.timeframe, frame.context_timeframe, frame.zones_overlapping_context
+        ));
+    }
+    for (name, status, direction, context, conflicts) in [
+        (
+            "patterns",
+            specialist_report.patterns.status,
+            specialist_report.patterns.direction,
+            specialist_report.patterns.context_timeframe,
+            specialist_report.patterns.conflicting_timeframes.as_slice(),
+        ),
+        (
+            "liquidity",
+            specialist_report.liquidity.status,
+            specialist_report.liquidity.direction,
+            specialist_report.liquidity.context_timeframe,
+            specialist_report
+                .liquidity
+                .conflicting_timeframes
+                .as_slice(),
+        ),
+        (
+            "order flow",
+            specialist_report.order_flow.status,
+            specialist_report.order_flow.direction,
+            specialist_report.order_flow.context_timeframe,
+            specialist_report
+                .order_flow
+                .conflicting_timeframes
+                .as_slice(),
+        ),
+    ] {
+        evidence.push(format!(
+            "top-down {name}: context timeframe {context:?}, direction {direction:?}, status {status:?}, conflicts {conflicts:?}"
+        ));
+    }
+    let specialized_strategy = strategy_for_symbol(symbol);
+    let specialized_report =
+        specialized_strategy.map(|strategy| analyze_specialized_ladder(&observation, strategy));
+    if let Some(report) = &specialized_report {
+        evidence.push(format!(
+            "specialized strategy: {} (top-down status: {:?})",
+            report.strategy.id(),
+            report.status
+        ));
+        for frame in &report.frames {
+            if let Some(specialized_setup) = &frame.setup {
+                evidence.push(format!(
+                    "{}: {} candidate, direction bias {:.2}, entry {:.6}..{:.6}, invalidation {:.6}",
+                    frame.timeframe,
+                    report.strategy.id(),
+                    specialized_setup.direction_bias,
+                    specialized_setup.entry_low,
+                    specialized_setup.entry_high,
+                    specialized_setup.invalidation
+                ));
+                evidence.extend(
+                    specialized_setup
+                        .reasons
+                        .iter()
+                        .map(|reason| format!("{}: {reason}", frame.timeframe)),
+                );
+            }
         }
+        if report.higher_timeframe_conflict {
+            evidence.push(
+                "specialized candidates conflict across timeframes; treat as context, not confirmation"
+                    .into(),
+            );
+        }
+    }
+    let hierarchy = analyze_hierarchy(&observation, "statistical", "1.0")?;
+    let structure_hierarchy = analyze_hierarchy(&observation, "structure", "1.0");
+    let jump_reports = jump_process_by_timeframe(&observation, 0.002, 0.95)?;
+    let calibration = if calibration_observations.is_empty() {
+        None
+    } else {
+        hierarchy.conditioned_lower.as_ref().and_then(|lower| {
+            let frame_observations: Vec<_> = calibration_observations
+                .iter()
+                .copied()
+                .filter(|item| item.timeframe == lower.timeframe)
+                .collect();
+            empirical_calibration_by_timeframe(
+                &frame_observations,
+                &[lower.timeframe],
+                lower.evidence_strength,
+                10,
+            )
+        })
+    };
+    let conclusion = consolidate_market_conclusion(
+        &hierarchy,
+        structure_hierarchy.as_ref(),
+        Some(setup.direction),
+        Some(&indicator_concepts),
+        specialized_report.as_ref(),
+        &jump_reports,
+        calibration.as_ref(),
+        Some(&specialist_report),
+    );
+    evidence.push(format!(
+        "consolidated market conclusion: {}",
+        conclusion.summary
+    ));
+    if let Some(structure) = &structure_hierarchy {
+        evidence.push(format!(
+            "top-down structural context: {:?}",
+            structure
+                .conditioned_lower
+                .as_ref()
+                .map(|analysis| analysis.direction)
+        ));
     }
 
     let expires = observed_at_ns.saturating_add(
-        config.wait_minutes.clamp(1, 1440).saturating_mul(60_000_000_000),
+        config
+            .wait_minutes
+            .clamp(1, 1440)
+            .saturating_mul(60_000_000_000),
     );
     Some(AutoSetup {
         symbol: symbol.to_string(),
@@ -272,31 +429,139 @@ mod tests {
         let count = |tf: Timeframe| ((decision / tf.nanos()) as usize).max(2);
         vec![
             (Timeframe::H1, candles(Timeframe::H1, count(Timeframe::H1))),
-            (Timeframe::M15, candles(Timeframe::M15, count(Timeframe::M15))),
+            (
+                Timeframe::M15,
+                candles(Timeframe::M15, count(Timeframe::M15)),
+            ),
             (Timeframe::M5, candles(Timeframe::M5, count(Timeframe::M5))),
         ]
     }
 
     #[test]
     fn a_pending_setup_waits_for_the_entry() {
-        let mut setup = generate_setup("BTCUSDT", &series(), 30 * 60 * 60_000_000_000, &AutoThesisConfig::default()).unwrap();
+        let mut setup = generate_setup(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+        )
+        .unwrap();
         assert_eq!(setup.status, AutoSetupStatus::Pending);
+        assert!(setup.evidence.iter().any(|line| {
+            line.contains("consolidated market conclusion")
+                && line.contains("Historical calibration was not provided")
+        }));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("top-down indicator-family analysis")));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("top-down specialist analysis")));
+        assert!(setup
+            .evidence
+            .iter()
+            .any(|line| line.contains("order flow") && line.contains("InsufficientData")));
         assert!(setup.expires_at_ns > setup.generated_at_ns);
-        setup.observe_price((setup.stop_high + setup.entry_low) / 2.0, setup.generated_at_ns + 1);
+        setup.observe_price(
+            (setup.stop_high + setup.entry_low) / 2.0,
+            setup.generated_at_ns + 1,
+        );
         assert_eq!(setup.status, AutoSetupStatus::Pending);
-        setup.observe_price((setup.entry_low + setup.entry_high) / 2.0, setup.generated_at_ns + 2);
+        setup.observe_price(
+            (setup.entry_low + setup.entry_high) / 2.0,
+            setup.generated_at_ns + 2,
+        );
         assert_eq!(setup.status, AutoSetupStatus::Triggered);
     }
 
     #[test]
     fn a_stop_hit_invalidates_and_expiry_closes_a_pending_setup() {
-        let mut setup = generate_setup("BTCUSDT", &series(), 30 * 60 * 60_000_000_000, &AutoThesisConfig::default()).unwrap();
+        let mut setup = generate_setup(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+        )
+        .unwrap();
         setup.observe_price(setup.stop_low - 0.01, setup.generated_at_ns + 1);
         assert_eq!(setup.status, AutoSetupStatus::Invalidated);
 
-        let mut other = generate_setup("BTCUSDT", &series(), 30 * 60 * 60_000_000_000, &AutoThesisConfig::default()).unwrap();
-        other.observe_price((other.stop_high + other.entry_low) / 2.0, other.expires_at_ns + 1);
+        let mut other = generate_setup(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+        )
+        .unwrap();
+        other.observe_price(
+            (other.stop_high + other.entry_low) / 2.0,
+            other.expires_at_ns + 1,
+        );
         assert_eq!(other.status, AutoSetupStatus::Expired);
+    }
+
+    #[test]
+    fn comparable_settled_history_qualifies_thesis_without_changing_setup_geometry() {
+        let baseline = generate_setup(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+        )
+        .unwrap();
+        let observations = (0..20)
+            .map(|index| TimeframeCalibrationObservation {
+                timeframe: Timeframe::M5,
+                score: 0.7,
+                outcome: index < 14,
+            })
+            .collect::<Vec<_>>();
+
+        let calibrated = generate_setup_with_calibration(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+            &observations,
+        )
+        .unwrap();
+
+        assert_eq!(calibrated.direction, baseline.direction);
+        assert_eq!(calibrated.entry_low, baseline.entry_low);
+        assert_eq!(calibrated.entry_high, baseline.entry_high);
+        assert_eq!(calibrated.stop_low, baseline.stop_low);
+        assert_eq!(calibrated.target_low, baseline.target_low);
+        assert!(calibrated.evidence.iter().any(|line| {
+            line.contains("consolidated market conclusion")
+                && line.contains("Historical calibration is available")
+        }));
+    }
+
+    #[test]
+    fn thesis_never_pools_calibration_from_a_different_timeframe() {
+        let observations = (0..20)
+            .map(|index| TimeframeCalibrationObservation {
+                timeframe: Timeframe::H1,
+                score: 0.7,
+                outcome: index < 14,
+            })
+            .collect::<Vec<_>>();
+
+        let setup = generate_setup_with_calibration(
+            "BTCUSDT",
+            &series(),
+            30 * 60 * 60_000_000_000,
+            &AutoThesisConfig::default(),
+            &observations,
+        )
+        .unwrap();
+
+        assert!(setup.evidence.iter().any(|line| {
+            line.contains("consolidated market conclusion")
+                && line.contains("insufficient per-timeframe samples")
+        }));
     }
 
     #[test]
@@ -346,7 +611,10 @@ mod tests {
     #[test]
     fn missing_or_weak_candidates_are_not_invented() {
         assert!(generate_setup("BTCUSDT", &[], 0, &AutoThesisConfig::default()).is_none());
-        let strict = AutoThesisConfig { min_score: 2.0, ..AutoThesisConfig::default() };
+        let strict = AutoThesisConfig {
+            min_score: 2.0,
+            ..AutoThesisConfig::default()
+        };
         assert!(generate_setup("BTCUSDT", &series(), 80 * 60_000_000_000, &strict).is_none());
     }
 }
