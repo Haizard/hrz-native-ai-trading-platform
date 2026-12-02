@@ -590,6 +590,8 @@ struct Inner {
     feed: FeedMode,
     /// External candle providers used by namespaced chart and bot feeds.
     external_windows: Mutex<Option<market_data::WindowService>>,
+    /// Shared external provider connections for live trades, quotes and books.
+    external_streams: Mutex<Option<market_data::ExternalStreamManager>>,
     /// Bounds concurrent REST polling across all external provider symbols.
     external_feed_slots: Arc<tokio::sync::Semaphore>,
     /// Source selected for retained Pine-Lite flow and depth history.
@@ -689,6 +691,7 @@ impl BotSupervisor {
                 running: Mutex::new(HashMap::new()),
                 feed,
                 external_windows: Mutex::new(None),
+                external_streams: Mutex::new(None),
                 external_feed_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 history_source,
                 feeds: Mutex::new(HashMap::new()),
@@ -756,6 +759,47 @@ impl BotSupervisor {
             Ok(mut configured) => *configured = Some(windows),
             Err(_) => warn!("could not configure external candle feeds: supervisor lock poisoned"),
         }
+    }
+
+    /// Configure shared live stream workers for optional external providers.
+    pub fn configure_external_streams(
+        &self,
+        alpaca: Option<market_data::external_candles::AlpacaClient>,
+        oanda: Option<market_data::external_candles::OandaClient>,
+    ) {
+        let streams =
+            market_data::ExternalStreamManager::new(alpaca, oanda, Arc::clone(&self.inner.bus));
+        match self.inner.external_streams.lock() {
+            Ok(mut configured) => *configured = Some(streams),
+            Err(_) => warn!("external stream configuration lock is poisoned"),
+        }
+    }
+
+    /// Whether a provider stream worker is configured for a namespaced symbol.
+    #[must_use]
+    pub fn external_stream_available(&self, symbol: &str) -> bool {
+        self.inner
+            .external_streams
+            .lock()
+            .ok()
+            .and_then(|configured| configured.as_ref().map(|streams| streams.supports(symbol)))
+            .unwrap_or(false)
+    }
+
+    /// Acquire a live-provider subscription for the lifetime of a WebSocket.
+    pub fn subscribe_external_stream(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<market_data::ExternalStreamSubscription>, market_data::MarketDataError> {
+        let configured = self.inner.external_streams.lock().map_err(|_| {
+            market_data::MarketDataError::Transport(
+                "external stream configuration lock is poisoned".to_string(),
+            )
+        })?;
+        configured
+            .as_ref()
+            .map(|streams| streams.subscribe(symbol))
+            .transpose()
     }
 
     /// How many bots are running.
@@ -978,6 +1022,13 @@ impl BotSupervisor {
         } else {
             None
         };
+        if symbol.starts_with("ALPACA:") && symbol.contains('/') {
+            warn!(
+                symbol,
+                "Alpaca crypto live data is available, but this candle poller supports stock symbols only"
+            );
+            return;
+        }
         if is_external && external_windows.is_none() {
             warn!(
                 symbol,
@@ -1220,6 +1271,24 @@ impl BotSupervisor {
     #[must_use]
     pub fn subscribe_orderbook(&self, symbol: &str) -> broadcast::Receiver<OrderBookSnapshot> {
         self.inner.bus.bus(symbol).subscribe_orderbook()
+    }
+
+    /// Subscribe to provider-reported external trade prints.
+    #[must_use]
+    pub fn subscribe_provider_ticks(
+        &self,
+        symbol: &str,
+    ) -> broadcast::Receiver<analytics_core::types::ProviderTick> {
+        self.inner.bus.bus(symbol).subscribe_provider_ticks()
+    }
+
+    /// Subscribe to external provider quote levels.
+    #[must_use]
+    pub fn subscribe_provider_quotes(
+        &self,
+        symbol: &str,
+    ) -> broadcast::Receiver<analytics_core::types::ProviderQuoteSnapshot> {
+        self.inner.bus.bus(symbol).subscribe_provider_quotes()
     }
 
     /// Publish an order-book snapshot into the bus.
@@ -2370,24 +2439,20 @@ mod tests {
             buy_volume: 0.0,
             sell_volume: 0.0,
         };
-        assert!(
-            latest_closed_external_candle(
-                "OANDA:EUR_USD",
-                std::slice::from_ref(&candle),
-                timeframe,
-                timeframe.nanos() / 2,
-            )
-            .is_some()
-        );
-        assert!(
-            latest_closed_external_candle(
-                "ALPACA:AAPL",
-                &[candle],
-                timeframe,
-                timeframe.nanos() / 2,
-            )
-            .is_none()
-        );
+        assert!(latest_closed_external_candle(
+            "OANDA:EUR_USD",
+            std::slice::from_ref(&candle),
+            timeframe,
+            timeframe.nanos() / 2,
+        )
+        .is_some());
+        assert!(latest_closed_external_candle(
+            "ALPACA:AAPL",
+            &[candle],
+            timeframe,
+            timeframe.nanos() / 2,
+        )
+        .is_none());
     }
 
     #[test]

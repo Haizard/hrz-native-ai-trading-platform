@@ -4,6 +4,8 @@
 //! |---|---|---|
 //! | `/ws/market/{symbol}/{timeframe}` | the supervisor's market bus | none -- market data is public |
 //! | `/ws/orderbook/{symbol}` | the supervisor's market bus (depth is maintained in `market-data`) | none -- market data is public |
+//! | `/ws/ticks/{symbol}` | external provider trade prints, side optional | none -- market data is public |
+//! | `/ws/quotes/{symbol}` | external provider quote levels with source-specific semantics | none -- market data is public |
 //! | `/ws/agent/{session_id}` | the Phase 5 agent | token in the query string |
 //! | `/ws/bots/{bot_id}` | the supervisor's event broadcast | token in the query string |
 //!
@@ -45,6 +47,14 @@ use std::sync::Arc;
 fn is_deriv_symbol(symbol: &str) -> bool {
     symbol.starts_with("DERIV:") || symbol.starts_with("DERIV-FX:")
 }
+
+fn external_candle_status(symbol: &str) -> &'static str {
+    if symbol.starts_with("ALPACA:") && symbol.contains('/') {
+        "Alpaca crypto candle polling is not supported"
+    } else {
+        "candle polling may still be available"
+    }
+}
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -61,11 +71,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use analytics_core::types::{Candle, OrderBookSnapshot};
+use analytics_core::types::{Candle, OrderBookSnapshot, ProviderQuoteSnapshot, ProviderTick};
 
 use crate::auth::UserContext;
 use crate::billing::{enforce_usage, UsageMetric, CREDIT_AUTHOR_TURN, CREDIT_CHART_ANALYSIS};
-use crate::bots::BotEvent;
+use crate::bots::{BotEvent, BotSupervisor};
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -271,7 +281,12 @@ pub async fn market(
     let external_symbol = symbol.starts_with("ALPACA:") || symbol.starts_with("OANDA:");
     let independent_feed =
         external_symbol || market_data::deriv::code_for_namespaced(&symbol).is_some();
-    let feed_notice = if external_symbol && !state.windows.supports_external_symbol(&symbol) {
+    let feed_notice = if symbol.starts_with("ALPACA:") && symbol.contains('/') {
+        Some(
+            "Alpaca crypto candles are not polled by this integration; live crypto trades, quotes, and order-book updates are available on their provider WebSocket channels"
+                .to_string(),
+        )
+    } else if external_symbol && !state.windows.supports_external_symbol(&symbol) {
         Some(format!(
             "no candle client is configured for {symbol}; configure the provider credentials to receive closed-candle updates"
         ))
@@ -416,11 +431,219 @@ pub async fn orderbook(
     if !is_deriv_symbol(&symbol) {
         state.bots.ensure_feed_for(&symbol);
     }
+    let stream_subscription = if state.bots.external_stream_available(&symbol) {
+        state
+            .bots
+            .subscribe_external_stream(&symbol)
+            .unwrap_or_else(|error| {
+                warn!(%symbol, %error, "external order-book stream subscription failed");
+                None
+            })
+    } else {
+        None
+    };
     let books = state.bots.subscribe_orderbook(&symbol);
 
     let channel = format!("/ws/orderbook/{symbol}");
     let metrics = Arc::clone(&state.metrics);
-    upgrade.on_upgrade(move |socket| orderbook_loop(socket, books, channel, symbol, metrics))
+    let supervisor = state.bots.clone();
+    upgrade.on_upgrade(move |socket| {
+        orderbook_loop(
+            socket,
+            books,
+            channel,
+            symbol,
+            metrics,
+            supervisor,
+            stream_subscription,
+        )
+    })
+}
+
+/// `/ws/ticks/{symbol}` streams provider-reported trades without inferring an
+/// aggressor side when the provider does not supply one.
+pub async fn provider_ticks(
+    State(state): State<AppState>,
+    Path(symbol): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let symbol = symbol.to_uppercase();
+    let ticks: broadcast::Receiver<ProviderTick> = state.bots.subscribe_provider_ticks(&symbol);
+    state.bots.ensure_feed_for(&symbol);
+    let channel = format!("/ws/ticks/{symbol}");
+    let metrics = Arc::clone(&state.metrics);
+    let feed_notice = if symbol.starts_with("OANDA:") {
+        Some("OANDA supplies streaming prices, not individual executed-trade prints".to_string())
+    } else if !state.bots.external_stream_available(&symbol) {
+        Some(format!(
+            "no external live trade stream is configured for {symbol}; {}",
+            external_candle_status(&symbol)
+        ))
+    } else {
+        None
+    };
+    let (stream_subscription, feed_notice) = if symbol.starts_with("OANDA:") {
+        (None, feed_notice)
+    } else {
+        if state.bots.external_stream_available(&symbol) {
+            match state.bots.subscribe_external_stream(&symbol) {
+                Ok(subscription) => (subscription, feed_notice),
+                Err(error) => {
+                    warn!(%symbol, %error, "external trade stream subscription failed");
+                    (
+                        None,
+                        Some(format!(
+                            "could not subscribe to the live trade stream for {symbol}: {error}"
+                        )),
+                    )
+                }
+            }
+        } else {
+            (None, feed_notice)
+        }
+    };
+    let supervisor = state.bots.clone();
+    upgrade.on_upgrade(move |socket| {
+        provider_data_loop(
+            socket,
+            ticks,
+            channel,
+            symbol,
+            metrics,
+            "ticks",
+            feed_notice,
+            supervisor,
+            stream_subscription,
+        )
+    })
+}
+
+/// `/ws/quotes/{symbol}` streams best quotes or broker liquidity ladders.
+pub async fn provider_quotes(
+    State(state): State<AppState>,
+    Path(symbol): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let symbol = symbol.to_uppercase();
+    let quotes: broadcast::Receiver<ProviderQuoteSnapshot> =
+        state.bots.subscribe_provider_quotes(&symbol);
+    state.bots.ensure_feed_for(&symbol);
+    let channel = format!("/ws/quotes/{symbol}");
+    let metrics = Arc::clone(&state.metrics);
+    let feed_notice = if !state.bots.external_stream_available(&symbol) {
+        Some(format!(
+            "no external live quote stream is configured for {symbol}; {}",
+            external_candle_status(&symbol)
+        ))
+    } else {
+        None
+    };
+    let (stream_subscription, feed_notice) = if state.bots.external_stream_available(&symbol) {
+        match state.bots.subscribe_external_stream(&symbol) {
+            Ok(subscription) => (subscription, feed_notice),
+            Err(error) => {
+                warn!(%symbol, %error, "external quote stream subscription failed");
+                (
+                    None,
+                    Some(format!(
+                        "could not subscribe to the live quote stream for {symbol}: {error}"
+                    )),
+                )
+            }
+        }
+    } else {
+        (None, feed_notice)
+    };
+    let supervisor = state.bots.clone();
+    upgrade.on_upgrade(move |socket| {
+        provider_data_loop(
+            socket,
+            quotes,
+            channel,
+            symbol,
+            metrics,
+            "quotes",
+            feed_notice,
+            supervisor,
+            stream_subscription,
+        )
+    })
+}
+
+async fn provider_data_loop<T>(
+    socket: WebSocket,
+    mut receiver: broadcast::Receiver<T>,
+    channel: String,
+    symbol: String,
+    metrics: Arc<Registry>,
+    kind: &'static str,
+    feed_notice: Option<String>,
+    supervisor: Arc<BotSupervisor>,
+    _stream_subscription: Option<market_data::ExternalStreamSubscription>,
+) where
+    T: Serialize + Clone,
+{
+    let (mut sink, mut stream) = socket.split();
+    let connection = Connection::open(metrics, kind);
+    let hello = Frame::Subscribed {
+        channel: &channel,
+        detail: serde_json::json!({ "symbol": symbol }),
+    };
+    if send_text(&mut sink, &hello).await.is_err() {
+        connection.closed(&channel, "hello send failed");
+        return;
+    }
+    if let Some(message) = feed_notice {
+        if send_text(&mut sink, &Frame::Notice { message })
+            .await
+            .is_err()
+        {
+            connection.closed(&channel, "notice send failed");
+            return;
+        }
+    }
+
+    let mut touch_feed = tokio::time::interval(Duration::from_secs(60));
+    let reason = loop {
+        tokio::select! {
+            _ = touch_feed.tick() => supervisor.touch_feed(&symbol),
+            received = receiver.recv() => match received {
+                Ok(update) => {
+                    let payload = match serde_json::to_value(update) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            warn!(%channel, %error, "provider market-data frame could not be serialized");
+                            continue;
+                        }
+                    };
+                    if send_binary(&mut sink, &Frame::Data { payload }).await.is_err() {
+                        break "send failed";
+                    }
+                }
+                Err(RecvError::Lagged(dropped)) => {
+                    connection.missed(dropped);
+                    if send_binary(&mut sink, &Frame::Lagged { dropped }).await.is_err() {
+                        break "lag notice send failed";
+                    }
+                }
+                Err(RecvError::Closed) => break "market-data bus closed",
+            },
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Close(_))) | None => break "client closed",
+                Some(Ok(Message::Ping(payload))) => {
+                    if sink.send(Message::Pong(payload)).await.is_err() {
+                        break "pong send failed";
+                    }
+                }
+                Some(Err(error)) => {
+                    warn!(%channel, %error, "provider WebSocket client failed");
+                    break "socket error";
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    connection.closed(&channel, reason);
 }
 
 async fn orderbook_loop(
@@ -429,6 +652,8 @@ async fn orderbook_loop(
     channel: String,
     symbol: String,
     metrics: Arc<Registry>,
+    supervisor: Arc<BotSupervisor>,
+    _stream_subscription: Option<market_data::ExternalStreamSubscription>,
 ) {
     let (mut sink, mut stream) = socket.split();
     let connection = Connection::open(metrics, "orderbook");
@@ -464,8 +689,10 @@ async fn orderbook_loop(
     }
     debug!(%symbol, "order book live");
 
+    let mut touch_feed = tokio::time::interval(Duration::from_secs(60));
     let reason = loop {
         tokio::select! {
+            _ = touch_feed.tick() => supervisor.touch_feed(&symbol),
             received = books.recv() => match received {
                 Ok(snapshot) => {
                     if send_book(&mut sink, &snapshot).await.is_err() {
@@ -1307,6 +1534,18 @@ fn note_upgrade_failure(channel: &str, error: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpaca_crypto_live_only_status_does_not_claim_candle_polling() {
+        assert_eq!(
+            external_candle_status("ALPACA:BTC/USD"),
+            "Alpaca crypto candle polling is not supported"
+        );
+        assert_eq!(
+            external_candle_status("ALPACA:AAPL"),
+            "candle polling may still be available"
+        );
+    }
 
     #[test]
     fn a_frame_carries_its_type_so_a_client_can_branch_on_it() {

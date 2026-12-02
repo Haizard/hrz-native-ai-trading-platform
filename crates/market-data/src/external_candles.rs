@@ -3,7 +3,8 @@
 //! Alpaca is pinned to its free IEX feed. OANDA uses its free practice API.
 //! Neither provider supplies aggressor-side volume, so candle volume is only
 //! direction-attributed for compatibility; it must not be read as measured
-//! delta or tick-level order flow.
+//! delta or tick-level order flow. Alpaca crypto pairs are live-stream-only in
+//! this adapter; the REST candle client supports stock symbols.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -114,6 +115,10 @@ impl AlpacaClient {
             api_secret: api_secret.into(),
             data_url: data_url.into().trim_end_matches('/').to_string(),
         }
+    }
+
+    pub(crate) fn streaming_credentials(&self) -> (String, String) {
+        (self.api_key.clone(), self.api_secret.clone())
     }
 
     /// Fetch IEX candles for `[from_ns, to_ns)`, following Alpaca pagination.
@@ -348,6 +353,16 @@ impl OandaClient {
     pub fn with_account_id(mut self, account_id: impl Into<String>) -> Self {
         self.account_id = Some(account_id.into());
         self
+    }
+
+    pub(crate) fn streaming_config(&self) -> Option<(String, String, String)> {
+        self.account_id.as_ref().map(|account_id| {
+            let stream_url = self
+                .rest_url
+                .replace("api-fxpractice.", "stream-fxpractice.")
+                .replace("api-fxtrade.", "stream-fxtrade.");
+            (stream_url, self.token.clone(), account_id.clone())
+        })
     }
 
     /// Fetch completed mid-price candles for `[from_ns, to_ns)`.
@@ -727,20 +742,18 @@ mod tests {
         .unwrap();
         assert_eq!(candle.buy_volume, 20.0);
         assert_eq!(candle.sell_volume, 0.0);
-        assert!(
-            candle_from_ohlcv(
-                "AAPL",
-                Timeframe::M1,
-                1_700_000_000_000_000_000,
-                100.0,
-                98.0,
-                99.0,
-                101.0,
-                20.0,
-                "test provider",
-            )
-            .is_err()
-        );
+        assert!(candle_from_ohlcv(
+            "AAPL",
+            Timeframe::M1,
+            1_700_000_000_000_000_000,
+            100.0,
+            98.0,
+            99.0,
+            101.0,
+            20.0,
+            "test provider",
+        )
+        .is_err());
     }
 
     #[test]
@@ -827,10 +840,8 @@ mod tests {
 
         assert_eq!(symbols, vec!["OANDA:EUR_USD"]);
         assert!(requests[0].contains("/accounts/101-001-123/instruments"));
-        assert!(
-            requests[0]
-                .to_ascii_lowercase()
-                .contains("authorization: bearer test-token")
-        );
+        assert!(requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-token"));
     }
 }

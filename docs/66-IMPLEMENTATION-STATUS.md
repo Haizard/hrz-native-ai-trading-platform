@@ -29,9 +29,10 @@ reader can distinguish working code from research intent.
 | HTTP and shell | `api-gateway/src/multiscale_routes.rs`, `analytics_routes.rs`, `kronos_routes.rs`, `frontend/app/app.js` | `GET /scan/multiscale`, `/analytics/*`, `GET /kronos/forecast`, **Core scan** button, chart overlays |
 | Public Deribit options context | `market-data/src/deribit_options.rs`, `api-gateway/src/market_data.rs` | BTC/ETH option chains in `analyze_market_conclusion`; open interest is delayed eight hours and dealer fields remain proxies |
 | Cross-instrument information network | `analytics-core/src/complexity_methods.rs`, `api-gateway/src/market_network_routes.rs` | `GET /market-network?symbols=BTCUSDT,ETHUSDT&timeframe=1h`; transfer-entropy edges require exact candle alignment and are lagged dependence, not causal evidence |
-| Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<symbol>` using the free IEX feed; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
+| Deterministic lagged causal-candidate screen | `analytics-core/src/causal_discovery.rs`, `api-gateway/src/market_network_routes.rs` | `GET /causal-network`; bounded Fisher-z conditional-independence tests over aligned returns produce lagged candidate edges, without training or fitted parameters; observational edges are not causal proof |
+| Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<stock-symbol>` using the free IEX feed; crypto pairs are live-stream-only in this integration; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
 | Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN` and optionally `OANDA_ACCOUNT_ID` for instrument discovery; quote counts are not treated as traded volume |
-| External near-real-time candle updates | `api-gateway/src/bots.rs`, `market-data/src/window.rs`, `api-gateway/src/ws.rs` | Namespaced Alpaca/OANDA symbols use bounded REST polling (30s–10m by timeframe) and publish closed bars to chart/bot buses; initial observations are not replayed; no tick or order-book data is synthesized |
+| External live market data | `market-data/src/external_streams.rs`, `market-data/src/bus.rs`, `api-gateway/src/ws.rs` | Alpaca stock IEX trades/BBO quotes and Alpaca crypto trades/quotes/order-book stream are available on `/ws/ticks`, `/ws/quotes`, and `/ws/orderbook`; active WebSocket subscriptions are reference-counted and released on disconnect. OANDA streams broker pricing/liquidity levels to `/ws/quotes` (up to 4 updates/s), not individual trades or a consolidated FX book. Closed candles remain bounded REST polls (30s–10m); no missing data is synthesized |
 | Multi-provider historical scan universe | `api-gateway/src/scan_routes.rs`, `market-data/src/scanner.rs`, `market-data/src/external_candles.rs` | `/scan` combines active Binance listings, Alpaca tradable equities, account-scoped OANDA currency instruments, and optional `MARKET_SCAN_SYMBOLS`; listing/fetch failures are reported |
 
 ## Existing statistical models
@@ -49,7 +50,9 @@ reader can distinguish working code from research intent.
 
 These are not all wired into `analyze_market_conclusion`. Current new
 non-learning metrics are surfaced by `research_lab.frame_reports`; cross-scale
-transfer entropy is in `research_lab.cross_scale_dependencies`. Existing
+transfer entropy is in `research_lab.cross_scale_dependencies`. The causal
+candidate endpoint is separate from the conclusion pipeline and reports
+conditional dependence only. Existing
 HHSMM duration summaries exclude the right-censored current regime run and
 report a conditional duration hazard.
 
@@ -80,9 +83,27 @@ learned mixture-of-experts gate, or GNN. Existing pretrained Kronos inference
 and existing market-data fitting (MS-AR and the separately callable
 Baum-Welch HMM tool) remain because the user explicitly chose to keep existing
 fitting. No new parameter fitting is used for Hawkes-style diagnostics,
-particle estimates, tail estimates, or conformal intervals. Dynamic Bayesian
-network/causal discovery is also not represented by the exploratory
-information-theory metrics.
+particle estimates, tail estimates, or conformal intervals. The lagged
+conditional-independence screen is a deterministic causal-candidate graph, not
+a complete probabilistic DBN: it does not identify unobserved confounders,
+guarantee causal orientation, fit conditional probability tables, or provide
+multiple-testing correction.
+
+## Zero-budget multi-asset data boundary
+
+The current live integrations do not provide institutional-grade streaming
+depth across all nine target markets. Alpaca's stock stream is IEX-scoped and
+provides trades plus best quotes, not consolidated Level 2. Alpaca crypto
+provides a provider-specific order book. OANDA provides broker-specific FX
+prices and liquidity levels, not executed-trade ticks or a consolidated FX
+book. Its pricing stream is capped at four updates per second per instrument.
+Free macro sources such as FRED, Treasury, EIA, and CFTC are useful for
+reference or periodic positioning data, but do not replace live traded
+instrument depth for bonds, commodities, indices, options, or futures.
+
+This is a provider-availability and licensing boundary, not a feature that can
+be closed by synthesizing data. Historical downloads and free developer access
+also do not automatically grant commercial display or redistribution rights.
 
 ## Status of the 18 proposed techniques
 
@@ -104,7 +125,7 @@ information-theory metrics.
 | 14 | EVT | Empirical Hill tail-index summary on absolute returns; not a fitted tail forecast or jump-timing model. |
 | 15 | Conformal prediction | One-step interval from historical rolling-naive residuals; nominal coverage is not guaranteed for dependent or drifting markets. |
 | 16 | GNN | Excluded: learned graph model. Existing transfer-entropy market network is a deterministic graph diagnostic, not a GNN. |
-| 17 | Dynamic Bayesian Networks / causal discovery | Not implemented under the no-new-training scope; the exposed transfer-entropy network is a lagged-dependence screen, not causal discovery. |
+| 17 | Dynamic Bayesian Networks / causal discovery | A bounded, deterministic lagged conditional-independence candidate graph is exposed at `/causal-network`; it uses no training, but is not a complete probabilistic DBN or proof of causality. |
 | 18 | Probabilistic ensembles | Fixed regime-conditioned evidence weighting and separate empirical calibration are available; no calibrated regime-conditioned probability distribution or learned gate is claimed. |
 
 ## Pretrained neural inference (no training step)

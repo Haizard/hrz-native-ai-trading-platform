@@ -37,16 +37,18 @@ pub mod candle_builder;
 pub mod composer;
 pub mod concepts;
 #[cfg(feature = "net")]
+pub mod deribit_options;
+#[cfg(feature = "net")]
 pub mod deriv;
 #[cfg(feature = "net")]
 pub mod deriv_trade;
-#[cfg(feature = "net")]
-pub mod deribit_options;
 pub mod econ;
 pub mod error;
-pub mod external_candles;
 #[cfg(feature = "net")]
 pub mod exchanges;
+pub mod external_candles;
+#[cfg(feature = "net")]
+pub mod external_streams;
 pub mod fred;
 #[cfg(feature = "net")]
 pub mod health;
@@ -63,14 +65,14 @@ pub mod window;
 
 #[cfg(feature = "net")]
 pub use backfill::{BackfillClient, BackfillSource};
+pub use bus::{MarketBusRegistry, MarketEventBus};
+pub use candle_builder::{
+    CandleBuilder, MultiTimeframeCandleBuilder, LIVE_TIMEFRAMES, STANDARD_TIMEFRAMES,
+};
 #[cfg(feature = "net")]
 pub use deribit_options::{
     currency_for_symbol as deribit_currency_for_symbol, DeribitOptionsClient,
     OPEN_INTEREST_DELAY_SECONDS,
-};
-pub use bus::{MarketBusRegistry, MarketEventBus};
-pub use candle_builder::{
-    CandleBuilder, MultiTimeframeCandleBuilder, LIVE_TIMEFRAMES, STANDARD_TIMEFRAMES,
 };
 pub use error::MarketDataError;
 #[cfg(feature = "net")]
@@ -87,6 +89,8 @@ pub use exchanges::collector::{BookBootstrap, Collector, CollectorConfig, Snapsh
 pub use exchanges::wire;
 #[cfg(feature = "net")]
 pub use exchanges::ExchangeCollector;
+#[cfg(feature = "net")]
+pub use external_streams::{ExternalStreamManager, ExternalStreamSubscription};
 #[cfg(feature = "net")]
 pub use health::{
     spawn_health_publisher, CollectorHealth, HealthStatus, TradeGapDetector,

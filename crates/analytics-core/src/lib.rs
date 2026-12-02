@@ -48,6 +48,7 @@
 pub mod absorption;
 pub mod bar_delta;
 pub mod candlesticks;
+pub mod causal_discovery;
 pub mod complexity_methods;
 pub mod concepts;
 pub mod continuous_learning;
@@ -113,6 +114,10 @@ pub mod vwap;
 
 pub use absorption::{detect_absorption, AbsorptionConfig, AbsorptionEvent};
 pub use bar_delta::{bar_delta_stats, bar_delta_stats_window, BarDeltaStats};
+pub use causal_discovery::{
+    discover_lagged_causal_candidates, CausalCandidateEdge, CausalDiscoveryConfig,
+    CausalDiscoveryError, CausalDiscoveryReport,
+};
 pub use complexity_methods::{
     hawkes_from_returns, hawkes_from_trades, market_network, multifractal_exponents,
     recurrence_quantification, rough_volatility, HawkesConfig, HawkesEventConfig,
@@ -252,7 +257,10 @@ pub use top_down_specialists::{
     SpecialistFrameRelation, SpecialistStatus, TopDownSignal, TopDownSpecialistReport,
     ZoneFrameEvidence,
 };
-pub use types::{Candle, FootprintCell, OrderBookLevel, OrderBookSnapshot, Side, Timeframe, Trade};
+pub use types::{
+    Candle, FootprintCell, OrderBookLevel, OrderBookSnapshot, ProviderQuoteKind,
+    ProviderQuoteSnapshot, ProviderTick, Side, Timeframe, Trade,
+};
 pub use validation::{
     classify_regime, compare_disciplines, compare_hierarchies, split_for,
     DisciplineCompetitionEntry, ForwardOutcome, Regime, RegimeReport, SplitCounts, SplitKind,

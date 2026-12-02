@@ -167,6 +167,8 @@ a series is arithmetic, and so is finding where zero falls in it — see
 ```
 /ws/market/{symbol}/{timeframe}   -> live candle + MarketState updates
 /ws/orderbook/{symbol}            -> live order book ladders (not diffs -- see below)
+/ws/ticks/{symbol}                -> provider-reported trades; aggressor side may be unknown
+/ws/quotes/{symbol}               -> provider quotes or broker liquidity ladders
 /ws/agent/{session_id}            -> progress frames, then a thesis (not tokens -- see below)
 /ws/bots/{bot_id}                 -> live bot status/trade events, filtered per bot
 ```
@@ -238,6 +240,19 @@ never sends looks like a broken client; both are worse than an honest failure.
 Depth rides the same connection as trades — the combined stream endpoint is there so one
 socket can carry both — so a DOM has a book whenever anything at all is watching the
 symbol.
+
+External-provider streams keep their market semantics explicit. Alpaca US equities use
+the IEX trade and quote stream; those quotes are best bid/ask, not consolidated Level 2.
+Alpaca crypto publishes its provider order-book stream through `/ws/orderbook`. OANDA
+publishes broker price updates and its available bid/ask liquidity levels through
+`/ws/quotes`; these are broker-specific quotes, not executed trades or a consolidated FX
+order book. The OANDA stream is provider-throttled to at most four price updates per
+second per instrument. Alpaca trade prints whose provider does not identify aggressor
+side are sent with `aggressor_side: null`, never assigned a synthetic side.
+Alpaca crypto pairs are live-stream-only in this integration; the Alpaca candle
+poller supports stock symbols and will not request stock bars for a crypto pair.
+Provider stream subscriptions are reference-counted per active WebSocket and
+removed when the last consumer disconnects.
 
 ## Auth
 - JWT-based session auth for Phase 1 simplicity; keep the auth middleware isolated so it

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use analytics_core::{Candle, OrderBookSnapshot, Trade};
+use analytics_core::{Candle, OrderBookSnapshot, ProviderQuoteSnapshot, ProviderTick, Trade};
 use tokio::sync::broadcast;
 
 /// Default per-channel capacity.
@@ -23,6 +23,8 @@ pub const DEFAULT_CAPACITY: usize = 4096;
 pub struct MarketEventBus {
     symbol: String,
     trades: broadcast::Sender<Trade>,
+    provider_ticks: broadcast::Sender<ProviderTick>,
+    provider_quotes: broadcast::Sender<ProviderQuoteSnapshot>,
     candles: broadcast::Sender<Candle>,
     orderbook: broadcast::Sender<OrderBookSnapshot>,
     /// Closed **and** forming candles, in publication order.
@@ -37,12 +39,16 @@ impl MarketEventBus {
     #[must_use]
     pub fn new(symbol: impl Into<String>, capacity: usize) -> Self {
         let (trades, _) = broadcast::channel(capacity);
+        let (provider_ticks, _) = broadcast::channel(capacity);
+        let (provider_quotes, _) = broadcast::channel(capacity);
         let (candles, _) = broadcast::channel(capacity);
         let (orderbook, _) = broadcast::channel(capacity);
         let (chart_candles, _) = broadcast::channel(capacity);
         Self {
             symbol: symbol.into(),
             trades,
+            provider_ticks,
+            provider_quotes,
             candles,
             orderbook,
             chart_candles,
@@ -58,6 +64,16 @@ impl MarketEventBus {
     /// Publish a trade. Fails only when every receiver has been dropped.
     pub fn publish_trade(&self, trade: Trade) {
         let _ = self.trades.send(trade);
+    }
+
+    /// Publish an external trade print, preserving unknown aggressor side.
+    pub fn publish_provider_tick(&self, tick: ProviderTick) {
+        let _ = self.provider_ticks.send(tick);
+    }
+
+    /// Publish external bid/ask quote levels with their provider-specific meaning.
+    pub fn publish_provider_quote(&self, quote: ProviderQuoteSnapshot) {
+        let _ = self.provider_quotes.send(quote);
     }
 
     /// Publish a closed candle.
@@ -97,6 +113,18 @@ impl MarketEventBus {
     #[must_use]
     pub fn subscribe_trades(&self) -> broadcast::Receiver<Trade> {
         self.trades.subscribe()
+    }
+
+    /// Subscribe to provider-reported external trade prints.
+    #[must_use]
+    pub fn subscribe_provider_ticks(&self) -> broadcast::Receiver<ProviderTick> {
+        self.provider_ticks.subscribe()
+    }
+
+    /// Subscribe to external provider quote levels.
+    #[must_use]
+    pub fn subscribe_provider_quotes(&self) -> broadcast::Receiver<ProviderQuoteSnapshot> {
+        self.provider_quotes.subscribe()
     }
 
     /// Subscribe to closed candles.

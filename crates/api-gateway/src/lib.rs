@@ -45,10 +45,10 @@ use observability::QueueSink;
 use crate::auth::AuthConfig;
 
 pub mod agent_routes;
-pub mod auto_thesis;
 pub mod analytics_routes;
 pub mod auth;
 pub mod auth_routes;
+pub mod auto_thesis;
 pub mod billing;
 pub mod bot_routes;
 pub mod bots;
@@ -335,6 +335,7 @@ pub fn router(state: AppState) -> Router {
         .route("/indicator-series", get(concept_routes::indicator_series))
         .route("/indicator-heatmap", get(indicator_heatmap::get))
         .route("/market-network", get(market_network_routes::get))
+        .route("/causal-network", get(market_network_routes::get_causal))
         .route("/quote-profile", get(concept_routes::quote_profile))
         .route("/concept-events/smt", get(concept_routes::smt))
         .route("/compositions/backtest", post(concept_routes::backtest))
@@ -405,7 +406,10 @@ pub fn router(state: AppState) -> Router {
         .route("/scan", get(scan_routes::scan))
         .route("/kronos/forecast", get(kronos_routes::forecast))
         .route("/scan/multiscale", get(multiscale_routes::scan_multiscale))
-        .route("/auto-setups", get(auto_thesis::list_auto_setups).post(auto_thesis::refresh_auto_setups))
+        .route(
+            "/auto-setups",
+            get(auto_thesis::list_auto_setups).post(auto_thesis::refresh_auto_setups),
+        )
         .route("/footprint", get(footprint_routes::footprint))
         .route("/footprint/coverage", get(footprint_routes::coverage))
         .route("/bar-delta-stats", get(orderflow_routes::bar_delta_stats))
@@ -662,7 +666,9 @@ pub fn router(state: AppState) -> Router {
         // WebSocket channels (`docs/12`). Registered alongside the REST
         // routes because they share the state and the auth story.
         .route("/ws/market/{symbol}/{timeframe}", get(ws::market))
-        .route("/ws/orderbook/{symbol}", get(ws::orderbook))
+        .route("/ws/orderbook/{*symbol}", get(ws::orderbook))
+        .route("/ws/ticks/{*symbol}", get(ws::provider_ticks))
+        .route("/ws/quotes/{*symbol}", get(ws::provider_quotes))
         .route("/ws/agent/{session_id}", get(ws::agent))
         .route("/ws/bots/{bot_id}", get(ws::bot))
         // Served from the same origin as the API, so the page needs no CORS

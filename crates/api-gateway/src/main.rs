@@ -113,21 +113,24 @@ async fn main() -> anyhow::Result<()> {
         market_data::WindowService::new(bots.history(), bots.live(), backfill.clone())
             .with_deriv(market_data::deriv::DerivClient::from_env())
             .with_deribit_options(market_data::DeribitOptionsClient::new());
-    match market_data::external_candles::AlpacaClient::from_env()? {
+    let alpaca_client = market_data::external_candles::AlpacaClient::from_env()?;
+    match &alpaca_client {
         Some(client) => {
-            windows = windows.with_alpaca(client);
+            windows = windows.with_alpaca(client.clone());
             info!("Alpaca IEX historical candles enabled");
         }
         None => info!("Alpaca credentials unset; ALPACA: symbols report unavailable"),
     }
-    match market_data::external_candles::OandaClient::from_env()? {
+    let oanda_client = market_data::external_candles::OandaClient::from_env()?;
+    match &oanda_client {
         Some(client) => {
-            windows = windows.with_oanda(client);
+            windows = windows.with_oanda(client.clone());
             info!("OANDA practice historical candles enabled");
         }
         None => info!("OANDA_API_TOKEN unset; OANDA: symbols report unavailable"),
     }
     bots.configure_external_windows(windows.clone());
+    bots.configure_external_streams(alpaca_client, oanda_client);
 
     // The venue's own listing, for search and validation. Fetched lazily on
     // first use rather than here, so a venue that is slow or unreachable at boot

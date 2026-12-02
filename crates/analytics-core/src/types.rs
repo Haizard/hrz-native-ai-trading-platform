@@ -374,6 +374,27 @@ impl Trade {
     }
 }
 
+/// Provider-reported trade print with optional aggressor-side information.
+///
+/// Unlike [`Trade`], this type does not require the provider to report a
+/// taker side, so a feed can preserve an unclassified print without inventing
+/// buyer/seller aggression.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTick {
+    /// Symbol, including its provider namespace.
+    pub symbol: String,
+    /// Provider-assigned trade identifier when available.
+    pub trade_id: Option<u64>,
+    /// Execution price.
+    pub price: f64,
+    /// Executed quantity.
+    pub quantity: f64,
+    /// Provider-reported aggressor side, absent when unknown.
+    pub aggressor_side: Option<Side>,
+    /// Trade timestamp, unix nanoseconds UTC.
+    pub timestamp: i64,
+}
+
 /// One price level on one side of the order book.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OrderBookLevel {
@@ -381,6 +402,31 @@ pub struct OrderBookLevel {
     pub price: f64,
     /// Resting quantity at this level.
     pub quantity: f64,
+}
+
+/// Meaning of provider-supplied bid/ask quote levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderQuoteKind {
+    /// Best bid and ask only; this is not market depth.
+    BestBidAsk,
+    /// A broker's available-liquidity ladder; this is not a consolidated book.
+    LiquidityLadder,
+}
+
+/// Provider quote levels that are not necessarily an exchange order book.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderQuoteSnapshot {
+    /// Symbol, including its provider namespace.
+    pub symbol: String,
+    /// Provider quote time, unix nanoseconds UTC.
+    pub timestamp: i64,
+    /// Quote levels, best bid first.
+    pub bids: Vec<OrderBookLevel>,
+    /// Quote levels, best ask first.
+    pub asks: Vec<OrderBookLevel>,
+    /// Describes whether these levels are BBO quotes or broker liquidity.
+    pub kind: ProviderQuoteKind,
 }
 
 /// A full order-book snapshot at an instant.
