@@ -51,7 +51,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use analytics_core::types::{Candle, OrderBookSnapshot};
+use analytics_core::types::{Candle, OrderBookSnapshot, Timeframe};
+use futures::stream::{self, StreamExt};
 use serde::Serialize;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -587,6 +588,10 @@ struct Inner {
     /// across an await.
     alerter: Mutex<observability::Alerter>,
     feed: FeedMode,
+    /// External candle providers used by namespaced chart and bot feeds.
+    external_windows: Mutex<Option<market_data::WindowService>>,
+    /// Bounds concurrent REST polling across all external provider symbols.
+    external_feed_slots: Arc<tokio::sync::Semaphore>,
     /// Source selected for retained Pine-Lite flow and depth history.
     history_source: db::MarketDataSource,
     /// Symbols a collector has been started for, so a second bot on the same
@@ -683,6 +688,8 @@ impl BotSupervisor {
                 bus: Arc::new(market_data::MarketBusRegistry::new()),
                 running: Mutex::new(HashMap::new()),
                 feed,
+                external_windows: Mutex::new(None),
+                external_feed_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 history_source,
                 feeds: Mutex::new(HashMap::new()),
                 history: Arc::new(market_data::HistoryRegistry::new()),
@@ -739,6 +746,16 @@ impl BotSupervisor {
     #[must_use]
     pub fn feed_mode(&self) -> FeedMode {
         self.inner.feed
+    }
+
+    /// Attach the configured historical-candle clients used for external
+    /// provider polling. Alpaca/OANDA symbols are routed here independently of
+    /// the crypto `MARKET_FEED` selection.
+    pub fn configure_external_windows(&self, windows: market_data::WindowService) {
+        match self.inner.external_windows.lock() {
+            Ok(mut configured) => *configured = Some(windows),
+            Err(_) => warn!("could not configure external candle feeds: supervisor lock poisoned"),
+        }
     }
 
     /// How many bots are running.
@@ -926,7 +943,10 @@ impl BotSupervisor {
         }
     }
 
-    /// Start a collector for a symbol if the feed is enabled and it has none.
+    /// Start a market feed for a symbol if it has none.
+    ///
+    /// Crypto symbols use the selected websocket collector. Namespaced
+    /// Alpaca/OANDA symbols use the separately configured closed-candle poller.
     ///
     /// ## The ceiling
     ///
@@ -942,7 +962,40 @@ impl BotSupervisor {
     /// case is logged at `warn`, and it is the only case where a chart can ask
     /// for a symbol and not get a feed.
     fn ensure_feed(&self, symbol: &str, reason: FeedReason) {
-        if !self.inner.feed.is_on() {
+        let symbol = symbol.to_uppercase();
+        let is_external = symbol.starts_with("ALPACA:") || symbol.starts_with("OANDA:");
+        let external_windows = if is_external {
+            match self.inner.external_windows.lock() {
+                Ok(configured) => configured.clone(),
+                Err(_) => {
+                    warn!(
+                        symbol,
+                        "external candle feed configuration lock is poisoned"
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if is_external && external_windows.is_none() {
+            warn!(
+                symbol,
+                "external candle polling is not configured for this namespaced symbol"
+            );
+            return;
+        }
+        if external_windows
+            .as_ref()
+            .is_some_and(|windows| !windows.supports_external_symbol(&symbol))
+        {
+            warn!(
+                symbol,
+                "external candle provider credentials are not configured"
+            );
+            return;
+        }
+        if !is_external && !self.inner.feed.is_on() {
             warn!(
                 symbol,
                 "no market feed is configured (MARKET_FEED is not a venue): this bot is running \
@@ -951,7 +1004,6 @@ impl BotSupervisor {
             return;
         }
 
-        let symbol = symbol.to_uppercase();
         // Watched again. Whatever the reaper or the ceiling said about this
         // symbol is superseded: a feed is opening, so staleness is a real
         // condition from here.
@@ -977,11 +1029,24 @@ impl BotSupervisor {
         let bus = Arc::clone(&self.inner.bus);
         let supervisor = self.clone();
         let mode = self.inner.feed;
+        let external_feed_slots = Arc::clone(&self.inner.external_feed_slots);
         let last_used_ns = Arc::new(std::sync::atomic::AtomicI64::new(now_ns()));
         let for_task = symbol.clone();
         let task_used = Arc::clone(&last_used_ns);
         let handle = tokio::spawn(async move {
-            if let Err(e) = run_market_feed(mode, bus, &for_task, supervisor, task_used).await {
+            let result = if let Some(windows) = external_windows {
+                run_external_candle_feed(
+                    windows,
+                    &for_task,
+                    supervisor,
+                    task_used,
+                    external_feed_slots,
+                )
+                .await
+            } else {
+                run_market_feed(mode, bus, &for_task, supervisor, task_used).await
+            };
+            if let Err(e) = result {
                 warn!(symbol = %for_task, "the market feed stopped: {e}");
             }
         });
@@ -1786,6 +1851,196 @@ async fn run_deriv_feed(
     }
 }
 
+const EXTERNAL_CANDLE_POLL_SECS: u64 = 1;
+
+fn external_feed_timeframes(symbol: &str) -> &'static [Timeframe] {
+    const ALPACA_TIMEFRAMES: &[Timeframe] = &[
+        Timeframe::M1,
+        Timeframe::M5,
+        Timeframe::M15,
+        Timeframe::H1,
+        Timeframe::H4,
+        Timeframe::D1,
+    ];
+    const OANDA_TIMEFRAMES: &[Timeframe] = &[
+        Timeframe::M1,
+        Timeframe::M5,
+        Timeframe::M15,
+        Timeframe::H1,
+        Timeframe::H4,
+        Timeframe::D1,
+        Timeframe::W1,
+    ];
+
+    if symbol.starts_with("ALPACA:") {
+        ALPACA_TIMEFRAMES
+    } else {
+        OANDA_TIMEFRAMES
+    }
+}
+
+fn latest_closed_external_candle(
+    symbol: &str,
+    candles: &[Candle],
+    timeframe: Timeframe,
+    now: i64,
+) -> Option<Candle> {
+    // OANDA's adapter retains only provider-marked complete bars; its daily
+    // and weekly session boundaries do not match UTC timeframe boundaries.
+    let mut candle = candles
+        .iter()
+        .filter(|candle| {
+            candle.timeframe == timeframe
+                && (symbol.starts_with("OANDA:")
+                    || candle.open_time.saturating_add(timeframe.nanos()) <= now)
+        })
+        .max_by_key(|candle| candle.open_time)
+        .cloned()?;
+    // The historical adapter uses candle direction as a compatibility proxy;
+    // external provider candles do not contain measured aggressor-side volume.
+    candle.buy_volume = 0.0;
+    candle.sell_volume = 0.0;
+    Some(candle)
+}
+
+fn external_poll_interval(timeframe: Timeframe) -> Duration {
+    let seconds = match timeframe {
+        Timeframe::M1 => 30,
+        Timeframe::M5 => 60,
+        Timeframe::M15 => 120,
+        Timeframe::H1 => 300,
+        Timeframe::H4 | Timeframe::D1 | Timeframe::W1 => 600,
+        _ => 600,
+    };
+    Duration::from_secs(seconds)
+}
+
+async fn fetch_latest_external_candle(
+    windows: &market_data::WindowService,
+    slots: &tokio::sync::Semaphore,
+    symbol: &str,
+    timeframe: Timeframe,
+) -> Result<Option<Candle>, String> {
+    let _permit = slots
+        .acquire()
+        .await
+        .map_err(|error| format!("external polling limiter closed: {error}"))?;
+    let result = tokio::time::timeout(Duration::from_secs(8), windows.latest(symbol, timeframe, 3))
+        .await
+        .map_err(|_| "external candle request exceeded 8 seconds".to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok(latest_closed_external_candle(
+        symbol,
+        &result.candles,
+        timeframe,
+        now_ns(),
+    ))
+}
+
+async fn run_external_candle_feed(
+    windows: market_data::WindowService,
+    symbol: &str,
+    supervisor: BotSupervisor,
+    last_used_ns: Arc<std::sync::atomic::AtomicI64>,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> Result<(), String> {
+    let timeframes = external_feed_timeframes(symbol);
+    let mut observed = timeframes
+        .iter()
+        .filter_map(|timeframe| {
+            supervisor
+                .history()
+                .newest(symbol, *timeframe)
+                .map(|timestamp| (*timeframe, timestamp))
+        })
+        .collect::<HashMap<_, _>>();
+    let now = now_ns();
+    let initial: Vec<Timeframe> = timeframes
+        .iter()
+        .copied()
+        .filter(|timeframe| !observed.contains_key(timeframe))
+        .collect();
+    let baseline = stream::iter(initial)
+        .map(|timeframe| {
+            let windows = windows.clone();
+            let slots = Arc::clone(&slots);
+            let symbol = symbol.to_string();
+            async move {
+                let result =
+                    fetch_latest_external_candle(&windows, &slots, &symbol, timeframe).await;
+                (timeframe, result)
+            }
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    for (timeframe, result) in baseline {
+        match result {
+            Ok(Some(candle)) => {
+                observed.insert(timeframe, candle.open_time);
+            }
+            Ok(None) => {}
+            Err(error) => warn!(symbol, %timeframe, %error, "external candle baseline failed"),
+        }
+    }
+
+    let mut next_due: Vec<(Timeframe, i64)> = timeframes
+        .iter()
+        .map(|timeframe| {
+            (
+                *timeframe,
+                now.saturating_add(
+                    i64::try_from(external_poll_interval(*timeframe).as_nanos())
+                        .unwrap_or(i64::MAX),
+                ),
+            )
+        })
+        .collect();
+    let mut poll = tokio::time::interval(Duration::from_secs(EXTERNAL_CANDLE_POLL_SECS));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    info!(symbol, "external closed-candle polling started");
+
+    loop {
+        poll.tick().await;
+        let now = now_ns();
+        for (timeframe, due) in &mut next_due {
+            if now < *due {
+                continue;
+            }
+            *due = now.saturating_add(
+                i64::try_from(external_poll_interval(*timeframe).as_nanos()).unwrap_or(i64::MAX),
+            );
+
+            let candle =
+                match fetch_latest_external_candle(&windows, &slots, symbol, *timeframe).await {
+                    Ok(candle) => candle,
+                    Err(error) => {
+                        warn!(symbol, %timeframe, %error, "external candle poll failed");
+                        continue;
+                    }
+                };
+            let Some(candle) = candle else {
+                continue;
+            };
+
+            match observed.get(timeframe).copied() {
+                Some(previous) if candle.open_time > previous => {
+                    observed.insert(*timeframe, candle.open_time);
+                    last_used_ns.store(now_ns(), Ordering::Relaxed);
+                    supervisor.feed_candle(&candle);
+                }
+                Some(_) => {}
+                None => {
+                    // A newly watched symbol may have no in-memory history.
+                    // Seed its cursor without replaying an old candle into a
+                    // running strategy.
+                    observed.insert(*timeframe, candle.open_time);
+                }
+            }
+        }
+    }
+}
+
 async fn run_market_feed(
     mode: FeedMode,
     bus: Arc<market_data::MarketBusRegistry>,
@@ -2060,6 +2315,80 @@ async fn watch_feed_candles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_candle_feed_uses_only_provider_supported_timeframes() {
+        assert!(external_feed_timeframes("ALPACA:AAPL").contains(&Timeframe::H4));
+        assert!(!external_feed_timeframes("ALPACA:AAPL").contains(&Timeframe::W1));
+        assert!(external_feed_timeframes("OANDA:EUR_USD").contains(&Timeframe::W1));
+    }
+
+    #[test]
+    fn external_feed_publishes_only_completed_candles() {
+        let timeframe = Timeframe::M1;
+        let closed = Candle {
+            symbol: "ALPACA:AAPL".to_string(),
+            timeframe,
+            open_time: 0,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 5.0,
+            buy_volume: 5.0,
+            sell_volume: 0.0,
+        };
+        let forming = Candle {
+            open_time: timeframe.nanos(),
+            close: 101.0,
+            ..closed.clone()
+        };
+        let latest = latest_closed_external_candle(
+            "ALPACA:AAPL",
+            &[closed, forming],
+            timeframe,
+            timeframe.nanos() + 1,
+        );
+        let latest = latest.unwrap();
+        assert_eq!(latest.open_time, 0);
+        assert_eq!(latest.buy_volume, 0.0);
+        assert_eq!(latest.sell_volume, 0.0);
+    }
+
+    #[test]
+    fn oanda_daily_completion_uses_provider_status_not_utc_bucket_width() {
+        let timeframe = Timeframe::D1;
+        let candle = Candle {
+            symbol: "OANDA:EUR_USD".to_string(),
+            timeframe,
+            open_time: 0,
+            open: 1.0,
+            high: 1.1,
+            low: 0.9,
+            close: 1.05,
+            volume: 0.0,
+            buy_volume: 0.0,
+            sell_volume: 0.0,
+        };
+        assert!(
+            latest_closed_external_candle(
+                "OANDA:EUR_USD",
+                std::slice::from_ref(&candle),
+                timeframe,
+                timeframe.nanos() / 2,
+            )
+            .is_some()
+        );
+        assert!(
+            latest_closed_external_candle(
+                "ALPACA:AAPL",
+                &[candle],
+                timeframe,
+                timeframe.nanos() / 2,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn the_backoff_grows_bounded_and_resets_on_health() {

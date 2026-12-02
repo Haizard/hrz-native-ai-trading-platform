@@ -80,7 +80,9 @@ async fn main() -> anyhow::Result<()> {
 
     let feed = FeedMode::from_env();
     if feed == FeedMode::Off {
-        info!("MARKET_FEED is not `binance`: bots started through the API will receive no candles");
+        info!(
+            "MARKET_FEED is off: crypto feeds are disabled; configured ALPACA:/OANDA: symbols can still poll closed candles"
+        );
     }
     let bots = Arc::new(match std::env::var("MARKET_HISTORY_SOURCE") {
         Ok(source) => BotSupervisor::with_history_source(
@@ -125,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => info!("OANDA_API_TOKEN unset; OANDA: symbols report unavailable"),
     }
+    bots.configure_external_windows(windows.clone());
 
     // The venue's own listing, for search and validation. Fetched lazily on
     // first use rather than here, so a venue that is slow or unreachable at boot

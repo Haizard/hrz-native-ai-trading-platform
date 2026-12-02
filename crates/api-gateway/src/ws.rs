@@ -265,13 +265,34 @@ pub async fn market(
 
     let channel = format!("/ws/market/{symbol}/{timeframe}");
     let metrics = Arc::clone(&state.metrics);
-    // Read once, at connect, and used only to *word* the notice below: a feed
-    // that is off is the likely cause of a channel that stays quiet, so it is
-    // worth naming -- exactly as the order book names `MARKET_FEED`.
-    let feed_off = state.bots.feed_mode() != crate::bots::FeedMode::Binance;
+    let supervisor = state.bots.clone();
+    // Read once, at connect, so a quiet channel can name the missing feed
+    // configuration rather than leaving the chart to look broken.
+    let external_symbol = symbol.starts_with("ALPACA:") || symbol.starts_with("OANDA:");
+    let independent_feed =
+        external_symbol || market_data::deriv::code_for_namespaced(&symbol).is_some();
+    let feed_notice = if external_symbol && !state.windows.supports_external_symbol(&symbol) {
+        Some(format!(
+            "no candle client is configured for {symbol}; configure the provider credentials to receive closed-candle updates"
+        ))
+    } else if !independent_feed && state.bots.feed_mode() == crate::bots::FeedMode::Off {
+        Some(
+            "no crypto market feed is configured (MARKET_FEED=off); set MARKET_FEED=binance or bybit and restart the gateway"
+                .to_string(),
+        )
+    } else {
+        None
+    };
     upgrade.on_upgrade(move |socket| {
         market_loop(
-            socket, candles, channel, symbol, timeframe, metrics, feed_off,
+            socket,
+            candles,
+            channel,
+            symbol,
+            timeframe,
+            metrics,
+            feed_notice,
+            supervisor,
         )
     })
 }
@@ -283,7 +304,8 @@ async fn market_loop(
     symbol: String,
     timeframe: String,
     metrics: Arc<Registry>,
-    feed_off: bool,
+    feed_notice: Option<String>,
+    supervisor: Arc<crate::bots::BotSupervisor>,
 ) {
     let (mut sink, mut stream) = socket.split();
     let connection = Connection::open(metrics, "market");
@@ -316,16 +338,8 @@ async fn market_loop(
     // that witness it -- a property that stops being observable is the defect
     // this codebase keeps finding. The notice explains the silence; the channel
     // keeps its contract.
-    if feed_off {
-        let notice = Frame::Notice {
-            message: format!(
-                "no market feed is configured (MARKET_FEED is not `binance`), so this gateway \
-                 will not publish candles into this channel and the chart will not move on its \
-                 own. The chart can still draw stored candles from \
-                 GET /candles?symbol={symbol}, and anything else that publishes into the bus \
-                 will still reach it. Set MARKET_FEED=binance and restart the gateway."
-            ),
-        };
+    if let Some(message) = feed_notice {
+        let notice = Frame::Notice { message };
         if send_text(&mut sink, &notice).await.is_err() {
             connection.closed(&channel, "notice send failed");
             return;
@@ -333,8 +347,11 @@ async fn market_loop(
         debug!(%channel, "market socket explained: no feed is configured");
     }
 
+    let mut touch_feed = tokio::time::interval(Duration::from_secs(60));
+    touch_feed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let reason = loop {
         tokio::select! {
+            _ = touch_feed.tick() => supervisor.touch_feed(&symbol),
             received = candles.recv() => match received {
                 Ok(candle) => {
                     // Only this resolution: the feed builds several, and a

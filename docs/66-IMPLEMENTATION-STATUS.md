@@ -31,6 +31,7 @@ reader can distinguish working code from research intent.
 | Cross-instrument information network | `analytics-core/src/complexity_methods.rs`, `api-gateway/src/market_network_routes.rs` | `GET /market-network?symbols=BTCUSDT,ETHUSDT&timeframe=1h`; transfer-entropy edges require exact candle alignment and are lagged dependence, not causal evidence |
 | Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<symbol>` using the free IEX feed; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
 | Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN` and optionally `OANDA_ACCOUNT_ID` for instrument discovery; quote counts are not treated as traded volume |
+| External near-real-time candle updates | `api-gateway/src/bots.rs`, `market-data/src/window.rs`, `api-gateway/src/ws.rs` | Namespaced Alpaca/OANDA symbols use bounded REST polling (30s–10m by timeframe) and publish closed bars to chart/bot buses; initial observations are not replayed; no tick or order-book data is synthesized |
 | Multi-provider historical scan universe | `api-gateway/src/scan_routes.rs`, `market-data/src/scanner.rs`, `market-data/src/external_candles.rs` | `/scan` combines active Binance listings, Alpaca tradable equities, account-scoped OANDA currency instruments, and optional `MARKET_SCAN_SYMBOLS`; listing/fetch failures are reported |
 
 ## Existing statistical models
@@ -170,9 +171,12 @@ the pending setups. No LLM is involved.
 - **Universal live multi-broker scanner across Forex/equities.** Historical
   scans discover active Alpaca/IEX equities and the configured OANDA account's
   currency instruments; `MARKET_SCAN_SYMBOLS` remains available for manual
-  additions. There are no live Alpaca/OANDA feeds. Alpaca's free feed is
-  IEX-only and its free historical entitlement is limited to recent data;
-  OANDA discovery requires a v20 practice account, token, and account id.
+  additions. Namespaced chart/bot feeds now poll completed candles over REST
+  (30 seconds to 10 minutes by timeframe); these are not provider WebSocket
+  streams.
+  Alpaca's free feed is IEX-only and its free historical entitlement is
+  limited to recent data; OANDA discovery requires a v20 practice account,
+  token, and account id.
   These adapters do not provide aggressor-side volume, so delta/tick tools
   remain unavailable.
   OANDA's quote-count field is discarded rather than represented as traded

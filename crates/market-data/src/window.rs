@@ -235,6 +235,17 @@ impl WindowService {
         self
     }
 
+    /// Whether credentials and a candle client are configured for an external
+    /// namespaced symbol.
+    #[must_use]
+    pub fn supports_external_symbol(&self, symbol: &str) -> bool {
+        match crate::broker::VenueSymbol::parse(symbol).broker.as_str() {
+            "alpaca" => self.alpaca.is_some(),
+            "oanda" => self.oanda.is_some(),
+            _ => false,
+        }
+    }
+
     /// Discover configured external provider instruments for a market scan.
     ///
     /// The result is cached for five minutes to avoid polling provider
