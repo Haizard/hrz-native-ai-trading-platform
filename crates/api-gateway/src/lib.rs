@@ -74,6 +74,7 @@ pub mod indicator_preview;
 pub mod indicator_workspace_routes;
 pub mod kronos_routes;
 pub mod market_data;
+pub mod market_network_routes;
 pub mod market_routes;
 pub mod markov_routes;
 pub mod metrics;
@@ -333,6 +334,7 @@ pub fn router(state: AppState) -> Router {
         .route("/news/sentiment", get(econ_routes::news_sentiment))
         .route("/indicator-series", get(concept_routes::indicator_series))
         .route("/indicator-heatmap", get(indicator_heatmap::get))
+        .route("/market-network", get(market_network_routes::get))
         .route("/quote-profile", get(concept_routes::quote_profile))
         .route("/concept-events/smt", get(concept_routes::smt))
         .route("/compositions/backtest", post(concept_routes::backtest))

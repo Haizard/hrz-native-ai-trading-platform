@@ -28,6 +28,7 @@ reader can distinguish working code from research intent.
 | Agent tools | `ai-agent/src/tools.rs`, `modes.rs` | `analyze_multiscale`, `analyze_heatmap`, `reverse_engineer_market`, `analyze_markov_hierarchy`, `unify_opportunities`, `kronos_forecast`, `fit_hierarchical_hmm` |
 | HTTP and shell | `api-gateway/src/multiscale_routes.rs`, `analytics_routes.rs`, `kronos_routes.rs`, `frontend/app/app.js` | `GET /scan/multiscale`, `/analytics/*`, `GET /kronos/forecast`, **Core scan** button, chart overlays |
 | Public Deribit options context | `market-data/src/deribit_options.rs`, `api-gateway/src/market_data.rs` | BTC/ETH option chains in `analyze_market_conclusion`; open interest is delayed eight hours and dealer fields remain proxies |
+| Cross-instrument information network | `analytics-core/src/complexity_methods.rs`, `api-gateway/src/market_network_routes.rs` | `GET /market-network?symbols=BTCUSDT,ETHUSDT&timeframe=1h`; transfer-entropy edges require exact candle alignment and are lagged dependence, not causal evidence |
 | Optional Alpaca historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `ALPACA:<symbol>` using the free IEX feed; configure `ALPACA_API_KEY` and `ALPACA_API_SECRET`; IEX coverage and free historical limits apply |
 | Optional OANDA historical candles | `market-data/src/external_candles.rs`, `market-data/src/window.rs` | `OANDA:<pair>` using the free practice API; configure `OANDA_API_TOKEN` and optionally `OANDA_ACCOUNT_ID` for instrument discovery; quote counts are not treated as traded volume |
 | Multi-provider historical scan universe | `api-gateway/src/scan_routes.rs`, `market-data/src/scanner.rs`, `market-data/src/external_candles.rs` | `/scan` combines active Binance listings, Alpaca tradable equities, account-scoped OANDA currency instruments, and optional `MARKET_SCAN_SYMBOLS`; listing/fetch failures are reported |
@@ -40,7 +41,7 @@ reader can distinguish working code from research intent.
 | EM-trained hierarchical HMM (higher state conditions lower transitions) | `crates/hierarchical-intelligence/src/hierarchical_hmm.rs` | `fit_hierarchical_hmm`, agent tool `fit_hierarchical_hmm`; user chose to retain this existing fitting capability |
 | Options positioning and dealer behaviour | `analytics-core/src/options_positioning.rs` | `analyze_positioning` from a supplied chain |
 | Rough volatility | `analytics-core/src/complexity_methods.rs` | `rough_volatility` |
-| Full transfer-entropy market network | `analytics-core/src/complexity_methods.rs` | `market_network` |
+| Full transfer-entropy market network | `analytics-core/src/complexity_methods.rs` | `market_network`, exposed through `GET /market-network` |
 | Fractal/multifractal and recurrence quantification | `analytics-core/src/complexity_methods.rs` | `multifractal_exponents`, `recurrence_quantification` |
 | Market manipulation / liquidity engineering | `analytics-core/src/liquidity_forensics.rs` | `analyze_liquidity_forensics` |
 | Strategy discovery with validation | `analytics-core/src/strategy_discovery.rs` | `validate_discovered_rules` |
@@ -102,7 +103,7 @@ information-theory metrics.
 | 14 | EVT | Empirical Hill tail-index summary on absolute returns; not a fitted tail forecast or jump-timing model. |
 | 15 | Conformal prediction | One-step interval from historical rolling-naive residuals; nominal coverage is not guaranteed for dependent or drifting markets. |
 | 16 | GNN | Excluded: learned graph model. Existing transfer-entropy market network is a deterministic graph diagnostic, not a GNN. |
-| 17 | Dynamic Bayesian Networks / causal discovery | Not implemented; information dependence is not causality. |
+| 17 | Dynamic Bayesian Networks / causal discovery | Not implemented under the no-new-training scope; the exposed transfer-entropy network is a lagged-dependence screen, not causal discovery. |
 | 18 | Probabilistic ensembles | Fixed regime-conditioned evidence weighting and separate empirical calibration are available; no calibrated regime-conditioned probability distribution or learned gate is claimed. |
 
 ## Pretrained neural inference (no training step)
