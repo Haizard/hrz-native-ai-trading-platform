@@ -2020,22 +2020,23 @@ impl Agent {
                         return Err(err);
                     }
                 };
-                if !has_market_state_discovery_check(&thesis) {
+                if !has_staged_market_research_checks(&thesis) {
                     if last {
                         return Err(AgentError::ToolFailed {
                             tool: "submit_thesis".into(),
-                            reason: "a thesis must include a market-state-discovery check grounded in analyze_market_conclusion".into(),
+                            reason: "a thesis must include grounded environment, location, confirmation, and market-state-discovery checks".into(),
                         });
                     }
                     progress.report(Progress::Correcting {
-                        reason: "the thesis did not address market state discovery evidence".into(),
+                        reason: "the thesis omitted one or more staged market-research checks"
+                            .into(),
                     });
                     messages.push(Message::tool_results(vec![ToolResult {
                         tool_use_id: call.id.clone(),
                         content: json!({
                             "accepted": false,
-                            "error": "the thesis omitted a market-state-discovery check",
-                            "instruction": "Add a higher_timeframe_checks item labeled 'market state discovery', cite source 'analyze_market_conclusion', and summarize the applicable current state, higher-timeframe relationship, session/auction observations, and price zones from research_lab.market_state_discovery. State labels are fixed-rule candle-based hypotheses, not institutional intent, manipulation proof, calibrated probabilities, or standalone trade signals. Use status 'unknown' with the reason when the report is unavailable or has insufficient data. Keep explicit entry, stop, and target zones for a directional setup.",
+                            "error": "the thesis omitted a grounded staged market-research check",
+                            "instruction": "Include grounded checks sourced from 'analyze_market_conclusion': (1) a higher_timeframe_checks item labeled 'environment' describing the coarse-to-fine market state, regime, and conflicts; (2) a higher_timeframe_checks item labeled 'location' naming applicable observed zones or saying why none is actionable; (3) an order_flow_checks item labeled 'confirmation' describing effort-versus-price response and whether it supports, rejects, or cannot confirm the idea; and (4) a dedicated higher_timeframe_checks item labeled 'market state discovery' summarizing relevant state/session/auction/zone evidence. Use status 'unknown' with a reason when evidence is unavailable, including absent trade ticks; do not treat unknown as confirmation. State labels are fixed-rule candle-based hypotheses, not intent claims, manipulation proof, calibrated probabilities, or standalone signals. If location has not been reached, use a pending setup; if evidence rejects the idea, stand aside. For directional setups retain explicit grounded entry, stop, and target zones.",
                         }),
                         is_error: true,
                     }]));
@@ -2887,7 +2888,7 @@ fn ask_system_prompt(
     out.push_str(
         "6. Every trade thesis requires a successful `analyze_market_conclusion` \
          result. It includes the statistical, structural and Markov hierarchies; \
-         per-frame MarketState metrics with data provenance;          per-timeframe \
+         per-frame MarketState metrics with data provenance; per-timeframe \
          research-lab findings, including BOCPD run length, local-level particle \
          uncertainty, Haar/multifractal structure, fixed-kernel jump clustering, \
          empirical tail estimates, and one-step conformal intervals when \
@@ -2921,6 +2922,41 @@ fn ask_system_prompt(
          required master report objects are missing, do not \
          submit a trade thesis; explicitly unavailable sub-evidence is a data \
          limitation, not a neutral signal.\n\n",
+    );
+    out.push_str(
+        "## Staged market-opportunity research\n\
+         For each chart thesis, work in this order and keep the evidence lanes \
+         distinct:\n\
+         1. Environment: read the coarse-to-fine structure, market-state \
+         discovery, Markov hierarchy, volatility/regime context, and conflicts. \
+         Describe what conditions the market is in; do not convert a state \
+         label or research score into direction by itself.\n\
+         2. Location: identify whether price is at an observed, relevant area \
+         using the report's price zones, session/range context, profile levels, \
+         confirmed structure, and specialist liquidity/pattern reports. Cite \
+         the source and explain why the area matters. Never invent a level or \
+         assume a generic premium/discount zone applies.\n\
+         3. Confirmation: inspect available order-flow and price-response \
+         evidence at that location. Compare aggressive effort with actual \
+         price progress; distinguish acceptance from rejection or failed \
+         continuation. Use chart-specific tools such as footprint, delta, \
+         CVD, or structure analysis when the master report lacks a material \
+         detail. Real trade/footprint evidence takes precedence for order-flow \
+         claims. If ticks or a method are unavailable, mark \
+         confirmation unknown rather than substituting candle-volume proxies.\n\
+         4. Execution: only then decide directional, pending, or stand-aside. \
+         A directional setup needs observed entry, invalidation/stop, and \
+         target zones. If price has not reached location, mark it pending; if \
+         location or confirmation contradicts the idea, prefer stand-aside. \
+         Do not force a trade to fill a thesis.\n\
+         Include grounded checks sourced from `analyze_market_conclusion`: \
+         `environment` and `location` in `higher_timeframe_checks`, \
+         `confirmation` in `order_flow_checks`, plus the dedicated \
+         `market state discovery` check. `unknown` is valid and is never \
+         confirmation. Automatic theses remain deterministic: use computed \
+         reports as \
+         context without letting heuristic research independently change \
+         scanner setup direction or geometry.\n\n",
     );
     out.push_str(
         "## One chat, every capability\n\
@@ -3770,19 +3806,19 @@ fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
     })
 }
 
-fn has_market_state_discovery_check(thesis: &TradeThesis) -> bool {
-    thesis
-        .higher_timeframe_checks
-        .iter()
-        .chain(&thesis.order_flow_checks)
-        .any(|check| {
-            check
-                .label
-                .to_ascii_lowercase()
-                .contains("market state discovery")
-                && check.source == "analyze_market_conclusion"
-                && !check.detail.trim().is_empty()
-        })
+fn has_grounded_check(checks: &[crate::thesis::ConditionCheck], label: &str) -> bool {
+    checks.iter().any(|check| {
+        check.label.to_ascii_lowercase().contains(label)
+            && check.source == "analyze_market_conclusion"
+            && !check.detail.trim().is_empty()
+    })
+}
+
+fn has_staged_market_research_checks(thesis: &TradeThesis) -> bool {
+    has_grounded_check(&thesis.higher_timeframe_checks, "environment")
+        && has_grounded_check(&thesis.higher_timeframe_checks, "location")
+        && has_grounded_check(&thesis.order_flow_checks, "confirmation")
+        && has_grounded_check(&thesis.higher_timeframe_checks, "market state discovery")
 }
 
 /// Draw a thesis's own entry/stop/target zones after the thesis is accepted.
@@ -4620,10 +4656,13 @@ mod tests {
             "invalidation": "5m close below the swept low",
             "higher_timeframe_checks": [
                 {"label": "1d trend", "status": "pass", "detail": "bullish", "source": "analyze_timeframe"},
+                {"label": "environment", "status": "pass", "detail": "higher timeframe state is supportive, with lower-timeframe conflict noted", "source": "analyze_market_conclusion"},
+                {"label": "location", "status": "unknown", "detail": "entry zone has not yet been reached", "source": "analyze_market_conclusion"},
                 {"label": "market state discovery", "status": "unknown", "detail": "candle-derived state and session context unavailable for this example", "source": "analyze_market_conclusion"}
             ],
             "order_flow_checks": [
-                {"label": "absorption", "status": "unknown", "detail": "no tick data", "source": "detect_absorption"}
+                {"label": "absorption", "status": "unknown", "detail": "no tick data", "source": "detect_absorption"},
+                {"label": "confirmation", "status": "unknown", "detail": "trade-level order flow is unavailable", "source": "analyze_market_conclusion"}
             ],
         });
         LlmResponse {
@@ -4738,6 +4777,8 @@ mod tests {
         assert!(system.contains("research_lab.frame_reports[].advanced"));
         assert!(system.contains("research_lab.market_state_discovery"));
         assert!(system.contains("market state discovery"));
+        assert!(system.contains("Staged market-opportunity research"));
+        assert!(system.contains("effort with actual"));
         assert!(system.contains("explicit entry, stop and target price zones"));
         assert!(
             system.contains("What the user is looking at"),
@@ -5423,19 +5464,31 @@ mod tests {
     }
 
     #[test]
-    fn thesis_must_cite_market_state_discovery_in_its_checks() {
+    fn thesis_must_include_grounded_staged_market_research_checks() {
         let response = thesis_call(100_100.0, 100_000.0, 100_400.0);
         let ContentBlock::ToolUse { input, .. } = &response.message.content[0] else {
             panic!("fixture should submit a thesis");
         };
         let thesis = parse_thesis(input).unwrap();
-        assert!(has_market_state_discovery_check(&thesis));
+        assert!(has_staged_market_research_checks(&thesis));
 
-        let mut missing_check = thesis;
+        let mut missing_check = thesis.clone();
         missing_check
             .higher_timeframe_checks
-            .retain(|check| !check.label.contains("market state discovery"));
-        assert!(!has_market_state_discovery_check(&missing_check));
+            .retain(|check| !check.label.contains("location"));
+        assert!(!has_staged_market_research_checks(&missing_check));
+
+        let mut ungrounded_confirmation = thesis.clone();
+        ungrounded_confirmation.order_flow_checks[1].source = "detect_absorption".into();
+        assert!(!has_staged_market_research_checks(&ungrounded_confirmation));
+
+        let mut unknown_is_not_confirmation = thesis;
+        unknown_is_not_confirmation.order_flow_checks[1]
+            .detail
+            .clear();
+        assert!(!has_staged_market_research_checks(
+            &unknown_is_not_confirmation
+        ));
     }
 
     #[tokio::test]

@@ -222,6 +222,18 @@ accepted thesis's narrative names the evidence engines used and an
 `evidence_summary` trace entry records them, so the shell's step log shows the
 work.
 
+Conversational theses follow a staged research workflow: (1) establish
+coarse-to-fine environment and conflicts from structure, state, regime, and
+other reported evidence; (2) identify an observed, relevant location from
+zones, sessions, profiles, and specialist reports; (3) inspect confirmation
+and price response, distinguishing real trade-backed order flow from
+candle-derived proxies; and (4) only then choose directional, pending, or
+stand-aside with grounded entry, stop, and target levels. The thesis must
+include source-backed `environment`, `location`, and `confirmation` checks as
+well as the Market State Discovery check. Unavailable evidence remains
+`unknown`; it is not confirmation. The workflow does not assume gamma exposure
+or participant intent without an explicit supporting report.
+
 ## Automatic watchlist thesis engine (no AI)
 
 A background task in `api-gateway/src/auto_thesis.rs` scans every enabled watch
