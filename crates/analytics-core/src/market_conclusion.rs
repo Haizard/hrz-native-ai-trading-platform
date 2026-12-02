@@ -72,6 +72,39 @@ pub enum StructureAlignment {
     Opposes,
 }
 
+/// Markov evidence supplied by an independent timeframe hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkovEvidence {
+    /// No Markov analysis was requested.
+    NotAnalyzed,
+    /// Analysis was requested but could not produce a report.
+    Unavailable,
+    /// The conditioned Markov direction, including neutral.
+    Direction(Direction),
+}
+
+/// Relation between the Markov hierarchy and statistical top-down direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkovAlignment {
+    /// Markov analysis was not requested.
+    NotAnalyzed,
+    /// The Markov hierarchy could not be computed from available data.
+    Unavailable,
+    /// The Markov report has no directional bias.
+    NoDirectionalContext,
+    /// The Markov direction agrees with the statistical hierarchy.
+    Aligns,
+    /// The Markov direction opposes the statistical hierarchy.
+    Opposes,
+}
+
+impl Default for MarkovAlignment {
+    fn default() -> Self {
+        Self::NotAnalyzed
+    }
+}
+
 /// Relation between one directional specialist and the statistical hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +178,9 @@ pub struct ConsolidatedMarketConclusion {
     pub scanner_alignment: ScannerAlignment,
     /// Relation between the structural hierarchy and statistical direction.
     pub structure_alignment: StructureAlignment,
+    /// Relation between the Markov hierarchy and statistical direction.
+    #[serde(default)]
+    pub markov_alignment: MarkovAlignment,
     /// Alignment of confirmed chart-pattern evidence.
     pub pattern_alignment: SpecialistEvidenceAlignment,
     /// Alignment of deterministic liquidity-reclaim evidence.
@@ -176,11 +212,10 @@ pub struct ConsolidatedMarketConclusion {
 /// Consolidate distinct feature outputs without treating them as interchangeable
 /// votes.
 ///
-/// The statistical hierarchy determines directional context. Structural,
-/// indicator-family, pattern, liquidity, order-flow, scanner, and specialized
-/// analyses can align or conflict with it; jump reports describe event activity
-/// without implying direction, and calibration describes historical
-/// reliability without changing the current direction.
+/// The statistical hierarchy determines directional context. Markov,
+/// structural, indicator-family, pattern, liquidity, order-flow, scanner, and
+/// specialized analyses can align or conflict with it; research hypotheses,
+/// jump reports, forecasts, and calibration remain separate from direction.
 #[must_use]
 pub fn consolidate_market_conclusion(
     hierarchy: &MultiscaleAnalysisResult,
@@ -191,6 +226,7 @@ pub fn consolidate_market_conclusion(
     jumps: &[TimeframeJumpProcessReport],
     calibration: Option<&MultiTimeframeCalibrationReport>,
     specialists: Option<&TopDownSpecialistReport>,
+    markov: MarkovEvidence,
 ) -> ConsolidatedMarketConclusion {
     let conditioned = hierarchy.conditioned_lower.as_ref();
     let direction = conditioned.map(|analysis| analysis.direction);
@@ -221,6 +257,17 @@ pub fn consolidate_market_conclusion(
             StructureAlignment::Aligns
         }
         (Some(_), Some(_), Some(_)) => StructureAlignment::Opposes,
+    };
+
+    let markov_alignment = match markov {
+        MarkovEvidence::NotAnalyzed => MarkovAlignment::NotAnalyzed,
+        MarkovEvidence::Unavailable => MarkovAlignment::Unavailable,
+        MarkovEvidence::Direction(Direction::Neutral) => MarkovAlignment::NoDirectionalContext,
+        MarkovEvidence::Direction(markov_direction) => match direction {
+            Some(direction) if direction == markov_direction => MarkovAlignment::Aligns,
+            Some(Direction::Neutral) | None => MarkovAlignment::NoDirectionalContext,
+            Some(_) => MarkovAlignment::Opposes,
+        },
     };
 
     let pattern_alignment =
@@ -310,6 +357,7 @@ pub fn consolidate_market_conclusion(
         || specialized_alignment == SpecializedAlignment::Opposes
         || scanner_alignment == ScannerAlignment::Opposes
         || structure_alignment == StructureAlignment::Opposes
+        || markov_alignment == MarkovAlignment::Opposes
         || matches!(
             concept_alignment,
             ConceptAlignment::Mixed | ConceptAlignment::Opposes
@@ -350,6 +398,27 @@ pub fn consolidate_market_conclusion(
         _ => "Top-down direction is unavailable because no timeframe produced a usable result."
             .to_string(),
     };
+
+    match markov_alignment {
+        MarkovAlignment::NotAnalyzed => {
+            summary.push_str(" Markov regime analysis was not included.");
+        }
+        MarkovAlignment::Unavailable => {
+            summary.push_str(" Markov regime analysis is unavailable for this timeframe ladder.");
+        }
+        MarkovAlignment::NoDirectionalContext => {
+            summary.push_str(" Markov regime analysis provides no directional context to compare.");
+        }
+        MarkovAlignment::Aligns => {
+            summary.push_str(
+                " The conditioned Markov direction aligns with the statistical hierarchy.",
+            );
+        }
+        MarkovAlignment::Opposes => {
+            summary
+                .push_str(" The conditioned Markov direction opposes the statistical hierarchy.");
+        }
+    }
 
     match scanner_alignment {
         ScannerAlignment::NoCandidate => {
@@ -489,6 +558,7 @@ pub fn consolidate_market_conclusion(
         evidence_strength,
         scanner_alignment,
         structure_alignment,
+        markov_alignment,
         pattern_alignment,
         liquidity_alignment,
         order_flow_alignment,
@@ -682,6 +752,7 @@ mod tests {
             &[jump],
             Some(&calibration),
             None,
+            MarkovEvidence::NotAnalyzed,
         );
 
         assert_eq!(result.status, MarketConclusionStatus::Directional);
@@ -706,6 +777,7 @@ mod tests {
             &[],
             None,
             None,
+            MarkovEvidence::NotAnalyzed,
         );
 
         assert_eq!(result.status, MarketConclusionStatus::Mixed);
@@ -732,6 +804,7 @@ mod tests {
             &[],
             None,
             None,
+            MarkovEvidence::NotAnalyzed,
         );
 
         assert_eq!(result.status, MarketConclusionStatus::Mixed);
@@ -756,6 +829,7 @@ mod tests {
             &[],
             None,
             None,
+            MarkovEvidence::NotAnalyzed,
         );
         assert_eq!(result.status, MarketConclusionStatus::Mixed);
         assert_eq!(result.concept_alignment, ConceptAlignment::Mixed);
@@ -772,6 +846,7 @@ mod tests {
             &[],
             None,
             None,
+            MarkovEvidence::NotAnalyzed,
         );
         assert_eq!(result.status, MarketConclusionStatus::Mixed);
         assert_eq!(result.structure_alignment, StructureAlignment::Opposes);
@@ -820,6 +895,7 @@ mod tests {
             &[],
             None,
             Some(&specialists),
+            MarkovEvidence::NotAnalyzed,
         );
 
         assert_eq!(result.status, MarketConclusionStatus::Mixed);
@@ -870,6 +946,7 @@ mod tests {
             &[],
             None,
             Some(&specialists),
+            MarkovEvidence::NotAnalyzed,
         );
 
         assert_eq!(result.status, MarketConclusionStatus::Directional);
@@ -882,5 +959,47 @@ mod tests {
             SpecialistEvidenceAlignment::Unavailable
         );
         assert!(result.summary.contains("trade-tick input is insufficient"));
+    }
+
+    #[test]
+    fn opposing_markov_hierarchy_makes_the_master_conclusion_mixed() {
+        let result = consolidate_market_conclusion(
+            &hierarchy(Direction::Bullish),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            MarkovEvidence::Direction(Direction::Bearish),
+        );
+
+        assert_eq!(result.status, MarketConclusionStatus::Mixed);
+        assert_eq!(result.markov_alignment, MarkovAlignment::Opposes);
+        assert!(result
+            .summary
+            .contains("conditioned Markov direction opposes"));
+    }
+
+    #[test]
+    fn unavailable_markov_hierarchy_is_reported_without_creating_a_conflict() {
+        let result = consolidate_market_conclusion(
+            &hierarchy(Direction::Bullish),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            MarkovEvidence::Unavailable,
+        );
+
+        assert_eq!(result.status, MarketConclusionStatus::Directional);
+        assert_eq!(result.markov_alignment, MarkovAlignment::Unavailable);
+        assert!(result
+            .summary
+            .contains("Markov regime analysis is unavailable"));
     }
 }

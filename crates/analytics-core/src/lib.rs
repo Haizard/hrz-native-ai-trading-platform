@@ -162,8 +162,9 @@ pub use liquidity_forensics::{
 };
 pub use market_conclusion::{
     consolidate_market_conclusion, CalibrationAvailability, CalibrationFrameAvailability,
-    ConceptAlignment, ConsolidatedMarketConclusion, MarketConclusionStatus, ScannerAlignment,
-    SpecialistEvidenceAlignment, SpecializedAlignment, StructureAlignment,
+    ConceptAlignment, ConsolidatedMarketConclusion, MarketConclusionStatus, MarkovAlignment,
+    MarkovEvidence, ScannerAlignment, SpecialistEvidenceAlignment, SpecializedAlignment,
+    StructureAlignment,
 };
 pub use market_mechanics::{
     cross_market_transfer_entropy, estimate_dealer_state, estimate_participant_mix,
@@ -196,7 +197,9 @@ pub use probability_calibration::{
 pub use profile_memory::{build_profile_memory, LevelDeltaVisit, LevelMemory, ProfileMemory};
 pub use regions::{detect_zones, Region, RegionKind, ZoneConfig};
 pub use resample::{resample, resample_all};
-pub use research_lab::{run_lab, LabConfig, LabFinding, LabReport, ScenarioSummary, ENGINE_NAMES};
+pub use research_lab::{
+    run_lab, LabConfig, LabFinding, LabFrameReport, LabReport, ScenarioSummary, ENGINE_NAMES,
+};
 pub use research_methods::{
     bocpd, conditional_mutual_information, egarch, hurst_exponent, jump_process,
     jump_process_by_timeframe, particle_filter, permutation_transfer_entropy, recurrence_rate,

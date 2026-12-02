@@ -14,9 +14,14 @@ use analytics_core::opportunity_scanner::{scan_instrument, InstrumentProfile};
 use analytics_core::specialized_strategies::{analyze_specialized_ladder, strategy_for_symbol};
 use analytics_core::types::{Candle, Timeframe};
 use analytics_core::{
-    analyze_hierarchy, analyze_top_down_families, analyze_top_down_specialists,
+    analyze_hierarchy, analyze_top_down_families, analyze_top_down_specialists, build_market_state,
     consolidate_market_conclusion, empirical_calibration_by_timeframe, jump_process_by_timeframe,
-    SpecialistAnalysisConfig, SpecialistFrameInput, TimeframeCalibrationObservation,
+    run_lab, unify_opportunities, ChartIntelligenceConfig, LabConfig, MarketStateConfig,
+    MarkovEvidence, SpecialistAnalysisConfig, SpecialistFrameInput, StrategyPolicy,
+    TimeframeCalibrationObservation,
+};
+use hierarchical_intelligence::{
+    analyze_hierarchy as analyze_markov_hierarchy, HierarchicalMarkovConfig,
 };
 use market_data::concepts::concept_evidence_lines;
 use serde::{Deserialize, Serialize};
@@ -237,6 +242,68 @@ pub fn generate_setup_with_calibration(
     // override the scanner's geometry or turn a pending setup into an entry.
     let mut evidence = verdict.reasons;
     evidence.extend(concept_evidence(symbol, series));
+    let opportunity_policy = match analyze_hierarchy(&observation, "bayesian", "auto-thesis") {
+        Some(analysis) => {
+            let higher_direction = analysis
+                .timeframe_results
+                .first()
+                .map_or(analytics_core::hierarchy::Direction::Neutral, |frame| {
+                    frame.direction
+                });
+            let higher_confirmed = analysis.timeframe_results.iter().all(|frame| {
+                frame.direction == higher_direction
+                    || frame.direction == analytics_core::hierarchy::Direction::Neutral
+            });
+            let chart_config = ChartIntelligenceConfig {
+                symbol: symbol.to_string(),
+                timeframe: setup.timeframe,
+                policy: StrategyPolicy::HierarchicalConfirmation,
+                enabled_disciplines: vec!["bayesian".to_string()],
+                min_evidence_strength: 0.5,
+            };
+            let opportunities = unify_opportunities(
+                &chart_config,
+                higher_direction,
+                higher_confirmed,
+                &[],
+                &analysis.lower_timeframe_candidates,
+                std::slice::from_ref(&setup),
+            );
+            format!(
+                "top-down opportunity policy HierarchicalConfirmation: higher direction {:?}, confirmed {}; decisions {:?}",
+                higher_direction,
+                higher_confirmed,
+                opportunities
+                    .iter()
+                    .map(|opportunity| (
+                        opportunity.timeframe,
+                        opportunity.direction,
+                        opportunity.decision
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        }
+        None => "top-down opportunity policy unavailable because Bayesian hierarchy could not be resolved".to_string(),
+    };
+    evidence.push(opportunity_policy);
+    for frame in &observation.frames {
+        match build_market_state(&frame.candles, &[], &MarketStateConfig::default()) {
+            Some(state) => evidence.push(format!(
+                "{} candle-derived market state: trend {:?}, CVD {:.6}, VWAP {:?}, POC {:.6}, value area {:.6}..{:.6}; tick-based diagnostics unavailable to auto-thesis",
+                frame.timeframe,
+                state.trend,
+                state.cvd,
+                state.vwap,
+                state.poc,
+                state.val,
+                state.vah
+            )),
+            None => evidence.push(format!(
+                "{} market state unavailable because the frame has no completed candles",
+                frame.timeframe
+            )),
+        }
+    }
     evidence.push(format!(
         "top-down indicator-family analysis: {}",
         indicator_concepts.summary
@@ -331,6 +398,67 @@ pub fn generate_setup_with_calibration(
     }
     let hierarchy = analyze_hierarchy(&observation, "statistical", "1.0")?;
     let structure_hierarchy = analyze_hierarchy(&observation, "structure", "1.0");
+    let (markov_evidence, markov_summary) =
+        match analyze_markov_hierarchy(&observation, &HierarchicalMarkovConfig::default()) {
+            Ok(report) => {
+                let direction = if report.conditioned_bias > 0.0 {
+                    analytics_core::hierarchy::Direction::Bullish
+                } else if report.conditioned_bias < 0.0 {
+                    analytics_core::hierarchy::Direction::Bearish
+                } else {
+                    analytics_core::hierarchy::Direction::Neutral
+                };
+                (
+                    MarkovEvidence::Direction(direction),
+                    format!(
+                    "top-down Markov: conditioned bias {:.3}; frame biases {:?}; limitation: {}",
+                    report.conditioned_bias,
+                    report
+                        .frames
+                        .iter()
+                        .map(|frame| (frame.timeframe, frame.directional_bias))
+                        .collect::<Vec<_>>(),
+                    report.limitation
+                ),
+                )
+            }
+            Err(reason) => (
+                MarkovEvidence::Unavailable,
+                format!("top-down Markov analysis unavailable: {reason}"),
+            ),
+        };
+    evidence.push(markov_summary);
+
+    let research_lab = run_lab(&observation, &LabConfig::default());
+    evidence.push(format!(
+        "multi-timeframe research lab: {} frame reports; {} cross-scale findings; consensus {:?} is a research summary, not a trade signal",
+        research_lab.frame_reports.len(),
+        research_lab.findings.len(),
+        research_lab.consensus
+    ));
+    for frame in &research_lab.frame_reports {
+        evidence.extend(frame.findings.iter().map(|finding| {
+            format!(
+                "{} research {}: {:?}, strength {:.2}; {}",
+                frame.timeframe,
+                finding.engine,
+                finding.direction,
+                finding.evidence_strength,
+                finding.observation
+            )
+        }));
+        if let Some(scenario) = &frame.scenario {
+            evidence.push(format!(
+                "{} bootstrap scenario (not a forecast): {:.6}..{:.6}, median {:.6} over {} bars",
+                frame.timeframe,
+                scenario.lower_05,
+                scenario.upper_95,
+                scenario.median_horizon,
+                scenario.steps
+            ));
+        }
+    }
+
     let jump_reports = jump_process_by_timeframe(&observation, 0.002, 0.95)?;
     let calibration = if calibration_observations.is_empty() {
         None
@@ -358,6 +486,7 @@ pub fn generate_setup_with_calibration(
         &jump_reports,
         calibration.as_ref(),
         Some(&specialist_report),
+        markov_evidence,
     );
     evidence.push(format!(
         "consolidated market conclusion: {}",

@@ -1973,7 +1973,7 @@ impl Agent {
                 // with a model that fumbles schemas, this path is the
                 // difference between a corrected answer and no answer.
                 // A thesis requires a successful master conclusion, including
-                // timeframe-aware indicator families and specialist reports.
+                // timeframe-aware model, research, indicator, and specialist reports.
                 // Other evidence tools cannot substitute for this step.
                 if !has_successful_market_conclusion(&trace) {
                     if last {
@@ -1991,7 +1991,7 @@ impl Agent {
                         content: json!({
                             "accepted": false,
                             "error": "a successful analyze_market_conclusion result is required before accepting a thesis",
-                            "instruction": "Call analyze_market_conclusion for the requested symbol and timeframe ladder. Read its conclusion, indicator-family report, pattern/zone/liquidity/order-flow specialist reports, scanner alignment, and conflicts; note any unavailable trade-tick evidence, then submit the thesis again.",
+                            "instruction": "Call analyze_market_conclusion for the requested symbol and timeframe ladder. Read the conclusion, per-frame MarketState metrics and provenance, Markov hierarchy and alignment, opportunity-policy decisions, per-timeframe research findings, indicator families, pattern/zone/liquidity/order-flow reports, scanner alignment, and conflicts. Treat Kronos output only as an optional scenario, not direction; note unavailable inputs before submitting the thesis again.",
                         }),
                         is_error: true,
                     }]));
@@ -2865,19 +2865,21 @@ fn ask_system_prompt(
     out.push_str("5. Every check cites the tool that produced it in its `source` field.\n\n");
     out.push_str(
         "6. Every trade thesis requires a successful `analyze_market_conclusion` \
-         result. It includes the statistical hierarchy, scanner and specialized \
-         setup comparison, a separate structural hierarchy, timeframe-local \
-         jumps, optional calibration, and top-down reports for the indicator \
-         concept families, confirmed patterns, zones, liquidity reclaims, and \
-         trade-backed order flow. Preserve each specialist’s distinct evidence \
-         and report lower-timeframe conflicts; zones are context, not a vote, \
-         and missing trade ticks make order flow unavailable rather than \
-         inferred. Volatility is risk context, not direction. Jump activity is \
-         not a directional vote, calibration qualifies historical reliability \
-         only, and evidence strength is not a probability. If the master result \
-         or required specialist report objects are missing, do not submit a \
-         trade thesis; explicitly unavailable sub-evidence may still be \
-         considered as a data limitation.\n\n",
+         result. It includes the statistical, structural and Markov hierarchies; \
+         per-frame MarketState metrics with data provenance; per-timeframe \
+         research-lab findings; scanner and specialized setup comparisons; a \
+         separate opportunity-policy decision; timeframe-local jumps; optional \
+         calibration; and top-down reports for indicator families, confirmed \
+         patterns, zones, liquidity reclaims, and trade-backed order flow. \
+         Preserve each lane separately and report conflicts; zones and research \
+         hypotheses are context, not votes. Missing trade ticks make order flow \
+         unavailable rather than inferred. Kronos forecasts are optional \
+         scenarios, never directional evidence. Volatility is risk context, \
+         jump activity is not a directional vote, calibration qualifies \
+         historical reliability only, and evidence strength is not a \
+         probability. If required master report objects are missing, do not \
+         submit a trade thesis; explicitly unavailable sub-evidence is a data \
+         limitation, not a neutral signal.\n\n",
     );
     out.push_str(
         "## One chat, every capability\n\
@@ -3637,6 +3639,36 @@ fn has_successful_market_conclusion(trace: &[ToolTrace]) -> bool {
             && entry
                 .result
                 .pointer("/conclusion/structure_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/conclusion/markov_alignment")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/markov_analysis/status")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/market_state_frames")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/research_lab/frame_reports")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+            && entry
+                .result
+                .pointer("/opportunity_unification/status")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && entry
+                .result
+                .pointer("/kronos_forecast/status")
                 .and_then(serde_json::Value::as_str)
                 .is_some()
             && entry
@@ -5242,7 +5274,7 @@ mod tests {
     }
 
     #[test]
-    fn thesis_requires_a_successful_master_conclusion_with_concept_families() {
+    fn thesis_requires_a_successful_master_conclusion_with_all_analysis_lanes() {
         let concepts_only = vec![ToolTrace {
             tool: "analyze_concepts_multiscale".into(),
             args: json!({}),
@@ -5266,12 +5298,18 @@ mod tests {
                     "status": "mixed",
                     "concept_alignment": "mixed",
                     "structure_alignment": "aligns",
+                    "markov_alignment": "aligns",
                     "pattern_alignment": "aligns",
                     "liquidity_alignment": "no_directional_context",
                     "order_flow_alignment": "no_directional_context",
                 },
                 "indicator_concepts": {"status": "mixed"},
                 "indicator_heatmap": {"frames": []},
+                "markov_analysis": {"status": "available"},
+                "market_state_frames": [],
+                "research_lab": {"frame_reports": []},
+                "opportunity_unification": {"status": "available"},
+                "kronos_forecast": {"status": "not_requested"},
                 "top_down_specialists": {
                     "patterns": {"frames": []},
                     "zones": [],

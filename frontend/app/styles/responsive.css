@@ -22,6 +22,11 @@
 /* Not part of the desktop frame; the 767 block turns it on. */
 .phoneNav { display: none; }
 
+/* The sheet toggles live in the chart's More menu on a phone; see the
+   phoneOnlyItem buttons in #chartMore. They still exist and still sync their
+   state -- they are just not spending 108px of the instrument bar. */
+.phoneOnlyItem { display: none !important; }
+
 /* Inspector tabs keep their full names on a desk and their short names on a
    phone, so all six fit in one strip instead of hiding Details off-screen. */
 #inspectorTabs .tabShort { display: none; }
@@ -242,14 +247,39 @@
      edge is unreachable rather than merely clipped. It scrolls, with the
      instrument pinned left and the panel toggles pinned right. */
   .tools { flex-wrap: wrap; max-width: calc(100% - var(--page-pad)); }
-  .instrumentBar {
+  /* chart.css wraps the bar at 900px, which made it 69px while the chart
+     pane still reserved 52px for it. One scrollable row keeps the strip,
+     the pane height and the sticky panel toggles in agreement. */
+  #instrumentBar {
+    height: var(--bar-h);
+    flex-basis: var(--bar-h);
+    flex-wrap: nowrap;
     overflow-x: auto; overflow-y: hidden;
     scrollbar-width: none;
     gap: var(--space-1);
+    padding: 0 var(--space-2);
   }
   .instrumentBar::-webkit-scrollbar { display: none; }
   .instrumentBar > .barGroup { flex: 0 0 auto; }
   .instrumentBar .barSpacer { display: none; }
+
+  /* Everything stays reachable: the strip scrolls under the pinned panel
+     buttons. Shrink the identifiers so the five common timeframes fit before
+     the scroll point, and shade the seam so it reads as scrollable. */
+  [data-bar-group="instrument"] { gap: 4px; }
+  #barSymbol { width: 92px; min-width: 92px; }
+  #barSymbol .barSymbolName { max-width: 68px; font-size: 11px; }
+  #barFrames .hrz-seg__item { padding: 0 5px; font-size: 10px; }
+  #barBars { width: 50px; font-size: 10px; }
+  [data-bar-group="chrome"] {
+    padding-left: var(--space-1);
+    box-shadow: -10px 0 10px -10px var(--line-strong);
+  }
+  [data-bar-group="chrome"] .hrz-btn {
+    width: 36px; min-width: 36px; padding: 0;
+  }
+  #watchlistToggle, #inspectorToggle, #dockToggle { display: none; }
+  .phoneOnlyItem { display: flex !important; }
   .instrumentBar [data-bar-group="instrument"] {
     position: sticky; left: 0; z-index: 2;
     padding-right: var(--space-2); background: var(--bg-panel);

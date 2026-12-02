@@ -58,9 +58,9 @@ use analytics_core::{
     detect_absorption, detect_imbalances_with, detect_liquidity_levels_with,
     detect_market_structure, empirical_calibration_by_timeframe, jump_process_by_timeframe,
     run_lab, strategy_for_symbol, ChartIntelligenceConfig, InstrumentProfile, LabConfig,
-    MarketState, MarketStateConfig, MultiTimeframeObservation, OpportunityCandidate, SetupProposal,
-    SizeClass, SizeClassConfig, SpecializedStrategy, StrategyPolicy,
-    TimeframeCalibrationObservation, VpinConfig,
+    MarketState, MarketStateConfig, MarkovEvidence, MultiTimeframeObservation,
+    OpportunityCandidate, SetupProposal, SizeClass, SizeClassConfig, SpecializedStrategy,
+    StrategyPolicy, TimeframeCalibrationObservation, VpinConfig,
 };
 
 use analytics_core::opportunity_scanner::scan_instrument;
@@ -1539,6 +1539,18 @@ fn market_conclusion_schema() -> Value {
         "minimum": 0.0,
         "exclusiveMaximum": 1.0,
     });
+    schema["properties"]["include_kronos_forecast"] = json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Optional pretrained inference across the requested frames. Defaults to false because it is a separate forecast lane, not directional evidence.",
+    });
+    schema["properties"]["forecast_horizon"] = json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 60,
+        "default": 12,
+        "description": "Forecast bars per timeframe when include_kronos_forecast is true; defaults to 12.",
+    });
     schema["properties"]["bins"] = json!({
         "type": "integer",
         "minimum": 2,
@@ -1560,7 +1572,7 @@ fn market_conclusion_schema() -> Value {
     });
     schema["required"] = json!(["symbol", "timeframes"]);
     schema["description"] = json!(
-        "Compute a synchronized top-down market conclusion with scanner and specialized setup comparisons, per-timeframe jump and calibration reports, and all five indicator concept families analyzed coarse-to-fine. Conflicts and unavailable readings remain explicit; it never invents a combined probability or trade instruction."
+        "Compute one synchronized master report across statistical, structural, Markov, frame-local MarketState, research-lab, indicator-family, pattern, zone, liquidity, order-flow, scanner, specialized-strategy, opportunity-policy, and jump-analysis lanes. Calibration uses only supplied settled outcomes; pretrained Kronos inference is opt-in. Conflicts and unavailable readings remain explicit; unlike evidence is never averaged into a fabricated probability or trade instruction."
     );
     schema
 }
@@ -2006,11 +2018,13 @@ fn recent_footprints(
 const ANALYZE_TIMEFRAME: &str = "Complete order-flow read of one symbol on one timeframe: \
     price, delta, CVD, VWAP, POC/VAH/VAL, structural trend, and the most recent \
     liquidity levels, absorption events and imbalances. This is the main tool: \
-    call it before forming any view.";
+    call it for a focused frame read. For a consolidated thesis across frames and \
+    specialist tools, use analyze_market_conclusion.";
 
 const ANALYZE_MULTI_TIMEFRAME: &str = "Run analyze_timeframe across several timeframes at \
-    once, ordered coarse to fine. Use it to check higher-timeframe context before \
-    an entry trigger. Returns one state per timeframe.";
+    once, ordered coarse to fine. Returns one independent state per timeframe; \
+    it does not reconcile conflicts. Use analyze_market_conclusion for the \
+    consolidated top-down conclusion.";
 
 const ANALYZE_CONCEPTS_MULTISCALE: &str = "Run six raw indicator series independently on each requested timeframe; rising/falling agreement is descriptive only and is not a directional signal. For all five chart indicator families and their top-down analysis, use analyze_heatmap or analyze_market_conclusion.";
 const ANALYZE_HEATMAP: &str = "Compute all five chart indicator families (volume, trend, momentum, volatility, statistical) and their 41 registered readings from completed candles across the requested timeframes. Returns detailed per-indicator diagnostics plus a coarse-to-fine family report that anchors on higher timeframes, flags lower-frame and cross-family conflicts, and keeps volatility as risk context rather than direction. No quote-tick activity is assumed on venues that do not supply it.";
@@ -2022,24 +2036,26 @@ const ANALYZE_MULTISCALE: &str = "Pure-deterministic top-down Core Analytics rea
     relationships, lower-timeframe candidates and limitations. Evidence strength \
     is not a probability; no trade is placed.";
 
-const ANALYZE_MARKOV_HIERARCHY: &str = "Run all seven Markov-family engines on each requested timeframe and couple their regime probabilities top-down. Returns per-frame evidence and a conditioned directional bias, never a trade instruction.";
+const ANALYZE_MARKOV_HIERARCHY: &str = "Run all seven Markov-family engines on each requested timeframe and condition their regime probabilities top-down. Uses candle-derived features, including the candle buy/sell split, not trade-tick aggressors. Returns per-frame evidence and a conditioned directional bias, never a trade instruction. For reconciliation with all specialist and research lanes, use analyze_market_conclusion.";
 
 const UNIFY_OPPORTUNITIES: &str = "Apply a per-chart top-down policy to Core Analytics candidates and a scanner setup. Returns each opportunity with its source and policy decision; it never merges sources silently and never executes.";
 
-const KRONOS_FORECAST: &str = "Run pretrained Kronos-mini inference on completed candles and return a deterministic OHLC forecast cone. No training is performed; the MIT-licensed weights are loaded from models/kronos. This is research output, not a trading signal.";
+const KRONOS_FORECAST: &str = "Run pretrained Kronos-mini inference on one timeframe and return a deterministic OHLC forecast cone. No training is performed; the MIT-licensed weights are loaded from models/kronos. This is research output, not a trading signal. For optional forecasts across a timeframe ladder, use analyze_market_conclusion with include_kronos_forecast=true.";
 
 const FIT_HIERARCHICAL_HMM: &str = "Fit a genuine two-level hidden Markov model with Baum-Welch: the higher timeframe's hidden state conditions the lower timeframe's transition matrix. Returns fitted parameters and decoded paths, not a trade instruction.";
 
 const ANALYZE_JUMP_PROCESS: &str = "Measure deterministic jump intensity, inter-arrival times and tail magnitude independently on each completed timeframe in a coarse-to-fine ladder, with shared top-down market context. It does not fit a distribution or claim future jump probability.";
 const CALIBRATE_PROBABILITY: &str = "Calibrate settled score/outcome histories separately per prediction timeframe, ordered coarse-to-fine, alongside shared top-down market context. It never pools resolutions and refuses tiny per-frame samples.";
 const ANALYZE_SPECIALIZED_STRATEGY: &str = "Run a deterministic CRT, MSNR or Boom/Crash profile on every completed timeframe in a coarse-to-fine ladder, then compare the finest setup with higher-frame signals and shared top-down market context. It does not validate edge or place an order.";
-const ANALYZE_MARKET_CONCLUSION: &str = "Required master analysis for trade theses. Computes synchronized statistical and structural hierarchies, scanner and specialized setup comparisons, timeframe-local jump activity and optional historical calibration, plus top-down indicator families, chart patterns, zones, liquidity reclaims, and trade-backed order flow. Preserves detailed findings and conflicts without averaging unlike measures into a probability; footprint evidence is unavailable when real trade ticks are absent.";
+const ANALYZE_MARKET_CONCLUSION: &str = "Required master analysis for trade theses. Computes synchronized statistical, structural, and Markov hierarchies; per-frame MarketState diagnostics (CVD, VWAP, value area, and structure); scanner and specialized setup comparisons; top-down opportunity-policy decisions; per-frame research-lab findings and jump activity; optional historical calibration and opt-in pretrained Kronos forecasts; plus top-down indicator families, chart patterns, zones, liquidity reclaims, and trade-backed order flow. Preserves detailed findings and conflicts without averaging unlike measures into a probability; footprint evidence is unavailable when real trade ticks are absent.";
 
 const REVERSE_ENGINEER_MARKET: &str = "Run the six-engine market reverse-engineering lab: \
     structural discovery, participant aggressor heuristics, hidden state, cross-scale \
     information discovery, a seeded bootstrap scenario cone and an explicit validation \
-    requirement. Returns research hypotheses with limitations, never calibrated \
-    probabilities or trading instructions.";
+    requirement on every requested timeframe where supported. Returns separate \
+    per-frame research hypotheses with limitations, never calibrated probabilities \
+    or trading instructions; use analyze_market_conclusion to reconcile them with \
+    the other analysis lanes.";
 
 const GET_CANDLES: &str = "Recent OHLCV candles with buy/sell split, oldest first. Each candle \
     carries `i` (its index in this window, 0 = oldest) and `time_ms`, so a skill's drawing \
@@ -2114,7 +2130,7 @@ const GET_BOLLINGER_BANDS: &str = "Bollinger Bands (period 20, 2 standard deviat
     default): middle/upper/lower, bandwidth and %b for the last `limit` bars. Falling \
     bandwidth is the squeeze; %b above 1 or below 0 is a close outside the bands.";
 
-const FUSE_INTELLIGENCE: &str = "Fuse typed evidence from Markov regime, market structure, VWAP and CVD into one auditable BUY/SELL/WAIT/NO_TRADE proposal. Use when the user asks for an overall market read or when several engines disagree. Read-only: the proposal never authorizes a trade.";
+const FUSE_INTELLIGENCE: &str = "Fuse typed evidence from Markov regime, market structure, VWAP and CVD on one timeframe into an auditable BUY/SELL/WAIT/NO_TRADE proposal. Read-only: the proposal never authorizes a trade. For a full top-down market read including specialist conflicts, use analyze_market_conclusion.";
 
 const ANALYZE_MARKOV: &str = "Markov-family market evidence: inferred regime, time-varying transition probabilities, continuous-time event probabilities, regime duration, volatility state and a wait/act policy proposal. Use when the user asks for market regime, transition risk, volatility regime, or how long a market condition may persist. Read-only; it never trades.";
 
@@ -2144,8 +2160,8 @@ const DETECT_ZONES: &str = "Detect the chart's zones -- the bands a skill's DRAW
 
 const COMPARE_TIMEFRAMES: &str = "Structural read of one symbol on several timeframes at \
     once: per-timeframe trend and latest swings, which pairs of timeframes agree, and \
-    the aligned direction when they all do. Use it before trusting a fine-timeframe \
-    signal: a 5m long against a bearish 4h is a counter-trend scalp, not a setup.";
+    the aligned direction when they all do. This is a focused diagnostic, not the \
+    master conclusion; use analyze_market_conclusion for a full reconciled read.";
 
 const OPEN_CHART: &str = "Open a chart panel on the user's screen showing `symbol` on \
     `timeframe` (docs/47). Use it when the analysis moves somewhere the screen does not \
@@ -2227,7 +2243,9 @@ const SCAN_MARKET: &str = "Scan the market: rank many symbols by one measurement
 const CROSS_TIMEFRAME_CONFLUENCE: &str = "Price levels where several timeframes' swings \
     cluster within `tolerance_pct`: a level three timeframes share is confluence; one \
     timeframe alone is not. Each cluster names its level, the timeframes contributing, \
-    and whether it sits above (resistance) or below (support) current price.";
+    and whether it sits above (resistance) or below (support) current price. This is a \
+    level diagnostic, not a directional conclusion; use analyze_market_conclusion for \
+    the complete reconciled report.";
 
 const BACKTEST_STRATEGY: &str = "Backtest a Strategy DSL document over a historical window \
     and return headline statistics in R. The document must be complete and valid; \
@@ -3117,6 +3135,18 @@ async fn analyze_market_conclusion_tool(
     const TOOL: &str = "analyze_market_conclusion";
     let symbol = string_arg(args, "symbol", TOOL)?;
     let timeframes = timeframes_arg(args, TOOL)?;
+    let include_kronos_forecast = match args.get("include_kronos_forecast") {
+        None => false,
+        Some(Value::Bool(include)) => *include,
+        Some(_) => {
+            return Err(AgentError::InvalidToolArgs {
+                tool: TOOL.into(),
+                reason: "`include_kronos_forecast` must be a boolean".into(),
+            });
+        }
+    };
+    let forecast_horizon = optional_u64(args, "forecast_horizon", TOOL)?
+        .map_or(12, |value| value.clamp(1, 60) as usize);
     let strategy = match args.get("strategy") {
         None => strategy_for_symbol(&symbol),
         Some(value) => {
@@ -3188,6 +3218,92 @@ async fn analyze_market_conclusion_tool(
             imbalance: ctx.config.imbalance,
         },
     );
+    let market_state_frames: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| {
+            let trade_data = trades_by_timeframe
+                .iter()
+                .find(|(timeframe, _)| *timeframe == frame.timeframe)
+                .map(|(_, result)| result);
+            let (trades, trade_tick_status) = match trade_data {
+                Some(Ok(trades)) if !trades.is_empty() => {
+                    (trades.as_slice(), json!({"status": "available"}))
+                }
+                Some(Ok(_)) => (
+                    &[][..],
+                    json!({"status": "unavailable", "reason": "no trade ticks in this timeframe window"}),
+                ),
+                Some(Err(reason)) => (
+                    &[][..],
+                    json!({"status": "unavailable", "reason": reason}),
+                ),
+                None => (
+                    &[][..],
+                    json!({"status": "unavailable", "reason": "trade data was not loaded for this timeframe"}),
+                ),
+            };
+            match build_market_state(&frame.candles, trades, &ctx.config) {
+                Some(state) => {
+                    let mut market_state = render_state(&state, ctx.capabilities.as_ref());
+                    if trade_tick_status["status"] != "available" {
+                        if let Some(fields) = market_state.as_object_mut() {
+                            fields.insert("absorption".into(), json!([]));
+                            fields.insert("imbalances".into(), json!([]));
+                        }
+                    }
+                    json!({
+                        "timeframe": frame.timeframe.to_string(),
+                        "status": "available",
+                        "market_state": market_state,
+                        "trade_ticks": trade_tick_status,
+                    })
+                }
+                None => json!({
+                    "timeframe": frame.timeframe.to_string(),
+                    "status": "unavailable",
+                    "reason": "market state could not be computed from completed candles",
+                    "trade_ticks": trade_tick_status,
+                }),
+            }
+        })
+        .collect();
+    let (markov_analysis, markov_evidence) = match analyze_markov_hierarchy(
+        &observation,
+        &HierarchicalMarkovConfig::default(),
+    ) {
+        Ok(report) => {
+            let direction = if report.conditioned_bias > 0.0 {
+                analytics_core::hierarchy::Direction::Bullish
+            } else if report.conditioned_bias < 0.0 {
+                analytics_core::hierarchy::Direction::Bearish
+            } else {
+                analytics_core::hierarchy::Direction::Neutral
+            };
+            (
+                json!({
+                    "status": "available",
+                    "report": report,
+                    "input_note": "Markov features are candle-derived, including the candle buy/sell split; they are not trade-tick aggressor evidence."
+                }),
+                MarkovEvidence::Direction(direction),
+            )
+        }
+        Err(reason) => (
+            json!({"status": "unavailable", "reason": reason}),
+            MarkovEvidence::Unavailable,
+        ),
+    };
+    let research_lab = run_lab(&observation, &LabConfig::default());
+    let kronos_forecast = if include_kronos_forecast {
+        kronos_forecast_ladder(&observation, forecast_horizon)
+    } else {
+        json!({
+            "status": "not_requested",
+            "frames": [],
+            "note": "Set include_kronos_forecast to true to run pretrained inference per timeframe. Forecasts are scenarios, not directional evidence."
+        })
+    };
     let heatmap_inputs: Vec<_> = observation
         .frames
         .iter()
@@ -3213,6 +3329,47 @@ async fn analyze_market_conclusion_tool(
         .unwrap_or_else(|| InstrumentProfile::new(&symbol, timeframes.clone()));
     let scanner_verdict = scan_instrument(&profile, &observation, "statistical");
     let scanner_direction = scanner_verdict.setup.as_ref().map(|setup| setup.direction);
+    let scanner_setups: Vec<SetupProposal> = scanner_verdict.setup.iter().cloned().collect();
+    let opportunity_unification = match analyze_hierarchy(&observation, "bayesian", "unifier") {
+        Some(analysis) => {
+            let higher_direction = analysis
+                .timeframe_results
+                .first()
+                .map_or(analytics_core::hierarchy::Direction::Neutral, |frame| {
+                    frame.direction
+                });
+            let higher_confirmed = analysis.timeframe_results.iter().all(|frame| {
+                frame.direction == higher_direction
+                    || frame.direction == analytics_core::hierarchy::Direction::Neutral
+            });
+            let config = ChartIntelligenceConfig {
+                symbol: symbol.clone(),
+                timeframe: *timeframes.last().expect("validated timeframe ladder"),
+                policy: StrategyPolicy::HierarchicalConfirmation,
+                enabled_disciplines: vec!["bayesian".to_string()],
+                min_evidence_strength: 0.5,
+            };
+            let opportunities = unify_core(
+                &config,
+                higher_direction,
+                higher_confirmed,
+                &[] as &[OpportunityCandidate],
+                &analysis.lower_timeframe_candidates,
+                &scanner_setups,
+            );
+            json!({
+                "status": "available",
+                "policy": "HierarchicalConfirmation",
+                "higher_timeframe_direction": format!("{higher_direction:?}"),
+                "higher_timeframes_confirmed": higher_confirmed,
+                "opportunities": opportunities,
+            })
+        }
+        None => json!({
+            "status": "unavailable",
+            "reason": "Bayesian hierarchy could not be resolved for opportunity policy"
+        }),
+    };
     let scanner_setup =
         serde_json::to_value(scanner_verdict.setup).map_err(|error| AgentError::ToolFailed {
             tool: TOOL.into(),
@@ -3290,6 +3447,7 @@ async fn analyze_market_conclusion_tool(
         &jumps,
         calibration.as_ref(),
         Some(&specialist_analysis),
+        markov_evidence,
     );
     let top_down_market_context =
         serde_json::to_value(hierarchy).map_err(|error| AgentError::ToolFailed {
@@ -3339,6 +3497,11 @@ async fn analyze_market_conclusion_tool(
         "symbol": symbol,
         "analysis_order": "coarse_to_fine",
         "top_down_market_context": top_down_market_context,
+        "market_state_frames": market_state_frames,
+        "markov_analysis": markov_analysis,
+        "research_lab": research_lab,
+        "kronos_forecast": kronos_forecast,
+        "opportunity_unification": opportunity_unification,
         "structure_context": structure_context,
         "scanner_setup": scanner_setup,
         "specialized": specialized,
@@ -3348,7 +3511,7 @@ async fn analyze_market_conclusion_tool(
         "indicator_concepts": indicator_concepts,
         "top_down_specialists": top_down_specialists,
         "conclusion": conclusion,
-        "note": "the conclusion preserves directional, pattern, zone, liquidity, order-flow, setup, jump, and calibration evidence as separate components; missing trade ticks make order-flow explicitly unavailable, and no combined probability or trade execution is fabricated",
+        "note": "the conclusion preserves statistical, Markov, structure, pattern, zone, liquidity, order-flow, setup, research, jump, and calibration evidence as separate components; Markov features use candles rather than trade-tick aggressors, missing trade ticks make footprint evidence explicitly unavailable, Kronos output is an optional scenario, and no combined probability or trade execution is fabricated",
     }))
 }
 
@@ -3383,6 +3546,61 @@ async fn kronos_forecast(ctx: &ToolContext<'_>, args: &Value) -> Result<Value, A
     serde_json::to_value(forecast).map_err(|error| AgentError::ToolFailed {
         tool: TOOL.into(),
         reason: error.to_string(),
+    })
+}
+
+fn kronos_forecast_ladder(observation: &MultiTimeframeObservation, horizon: usize) -> Value {
+    let model = match KronosModel::load(&ModelPaths::default()) {
+        Ok(model) => model,
+        Err(reason) => {
+            return json!({
+                "status": "unavailable",
+                "reason": reason,
+                "frames": [],
+                "note": "The requested pretrained forecast could not be loaded; no forecast was inferred."
+            });
+        }
+    };
+
+    let frames: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| {
+            let config = ForecastConfig {
+                lookback: frame.completed().len().min(512),
+                horizon,
+                context: 512,
+                ..ForecastConfig::default()
+            };
+            match model.forecast(&observation.instrument_id, frame.completed(), &config) {
+                Ok(forecast) => json!({
+                    "timeframe": frame.timeframe.to_string(),
+                    "status": "available",
+                    "forecast": forecast,
+                }),
+                Err(reason) => json!({
+                    "timeframe": frame.timeframe.to_string(),
+                    "status": "unavailable",
+                    "reason": reason,
+                }),
+            }
+        })
+        .collect();
+    let available = frames
+        .iter()
+        .filter(|frame| frame["status"] == "available")
+        .count();
+    let status = if available == 0 {
+        "unavailable"
+    } else if available == frames.len() {
+        "available"
+    } else {
+        "partial"
+    };
+    json!({
+        "status": status,
+        "frames": frames,
+        "note": "Pretrained forecasts are independent per timeframe and are scenarios, not directional votes or trade instructions."
     })
 }
 
@@ -6541,6 +6759,21 @@ mod tests {
             AgentError::InvalidToolArgs { .. }
         ));
 
+        let invalid_forecast_option = analyze_market_conclusion_tool(
+            &ctx,
+            &json!({
+                "symbol": "BTCUSDT",
+                "timeframes": ["5m", "1h"],
+                "include_kronos_forecast": "yes",
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            invalid_forecast_option,
+            AgentError::InvalidToolArgs { .. }
+        ));
+
         let finest_observations = (0..20)
             .map(|index| json!({"timeframe": "5m", "score": 0.8, "outcome": index < 15}))
             .collect::<Vec<_>>();
@@ -6569,6 +6802,50 @@ mod tests {
         assert!(consolidated["conclusion"]["scanner_alignment"].is_string());
         assert!(consolidated["conclusion"]["concept_alignment"].is_string());
         assert!(consolidated["conclusion"]["structure_alignment"].is_string());
+        assert!(consolidated["conclusion"]["markov_alignment"].is_string());
+        assert_eq!(
+            consolidated["market_state_frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(consolidated["market_state_frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["market_state"]["cvd"].is_number()
+                && frame["market_state"]["vwap"].is_number()
+                && frame["market_state"]["provenance"].is_object()
+                && frame["trade_ticks"]["status"] == "unavailable"
+                && frame["market_state"]["absorption"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()));
+        assert_eq!(consolidated["markov_analysis"]["status"], "available");
+        assert_eq!(
+            consolidated["markov_analysis"]["report"]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            consolidated["research_lab"]["frame_reports"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            consolidated["opportunity_unification"]["status"],
+            "available"
+        );
+        assert_eq!(
+            consolidated["opportunity_unification"]["policy"],
+            "HierarchicalConfirmation"
+        );
+        assert_eq!(consolidated["kronos_forecast"]["status"], "not_requested");
         assert!(
             consolidated["structure_context"].is_object()
                 || consolidated["structure_context"].is_null()

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 analytics-core = { workspace = true }
+hierarchical-intelligence = { workspace = true }
 market-data = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

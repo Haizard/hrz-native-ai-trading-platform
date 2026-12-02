@@ -602,6 +602,22 @@
       close();
       if (shell().go) shell().go("community");
     });
+    // Phone-only: the three sheet doors moved out of the instrument bar and
+    // into this menu. Pressing the hidden toggle keeps the shell's own state
+    // and keyboard handling in charge; this is only another way to reach it.
+    for (const [itemId, toggleId] of [
+      ["moreWatchlist", "watchlistToggle"],
+      ["moreInspector", "inspectorToggle"],
+      ["moreDock", "dockToggle"],
+    ]) {
+      const item = byId(itemId);
+      if (!item) continue;
+      item.addEventListener("click", () => {
+        close();
+        const toggle = byId(toggleId);
+        if (toggle && !toggle.disabled) toggle.click();
+      });
+    }
     byId("moreShot").addEventListener("click", async () => {
       close();
       const message = await app().saveScreenshot();

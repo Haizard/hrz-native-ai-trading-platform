@@ -16,7 +16,7 @@ use crate::disciplines::{analyze_hidden_state, analyze_structure};
 use crate::forecast::{bootstrap_forecast, ForecastSpec};
 use crate::hierarchy::Direction;
 use crate::market_mechanics::{estimate_dealer_state, estimate_participant_mix};
-use crate::multiscale::MultiTimeframeObservation;
+use crate::multiscale::{MultiTimeframeObservation, TimeframeObservation};
 use crate::types::{Candle, Timeframe};
 
 /// The six engines, in the order the research programme defines them.
@@ -87,6 +87,17 @@ pub struct ScenarioSummary {
     pub steps: usize,
 }
 
+/// Research findings computed independently for one completed timeframe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabFrameReport {
+    /// Resolution analyzed.
+    pub timeframe: Timeframe,
+    /// Findings supported by this frame's completed candles.
+    pub findings: Vec<LabFinding>,
+    /// Seeded scenario cone for this frame, when enough returns are available.
+    pub scenario: Option<ScenarioSummary>,
+}
+
 /// Result of running all six engines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LabReport {
@@ -96,9 +107,13 @@ pub struct LabReport {
     pub decision_timestamp: i64,
     /// One finding per engine.
     pub findings: Vec<LabFinding>,
+    /// Per-timeframe findings and scenario summaries, ordered coarse-to-fine.
+    #[serde(default)]
+    pub frame_reports: Vec<LabFrameReport>,
     /// Scenario cone, when the bootstrap engine had enough returns.
     pub scenarios: Option<ScenarioSummary>,
-    /// Majority direction of the evidence engines; neutral on a tie.
+    /// Majority direction of finest-frame and cross-scale evidence findings;
+    /// neutral on a tie. This is a research summary, not a trade signal.
     pub consensus: Direction,
     /// Statements about what this run does not establish.
     pub limitations: Vec<String>,
@@ -165,11 +180,7 @@ fn participant_finding(candles: &[Candle], timeframe: Timeframe) -> LabFinding {
     }
 }
 
-fn structural_finding(
-    observation: &MultiTimeframeObservation,
-    min_bars: usize,
-) -> Option<LabFinding> {
-    let frame = observation.lowest()?;
+fn structural_finding(frame: &TimeframeObservation, min_bars: usize) -> Option<LabFinding> {
     if frame.completed().len() < min_bars {
         return None;
     }
@@ -183,11 +194,7 @@ fn structural_finding(
     })
 }
 
-fn market_state_finding(
-    observation: &MultiTimeframeObservation,
-    min_bars: usize,
-) -> Option<LabFinding> {
-    let frame = observation.lowest()?;
+fn market_state_finding(frame: &TimeframeObservation, min_bars: usize) -> Option<LabFinding> {
     if frame.completed().len() < min_bars {
         return None;
     }
@@ -238,12 +245,9 @@ fn information_finding(observation: &MultiTimeframeObservation) -> Option<LabFin
 }
 
 fn scenario_finding(
-    observation: &MultiTimeframeObservation,
+    frame: &TimeframeObservation,
     config: &LabConfig,
 ) -> (Option<LabFinding>, Option<ScenarioSummary>) {
-    let Some(frame) = observation.lowest() else {
-        return (None, None);
-    };
     let closes: Vec<f64> = frame
         .completed()
         .iter()
@@ -302,21 +306,36 @@ fn validation_finding() -> LabFinding {
 /// requirement instead of scoring an unlabelled observation.
 #[must_use]
 pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> LabReport {
-    let mut findings = Vec::with_capacity(ENGINE_NAMES.len());
-    if let Some(finding) = structural_finding(observation, config.min_bars) {
-        findings.push(finding);
-    }
-    if let Some(frame) = observation.lowest() {
-        findings.push(participant_finding(frame.completed(), frame.timeframe));
-    }
-    if let Some(finding) = market_state_finding(observation, config.min_bars) {
-        findings.push(finding);
-    }
+    let frame_reports: Vec<_> = observation
+        .frames
+        .iter()
+        .map(|frame| {
+            let mut findings = Vec::with_capacity(4);
+            if let Some(finding) = structural_finding(frame, config.min_bars) {
+                findings.push(finding);
+            }
+            findings.push(participant_finding(frame.completed(), frame.timeframe));
+            if let Some(finding) = market_state_finding(frame, config.min_bars) {
+                findings.push(finding);
+            }
+            let (scenario_finding, scenario) = scenario_finding(frame, config);
+            if let Some(finding) = scenario_finding {
+                findings.push(finding);
+            }
+            LabFrameReport {
+                timeframe: frame.timeframe,
+                findings,
+                scenario,
+            }
+        })
+        .collect();
+    let finest_timeframe = observation.lowest().map(|frame| frame.timeframe);
+    let finest_report = frame_reports
+        .iter()
+        .find(|report| Some(report.timeframe) == finest_timeframe);
+    let scenarios = finest_report.and_then(|report| report.scenario.clone());
+    let mut findings = finest_report.map_or_else(Vec::new, |report| report.findings.clone());
     if let Some(finding) = information_finding(observation) {
-        findings.push(finding);
-    }
-    let (scenario, scenarios) = scenario_finding(observation, config);
-    if let Some(finding) = scenario {
         findings.push(finding);
     }
     findings.push(validation_finding());
@@ -341,6 +360,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
         instrument_id: observation.instrument_id.clone(),
         decision_timestamp: observation.decision_timestamp,
         findings,
+        frame_reports,
         scenarios,
         consensus,
         limitations: vec![
@@ -348,6 +368,7 @@ pub fn run_lab(observation: &MultiTimeframeObservation, config: &LabConfig) -> L
             "participant behaviour is a volume heuristic, not participant identification"
                 .to_string(),
             "scenario cones are resampled history, not forecasts of a fitted model".to_string(),
+            "per-frame findings are not merged into a cross-frame directional vote".to_string(),
             "no engine in this report was validated against out-of-sample outcomes".to_string(),
         ],
     }
@@ -400,6 +421,34 @@ mod tests {
         }
         assert_eq!(report.findings.len(), 6);
         assert!(report.scenarios.is_some());
+    }
+
+    #[test]
+    fn frame_findings_are_computed_for_each_requested_timeframe() {
+        let report = run_lab(&observation(true), &LabConfig::default());
+        assert_eq!(
+            report
+                .frame_reports
+                .iter()
+                .map(|frame| frame.timeframe)
+                .collect::<Vec<_>>(),
+            vec![Timeframe::H1, Timeframe::M15, Timeframe::M1]
+        );
+        for frame in &report.frame_reports {
+            assert!(frame
+                .findings
+                .iter()
+                .any(|finding| finding.engine == "participant_behaviour"));
+            assert!(frame
+                .findings
+                .iter()
+                .any(|finding| finding.engine == "structural_discovery"));
+            assert!(frame
+                .findings
+                .iter()
+                .any(|finding| finding.engine == "market_state"));
+            assert!(frame.scenario.is_some());
+        }
     }
 
     #[test]
@@ -458,6 +507,10 @@ mod tests {
             .iter()
             .all(|f| f.engine != "structural_discovery"));
         assert!(report.findings.iter().all(|f| f.engine != "market_state"));
+        assert!(report.frame_reports[0]
+            .findings
+            .iter()
+            .all(|f| f.engine != "structural_discovery" && f.engine != "market_state"));
         assert!(report
             .findings
             .iter()

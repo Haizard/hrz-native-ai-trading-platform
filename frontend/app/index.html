@@ -27,11 +27,13 @@
 <link rel="stylesheet" href="/assets/styles/community.css">
 <link rel="stylesheet" href="/assets/styles/account.css">
 <link rel="stylesheet" href="/assets/styles/public.css">
-<link rel="stylesheet" href="/assets/styles/responsive.css">
 <link rel="stylesheet" href="/assets/styles/luxalgo-theme.css">
 <link rel="stylesheet" href="/assets/styles/production.css">
 <link rel="stylesheet" href="/assets/styles/workspace.css">
 <link rel="stylesheet" href="/assets/styles/chart.css">
+<!-- responsive.css must come last: every rule in it is an override of a
+     page stylesheet, and chart.css has its own narrow-screen block. -->
+<link rel="stylesheet" href="/assets/styles/responsive.css">
 <link rel="preload" as="font" type="font/woff2" href="/assets/fonts/inter-var.woff2" crossorigin>
 <link rel="preload" as="font" type="font/woff2" href="/assets/fonts/jetbrains-mono-var.woff2" crossorigin>
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
@@ -4801,6 +4803,21 @@
     <div class="barPopStack" id="moreGroups"></div>
   </div>
   <div class="barPopList">
+    <!-- On a phone the sheet toggles leave the instrument bar for this menu,
+         so the symbol and all five timeframes have room to stay visible. They
+         call the same buttons behind the scenes -- one wiring, one state. -->
+    <button id="moreWatchlist" class="barPopItem phoneOnlyItem" type="button">
+      <span class="barPopIcon" data-icon="panel-left"></span>
+      <span class="barPopMain">Watchlist</span>
+    </button>
+    <button id="moreInspector" class="barPopItem phoneOnlyItem" type="button">
+      <span class="barPopIcon" data-icon="panel-right"></span>
+      <span class="barPopMain">AI analyst</span>
+    </button>
+    <button id="moreDock" class="barPopItem phoneOnlyItem" type="button">
+      <span class="barPopIcon" data-icon="panel-bottom"></span>
+      <span class="barPopMain">Bottom dock</span>
+    </button>
     <button id="moreCvd" class="barPopItem" type="button" aria-pressed="false">
       <span class="barPopIcon" data-icon="eye"></span>
       <span class="barPopMain">Colour-blind candles</span>

@@ -177,18 +177,41 @@ requires each historical outcome to carry its prediction timeframe and reports
 each frame independently. Its current market hierarchy is context only and does
 not alter historical calibration samples.
 
-`analyze_market_conclusion` computes the statistical and market-structure
-hierarchies, an applicable
-specialized profile, jump activity, and optional historical calibration in one
-call. It returns all detailed reports plus a deterministic
+`analyze_market_conclusion` computes the statistical, market-structure, and
+seven-engine Markov hierarchies, an applicable specialized profile, jump
+activity, the per-timeframe research lab, and optional historical calibration
+and hierarchical-confirmation opportunity policy in one call. It returns all
+detailed reports plus a deterministic
 `ConsolidatedMarketConclusion`.
-The hierarchy supplies the directional context; a scanner proposal and
-specialized evidence can align or conflict with it; jump activity remains
-non-directional; calibration only qualifies historical reliability and never
-changes the direction. The summary does not average these unlike measurements into a probability. Calibration
+The statistical hierarchy supplies the primary directional context; Markov,
+structure, indicator-family, scanner, specialized, pattern, liquidity, and
+order-flow reports can align or conflict with it. An opposing Markov direction
+makes the conclusion mixed, but Markov probabilities are not averaged with
+statistical evidence. Research-lab findings and seeded scenarios remain
+hypotheses, not directional votes. Jump activity remains non-directional;
+calibration only qualifies historical reliability and never changes the
+direction. The summary does not average these unlike measurements into a
+probability. Calibration
 observations are optional, must be real settled outcomes, and must match the
 finest decision timeframe because the tool has one current evidence score to
 calibrate; absent or insufficient samples are reported explicitly.
+
+The research lab now returns separate structural, participant-heuristic,
+hidden-state, and bootstrap-scenario findings for each requested timeframe.
+Its legacy `findings` and consensus remain a compact finest-frame/cross-scale
+summary for compatibility; the master thesis reads the per-frame reports and
+does not treat that consensus as a trade signal. Kronos forecasts can be added
+with `include_kronos_forecast=true`; pretrained inference runs independently
+on each requested frame and remains a scenario rather than a directional vote.
+The master does not fit the hierarchical HMM or train any model from market
+history.
+
+The master also returns the existing `MarketState` for each synchronized frame,
+including CVD, VWAP, value-area profile, and structure with provenance. These
+are diagnostics, not additional votes. If the trade-tick query is empty or
+fails, the frame still reports candle-derived fields, but its rendered
+absorption and imbalance lists are cleared and tick availability is explicit;
+the separate top-down order-flow lane continues to use real trades only.
 
 The same master call now evaluates the indicator heatmap on the validated
 observation's completed candles. Its five chart concept families (trend,
@@ -240,6 +263,10 @@ against outcomes from that same timeframe. These samples add evidence to the
 thesis but do not change scanner ranking or price geometry; conflicts between
 the proposed setup and top-down context are stated in the conclusion.
 When history is unavailable, the thesis labels calibration as unavailable.
+It also includes Markov alignment and frame-local research findings in its
+evidence, plus a separate hierarchical-confirmation opportunity-policy
+decision. Auto-thesis is candle-only, so it explicitly labels tick-based
+diagnostics unavailable; it does not run optional Kronos inference.
 
 ## What is explicitly not claimed
 

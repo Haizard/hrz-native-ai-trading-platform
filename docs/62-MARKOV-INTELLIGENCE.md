@@ -44,12 +44,27 @@ returns, regime history, ATR reference, horizon and discount factor.
 engine is also public on its own, so a caller can use Markov regime evidence
 without pulling in the MDP or CTMC.
 
+The agent's `analyze_markov_hierarchy` runs this report independently on every
+requested completed timeframe and conditions the finest-frame regime
+probabilities on the coarser reports. `analyze_market_conclusion` includes that
+hierarchy, retains its per-frame report, and compares its conditioned direction
+with the statistical hierarchy. An opposing direction makes the conclusion
+mixed; probabilities are not averaged across model families. If the Markov
+calculation cannot run for the requested ladder, the master reports the reason
+as unavailable rather than substituting a fallback. Markov input features,
+including delta, are derived from candles and their buy/sell split; they are
+not trade-tick aggressor evidence and are kept distinct from the master's
+trade-backed footprint lane.
+
 ## Boundaries
 
 - No LLM, no network, no broker, no clock: this is a pure computation crate.
 - An MDP policy is a **proposal**. The risk gate and `LiveAuthorization` remain
   the only execution authority.
 - All probabilities are evidence scores, not calibrated win probabilities.
+- The hierarchy is deterministic coupling of independent per-frame Markov
+  analyses, not a fitted hierarchical HMM. The explicit `fit_hierarchical_hmm`
+  tool remains separate and is not run by the master or thesis workflow.
 - Kronos and other heavy models are deliberately not included; this crate runs
   cheaply beside the Rust core.
 
