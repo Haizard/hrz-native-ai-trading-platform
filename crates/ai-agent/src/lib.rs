@@ -38,6 +38,7 @@ pub mod captures;
 // docs/39: where the registry's declared answers meet the window's observed
 // facts, so a tool result can carry its provenance.
 pub mod capability_view;
+mod context_budget;
 pub mod evidence;
 pub mod chart_context;
 pub mod error;

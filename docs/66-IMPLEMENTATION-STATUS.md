@@ -208,11 +208,16 @@ The zones have a fixed width — six decision-timeframe bars behind and twenty-f
 Confidence is robust to provider formatting: any nested field whose name
 contains "confidence" is accepted as a number or percentage string, and when no
 value is supplied Rust derives one from the cited check statuses instead of
-rejecting the thesis. The Core Analytics prelude runs `analyze_multiscale`,
-`analyze_heatmap`, `analyze_markov_hierarchy`, `fit_hierarchical_hmm`,
-`reverse_engineer_market`, `kronos_forecast` and `unify_opportunities` in Rust
-on every run before the model speaks, so the platform's own evidence is always
-present in the trace and handed to the model as a tool result. The
+rejecting the thesis. The Core Analytics prelude runs one canonical
+`analyze_market_conclusion` report before the model speaks. The full report
+remains in provenance, while a staged, byte-bounded projection is sent as
+organized environment, location, confirmation and research context; focused
+tools remain available for details. Other model-facing tool results are
+compacted, and older complete exchanges are pruned while retaining the
+original request, canonical brief and newest exchanges that fit the history
+budget. This reduces repeated context without erasing audit evidence.
+OpenAI-compatible tool results retain their function names for providers that
+require them. The
 thesis instruction requires reviewing `research_lab.frame_reports[].advanced`
 and `research_lab.cross_scale_advanced`, using applicable findings and
 limitations in its checks, and keeping these research metrics separate from

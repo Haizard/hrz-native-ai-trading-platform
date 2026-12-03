@@ -385,6 +385,7 @@ impl From<&Message> for WireMessage {
                     tool_use_id,
                     content,
                     is_error,
+                    ..
                 } => {
                     // `status` is optional; sending it on every result makes
                     // failures visible to the model instead of silent.
@@ -534,6 +535,7 @@ mod tests {
                 },
                 Message::tool_results(vec![ToolResult {
                     tool_use_id: "t1".into(),
+                    tool_name: Some("get_volume_profile".into()),
                     content: json!({"poc": 103250.5}),
                     is_error: false,
                 }]),

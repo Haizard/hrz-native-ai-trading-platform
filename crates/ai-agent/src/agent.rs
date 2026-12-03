@@ -1300,55 +1300,14 @@ impl Agent {
             ctx = ctx.with_capabilities(view.clone());
         }
 
-        // Deterministic Core Analytics prelude: the new engines run in Rust on
-        // this run's ladder before the model speaks. The result is both traced
-        // (so the shell shows the tool was used) and handed to the model as a
-        // tool result, so a provider that ignores its tool list cannot skip
-        // the platform's own evidence.
-        // Deterministic Core Analytics prelude. Every new evidence engine runs
-        // in Rust on this run's ladder before the model speaks. Each call is
-        // traced (success or failure) and successful results are handed to the
-        // model as tool results, so a provider that ignores its tool list
-        // cannot silently skip the platform's own evidence.
-        let prelude_calls: Vec<ToolCall> = vec![
-            ToolCall {
-                id: "core-prelude".into(),
-                name: "analyze_multiscale".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "15m", "5m"],
-                    "discipline": "structure",
-                    "lookback": 120,
-                }),
-            },
-            ToolCall {
-                id: "concepts-prelude".into(),
-                name: "analyze_concepts_multiscale".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "15m", "5m"],
-                    "lookback": 120,
-                }),
-            },
-            ToolCall {
-                id: "heatmap-prelude".into(),
-                name: "analyze_heatmap".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "15m", "5m"],
-                    "lookback": 120,
-                }),
-            },
-            ToolCall {
-                id: "markov-prelude".into(),
-                name: "analyze_markov_hierarchy".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "5m"],
-                    "lookback": 120,
-                }),
-            },
-            ToolCall {
+        // One canonical master report replaces seven overlapping prelude
+        // reports. Its model-facing result is a bounded staged brief; the
+        // unabridged result remains in provenance, and focused tools stay
+        // available when a specific detail is needed.
+        let prelude_calls = if request.mode == crate::modes::AgentMode::Strategy {
+            Vec::new()
+        } else {
+            vec![ToolCall {
                 id: "market-conclusion-prelude".into(),
                 name: "analyze_market_conclusion".into(),
                 input: json!({
@@ -1356,37 +1315,8 @@ impl Agent {
                     "timeframes": ["1h", "15m", "5m"],
                     "lookback": 120,
                 }),
-            },
-            ToolCall {
-                id: "lab-prelude".into(),
-                name: "reverse_engineer_market".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "15m", "5m"],
-                    "lookback": 120,
-                }),
-            },
-            ToolCall {
-                id: "kronos-prelude".into(),
-                name: "kronos_forecast".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframe": "5m",
-                    "lookback": 64,
-                    "horizon": 2,
-                }),
-            },
-            ToolCall {
-                id: "unify-prelude".into(),
-                name: "unify_opportunities".into(),
-                input: json!({
-                    "symbol": request.symbol,
-                    "timeframes": ["1h", "15m", "5m"],
-                    "policy": "Contextual",
-                    "lookback": 120,
-                }),
-            },
-        ];
+            }]
+        };
         // One newest-bar timestamp per symbol so a cached prelude result is
         // reused only while the underlying candles are unchanged.
         let newest_ns = data
@@ -1426,15 +1356,15 @@ impl Agent {
                         }
                     }
                     trace.push(ToolTrace {
-                        tool,
+                        tool: tool.clone(),
                         args,
                         result: result.clone(),
                     });
-                    messages.push(Message::tool_results(vec![ToolResult {
-                        tool_use_id: call.id,
-                        content: result,
-                        is_error: false,
-                    }]));
+                    let model_result = crate::context_budget::for_model(&tool, &result);
+                    messages.push(Message::user(format!(
+                        "Canonical {tool} research brief (full report remains in provenance):\n{}",
+                        model_result
+                    )));
                 }
                 Err(error) => {
                     trace.push(ToolTrace {
@@ -1674,7 +1604,7 @@ impl Agent {
                 .llm
                 .complete(LlmRequest {
                     system: Some(system.clone()),
-                    messages: messages.clone(),
+                    messages: crate::context_budget::bounded_history(&messages),
                     tools: turn_tools,
                     tool_choice,
                     max_tokens: self.config.max_tokens,
@@ -1761,6 +1691,7 @@ impl Agent {
                     if !drawing_allowed && !review_allowed {
                         results.push(ToolResult {
                             tool_use_id: call.id.clone(),
+                            tool_name: Some(call.name.clone()),
                             content: json!({
                                 "accepted": false,
                                 "error": format!(
@@ -1988,6 +1919,7 @@ impl Agent {
                     });
                     messages.push(Message::tool_results(vec![ToolResult {
                         tool_use_id: call.id.clone(),
+                        tool_name: Some(call.name.clone()),
                         content: json!({
                             "accepted": false,
                             "error": "a successful analyze_market_conclusion result is required before accepting a thesis",
@@ -2008,10 +1940,11 @@ impl Agent {
                             });
                             messages.push(Message::tool_results(vec![ToolResult {
                                 tool_use_id: call.id.clone(),
+                                tool_name: Some(call.name.clone()),
                                 content: json!({
                                     "accepted": false,
                                     "error": err.to_string(),
-                                    "instruction": "Call submit_thesis again with ALL required fields: symbol, timeframe, direction, confidence_pct as a number from 0 to 100, entry, stop, target, invalidation, higher_timeframe_checks, order_flow_checks.",
+                                    "instruction": "Call submit_thesis again with symbol, timeframe, direction, confidence_pct, invalidation, higher_timeframe_checks, order_flow_checks, and analysis_gaps. Include entry, stop, and target only for a directional thesis. Every analysis_gaps item must include skill, rule, affected_check_labels, missing_logic, why_unavailable, and concept_indicator_request.",
                                 }),
                                 is_error: true,
                             }]));
@@ -2020,7 +1953,7 @@ impl Agent {
                         return Err(err);
                     }
                 };
-                if !has_staged_market_research_checks(&thesis) {
+                if thesis.analysis_gaps.is_empty() && !has_staged_market_research_checks(&thesis) {
                     if last {
                         return Err(AgentError::ToolFailed {
                             tool: "submit_thesis".into(),
@@ -2033,6 +1966,7 @@ impl Agent {
                     });
                     messages.push(Message::tool_results(vec![ToolResult {
                         tool_use_id: call.id.clone(),
+                        tool_name: Some(call.name.clone()),
                         content: json!({
                             "accepted": false,
                             "error": "the thesis omitted a grounded staged market-research check",
@@ -2053,7 +1987,12 @@ impl Agent {
                 // below: rejected with the reason while a turn remains,
                 // accepted on the last turn rather than failing the question
                 // over a missing drawing.
-                if can_draw && skill_requires_drawing && !drew_this_run && !last {
+                if thesis.analysis_gaps.is_empty()
+                    && can_draw
+                    && skill_requires_drawing
+                    && !drew_this_run
+                    && !last
+                {
                     tracing::warn!(
                         target: "ai_agent",
                         skill = %skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" + "),
@@ -2064,6 +2003,7 @@ impl Agent {
                     });
                     messages.push(Message::tool_results(vec![ToolResult {
                         tool_use_id: call.id.clone(),
+                        tool_name: Some(call.name.clone()),
                         content: json!({
                             "accepted": false,
                             "error": "the loaded skill's rules say DRAW, and no drawing \
@@ -2096,7 +2036,11 @@ impl Agent {
                 // answer, so a run that asked and submitted at once has been
                 // shown nothing -- and the skipped row is the honest record of
                 // that, not a claim about a pass it never saw.
-                if marked_review_owed && marked_frames_seen == 0 && !marked_refusal_used {
+                if thesis.analysis_gaps.is_empty()
+                    && marked_review_owed
+                    && marked_frames_seen == 0
+                    && !marked_refusal_used
+                {
                     marked_refusal_used = true;
                     trace.push(ToolTrace {
                         tool: "review_marked_charts".into(),
@@ -2126,6 +2070,7 @@ impl Agent {
                         });
                         messages.push(Message::tool_results(vec![ToolResult {
                             tool_use_id: call.id.clone(),
+                            tool_name: Some(call.name.clone()),
                             content: serde_json::json!({
                                 "accepted": false,
                                 "error": "no marked frame has been seen this run -- the \
@@ -2146,6 +2091,9 @@ impl Agent {
                 // correct the levels. Failing outright would throw away a
                 // question the user already waited a minute for, over a stop
                 // that is one number wrong.
+                if !thesis.analysis_gaps.is_empty() {
+                    thesis.withhold_for_analysis_gaps();
+                }
                 if let Err(err @ AgentError::Ungrounded(_)) = thesis.finalize(&range) {
                     if !last {
                         tracing::warn!(target: "ai_agent", %err, "thesis rejected, asking for a correction");
@@ -2154,6 +2102,7 @@ impl Agent {
                         });
                         messages.push(Message::tool_results(vec![ToolResult {
                             tool_use_id: call.id.clone(),
+                            tool_name: Some(call.name.clone()),
                             content: json!({
                                 "accepted": false,
                                 "error": err.to_string(),
@@ -2343,6 +2292,16 @@ impl Agent {
                 continue;
             }
             let mut results_message = Message::tool_results(results);
+            for block in &mut results_message.content {
+                if let ContentBlock::ToolResult {
+                    tool_name: Some(tool),
+                    content,
+                    ..
+                } = block
+                {
+                    *content = crate::context_budget::for_model(tool, content);
+                }
+            }
             results_message.content.extend(visual_blocks);
             messages.push(results_message);
         }
@@ -2486,6 +2445,7 @@ impl Agent {
                 messages.push(response.message.clone());
                 messages.push(Message::tool_results(vec![ToolResult {
                     tool_use_id: call.id.clone(),
+                    tool_name: Some(call.name.clone()),
                     content: json!({
                         "valid": false,
                         "error": "`yaml` must be a string -- send the strategy document itself, not an object.",
@@ -2550,6 +2510,7 @@ impl Agent {
                 messages.push(response.message.clone());
                 messages.push(Message::tool_results(vec![ToolResult {
                     tool_use_id: call.id.clone(),
+                    tool_name: Some(call.name.clone()),
                     content: json!({
                         "valid": false,
                         "error": error,
@@ -2797,6 +2758,7 @@ impl Agent {
                 });
                 ToolResult {
                     tool_use_id: call.id.clone(),
+                    tool_name: Some(call.name.clone()),
                     content: result,
                     is_error: false,
                 }
@@ -2807,6 +2769,7 @@ impl Agent {
                 tracing::debug!(target: "ai_agent", tool = %call.name, error = %err, "tool error returned to model");
                 ToolResult {
                     tool_use_id: call.id.clone(),
+                    tool_name: Some(call.name.clone()),
                     content: json!({"error": err.to_string()}),
                     is_error: true,
                 }
@@ -2863,6 +2826,19 @@ fn ask_system_prompt(
     out.push_str(
         "2. You never infer a level from the shape of a chart. You read it from \
          the data the tools returned.\n",
+    );
+    out.push_str(
+        "        2a. Map every selected skill rule to the tools and attached indicator \
+        readings that can evaluate it; use that evidence and cite its actual \
+        source in the check. Never invent or approximate a missing formula, \
+        detector, threshold or input. If a required calculation is \
+         unavailable, preserve its affected check as unknown and submit an \
+         `analysis_gaps` item that names the skill and exact rule, states what \
+         check label(s) depend on it, what logic is missing and why available \
+         evidence cannot evaluate it, and gives a concrete custom-indicator \
+         request. Set direction to none and \
+         omit trade levels; do not draw or store a trade plan. The user can \
+         build the indicator, attach it, and rerun the skill.\n",
     );
     out.push_str(
         "3. You answer by calling `submit_thesis`. Its fields are the product. \
@@ -3125,10 +3101,14 @@ fn ask_system_prompt(
             out.push_str(
                 "\nThe DRAW rules above are requirements: the thesis is not \
                  complete until the patterns they name exist on the chart via \
-                 create_drawing. A submission with no drawing is sent back. \
-                 Draw as you analyze -- the answer phase keeps the drawing tools \
-                 available only until the first object lands, so leaving all \
-                 drawing to the end risks the budget.\n",
+                 create_drawing when their logic is supported. First verify \
+                 each rule can be evaluated with available tools/readings. If \
+                 you report an `analysis_gaps` item, do not draw that unsupported \
+                 pattern or trade plan; a missing drawing does not invalidate \
+                 the honest stand-aside result. Otherwise, draw as you analyze -- \
+                 the answer phase keeps the drawing tools available only until \
+                 the first object lands, so leaving all drawing to the end risks \
+                 the budget.\n",
             );
         }
         // The gaps the contract check surfaced (preferred/degraded misses)
@@ -4481,6 +4461,7 @@ fn synthesize_stand_aside(
         stop: PriceZone::default(),
         target: PriceZone::default(),
         risk_reward: 0.0,
+        analysis_gaps: Vec::new(),
         invalidation: "stand-aside: the run produced no structured thesis".into(),
         skill_used: None, // set by the caller, which holds the loaded skill
         historical_similar_setups: None,
@@ -4682,6 +4663,32 @@ mod tests {
         }
     }
 
+    fn thesis_call_with_analysis_gap() -> LlmResponse {
+        let mut response = thesis_call(100_100.0, 100_000.0, 100_400.0);
+        let Some(ContentBlock::ToolUse { input, .. }) = response.message.content.first_mut() else {
+            panic!("the scripted response must submit a thesis");
+        };
+        let input = input
+            .as_object_mut()
+            .expect("the thesis submission must be an object");
+        input.remove("entry");
+        input.remove("stop");
+        input.remove("target");
+        input["order_flow_checks"][1]["status"] = json!("pass");
+        input.insert(
+            "analysis_gaps".into(),
+            json!([{
+                "skill": "Custom impulse skill",
+                "rule": "Enter only when the impulse score exceeds 80",
+                "affected_check_labels": ["confirmation"],
+                "missing_logic": "the impulse score calculation",
+                "why_unavailable": "no available tool or attached indicator computes the score",
+                "concept_indicator_request": "Define an indicator for the impulse score using trader-approved inputs and thresholds"
+            }]),
+        );
+        response
+    }
+
     fn agent(responses: Vec<LlmResponse>) -> Agent {
         Agent::new(
             Arc::new(ScriptedClient::new(responses)),
@@ -4731,6 +4738,33 @@ mod tests {
                 || t.tool == "evidence_summary"
         }));
         assert!(!answer.thesis.narrative.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_skill_calculation_returns_stand_aside_without_levels() {
+        let source = Fixture::new();
+        let agent = agent(vec![thesis_call_with_analysis_gap()]);
+
+        let answer = agent
+            .ask(
+                &AskRequest::new("BTCUSDT", "apply my impulse skill"),
+                &source,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(answer.turns, 1, "an explicit gap is a completed response");
+        assert_eq!(answer.thesis.direction, crate::thesis::Bias::None);
+        assert_eq!(answer.thesis.entry, PriceZone::default());
+        assert_eq!(answer.thesis.stop, PriceZone::default());
+        assert_eq!(answer.thesis.target, PriceZone::default());
+        assert_eq!(answer.thesis.analysis_gaps.len(), 1);
+        assert!(answer.thesis.narrative.contains("Analysis is blocked"));
+        assert!(answer.thesis.narrative.contains("trader-approved inputs"));
+        assert_eq!(
+            answer.thesis.order_flow_checks[1].status,
+            crate::thesis::CheckStatus::Unknown
+        );
     }
 
     /// The user's resolution joins the ladder rather than replacing it.
@@ -6384,7 +6418,10 @@ invalidation: []
             .await
             .expect("thesis completes");
         assert_eq!(answer.thesis.direction, crate::thesis::Bias::Long);
-        assert!(answer.thesis.narrative.contains("analyze_multiscale"));
+        assert!(answer
+            .thesis
+            .narrative
+            .contains("analyze_market_conclusion"));
         assert!(answer
             .trace
             .iter()
@@ -6392,7 +6429,7 @@ invalidation: []
         assert!(answer
             .trace
             .iter()
-            .any(|entry| entry.tool == "analyze_concepts_multiscale"));
+            .any(|entry| entry.tool == "analyze_market_conclusion"));
         let created = writer.created.lock().expect("lock poisoned").clone();
         assert_eq!(
             created.len(),

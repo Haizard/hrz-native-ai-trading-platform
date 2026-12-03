@@ -380,14 +380,19 @@ fn message_to_wire(message: &Message) -> Vec<Value> {
             })),
             ContentBlock::ToolResult {
                 tool_use_id,
+                tool_name,
                 content,
                 ..
             } => {
-                pending_results.push(json!({
+                let mut result = json!({
                     "role": "tool",
                     "tool_call_id": tool_use_id,
                     "content": content.to_string(),
-                }));
+                });
+                if let Some(name) = tool_name {
+                    result["name"] = json!(name);
+                }
+                pending_results.push(result);
             }
         }
     }
@@ -955,6 +960,7 @@ mod tests {
                 },
                 Message::tool_results(vec![ToolResult {
                     tool_use_id: "t1".into(),
+                    tool_name: Some("get_volume_profile".into()),
                     content: json!({"poc": 103250.5}),
                     is_error: false,
                 }]),
@@ -1114,6 +1120,7 @@ mod tests {
                 },
                 ContentBlock::ToolResult {
                     tool_use_id: "t9".into(),
+                    tool_name: Some("get_cvd".into()),
                     content: json!({"cvd": 1.0}),
                     is_error: false,
                 },
@@ -1125,6 +1132,7 @@ mod tests {
         assert_eq!(wire[0]["tool_calls"][0]["id"], "t9");
         assert_eq!(wire[1]["role"], "tool");
         assert_eq!(wire[1]["tool_call_id"], "t9");
+        assert_eq!(wire[1]["name"], "get_cvd");
     }
 
     #[tokio::test]

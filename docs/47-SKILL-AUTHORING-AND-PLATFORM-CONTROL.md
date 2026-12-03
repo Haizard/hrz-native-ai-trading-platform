@@ -8,11 +8,12 @@ detector per trading concept, and it does not ask traders to write code or a
 document grammar. A trader **describes their skill in normal language** — any
 length, any messiness — and the platform builds the skill **with** them,
 step by step, then saves it as a pure-language skill. From then on the AI
-agent reads the skill, finds the pattern in the candles itself, and draws the
-zones on the chart.
+agent applies the skill using the registered analysis tools and active chart
+indicator readings, then draws supported findings on the chart.
 
-No code is generated. No concept grammar is exposed. The skill is language;
-the agent is the detector; the rect and the trendline are the renderers.
+The skill is language; the tools and indicators perform measurable logic; the
+rect and trendline are renderers. The agent must not invent a detector or
+calculation that the available tools do not provide.
 
 ## What already carries the weight
 
@@ -46,6 +47,8 @@ The flow:
    - the entry trigger (first touch / close into the zone / rejection
      candle), stop placement, target logic,
    - preferred markets, timeframes, sessions,
+   - any custom calculation's exact inputs, lookback, conditions and
+     thresholds, without claiming it is already supported,
    - **what to draw**: rect for the zone, trendline for structure, a
      position marker for the entry — with the anchor recipe spelled out in
      words.
@@ -82,7 +85,23 @@ pinned skill's rules reach the prompt under its own name so the thesis can
 name which skill each finding came from. Selection (automatic skill matching)
 stays single-skill; pinning is the trader's explicit stack.
 
-## Section 4 — AI platform control
+## Section 4 — Unsupported skill logic
+
+Before issuing a thesis, the agent maps each selected skill rule to the tools
+and indicator readings available for the chart. If required logic is missing,
+it records the exact skill/rule, the affected check labels, the missing
+calculation, why the available evidence cannot evaluate it, and a concrete
+indicator request. Affected checks remain `unknown`; the result is stand-aside
+with no trade levels or trade drawings, and it is not saved as agent memory.
+
+The chat report offers **Build missing indicator**, which opens a separate
+indicator workspace with the exact request and does not compose active concept
+states or overwrite another active indicator as a substitute. The builder must
+clarify unspecified inputs or formulas rather than guess. Once the indicator
+is validated and attached to the chart, the trader can rerun the selected skill
+with its readings. This path does not require training on market data.
+
+## Section 5 — AI platform control
 
 The agent drives the trader's UI through the agent socket, so a trader can
 watch the AI work instead of driving it:
@@ -108,7 +127,7 @@ This is the first brick of the end-state: the trader's skills live in the
 library, the AI opens the charts, draws the zones, narrates the thesis, and
 the trader watches.
 
-## Section 5 — Explicitly later
+## Section 6 — Explicitly later
 
 - **Continuous monitoring**: re-invoking the agent with the active skills as
   new candles arrive (no script to schedule — an agent loop), drawing new
@@ -143,6 +162,10 @@ the trader watches.
 - Multi-pin: agent tests that both skills' rules reach the prompt with
   names; gateway test that `skill_ids` resolves all or fails naming the
   missing one.
+- Unsupported skill logic: parser rejects incomplete gap reports; affected
+  checks become unknown, no directional levels or trade drawing are emitted,
+  and unresolved gaps are not auto-stored. The chat action routes the request
+  to the indicator builder without concept-state composition.
 - UI commands: unit tests on the command envelope; frontend executes
   `open_chart` / `set_chart` against the pane registry.
 - End to end: author an FVG skill in a scripted client, pin it, ask, and

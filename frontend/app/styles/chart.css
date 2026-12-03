@@ -1249,6 +1249,55 @@
   letter-spacing: 0.1em;
 }
 
+.analysis-gaps ul {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.analysis-gap {
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg-canvas);
+}
+
+.analysis-gap > div {
+  display: grid;
+  gap: 3px;
+  color: var(--text-1);
+  font-size: var(--text-2xs);
+}
+
+.analysis-gap > div span,
+.analysis-gap p {
+  color: var(--text-2);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.analysis-gap p {
+  margin: 7px 0 0;
+}
+
+.analysis-gap__build {
+  margin-top: 9px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-1);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font: 600 10px/1.2 var(--font-ui);
+  cursor: pointer;
+}
+
+.analysis-gap__build:hover {
+  border-color: var(--accent);
+}
+
 .report__count {
   color: var(--text-2);
   font-family: var(--font-mono);

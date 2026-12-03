@@ -225,6 +225,9 @@ pub fn render_recall(rows: &[MemoryRow]) -> String {
 /// before it got here.
 #[must_use]
 pub fn facts_from_thesis(thesis: &TradeThesis) -> Vec<NewMemory> {
+    if !thesis.analysis_gaps.is_empty() {
+        return Vec::new();
+    }
     let side = match thesis.direction {
         Bias::Long => Some("long"),
         Bias::Short => Some("short"),
@@ -353,6 +356,21 @@ mod tests {
                 facts.iter().map(|f| &f.key).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn a_thesis_with_unresolved_skill_logic_is_not_auto_stored() {
+        let mut thesis = test_thesis();
+        thesis.analysis_gaps.push(crate::thesis::AnalysisGap {
+            skill: "Custom skill".into(),
+            rule: "Use an unsupported score".into(),
+            affected_check_labels: vec!["confirmation".into()],
+            missing_logic: "score calculation".into(),
+            why_unavailable: "no tool computes it".into(),
+            concept_indicator_request: "Define the score indicator".into(),
+        });
+
+        assert!(facts_from_thesis(&thesis).is_empty());
     }
 
     /// A minimal grounded thesis, local to this module: the shared fixture

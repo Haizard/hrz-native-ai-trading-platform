@@ -10414,6 +10414,7 @@ function escapeHtml(value) {
 /// A string rather than a write to the DOM, because the transcript holds one
 /// per turn and needs to compose them.
 function thesisHtml(t) {
+  const hasDirectionalPlan = ["long", "short"].includes(String(t.direction || "").toLowerCase());
   const checks = [...(t.higher_timeframe_checks || []), ...(t.order_flow_checks || [])]
     .map(
       (check) => `<li>
@@ -10452,9 +10453,9 @@ function thesisHtml(t) {
     <dl class="kv">
       <dt>direction</dt><dd>${t.direction}</dd>
       <dt>confidence</dt><dd>${t.confidence_pct.toFixed(0)}%</dd>
-      <dt>entry</dt><dd>${zoneText(t.entry ?? t.entry_price)}</dd>
-      <dt>stop</dt><dd>${zoneText(t.stop ?? t.stop_price)}</dd>
-      <dt>target</dt><dd>${zoneText(t.target ?? t.target_price)}</dd>
+      <dt>entry</dt><dd>${hasDirectionalPlan ? zoneText(t.entry ?? t.entry_price) : "—"}</dd>
+      <dt>stop</dt><dd>${hasDirectionalPlan ? zoneText(t.stop ?? t.stop_price) : "—"}</dd>
+      <dt>target</dt><dd>${hasDirectionalPlan ? zoneText(t.target ?? t.target_price) : "—"}</dd>
       <dt>R:R</dt><dd>${t.risk_reward.toFixed(2)}</dd>
       <dt>skill</dt><dd>${escapeHtml(t.skill_used || "—")}</dd>
     </dl>
@@ -11563,7 +11564,7 @@ function renderChatMirror() {
       // An answer is a report, not a chat balloon: it is wide, sectioned and
       // read left to right, and squeezing it into a 52ch bubble is what made
       // it clip on both sides of the rail.
-      parts.push(`<div class="msg ai msg--report"><div class="avatar">✦</div>${chatAnswerHtml(turn.answer)}</div>`);
+      parts.push(`<div class="msg ai msg--report"><div class="avatar">✦</div>${chatAnswerHtml(turn.answer, index)}</div>`);
     } else if (turn.error) {
       // A provider chain failure used to land in the bubble verbatim: ~2,000
       // characters of URLs, JSON and rate-limit prose. What a person needs is
@@ -11615,11 +11616,12 @@ function renderChatMirror() {
 /// be readable at 300px and scannable in two seconds, so this is its own
 /// composition: the call at the top, the numbers as tiles, then evidence,
 /// checks and the narrative under small labels.
-function chatAnswerHtml(answer) {
+function chatAnswerHtml(answer, turnIndex) {
   const t = answer.thesis || {};
   const dirRaw = String(t.direction || answer.bias || "none").toLowerCase();
   const dirClass = /long|bull/.test(dirRaw) ? "long" : /short|bear/.test(dirRaw) ? "short" : "flat";
   const dirLabel = dirClass === "flat" ? "No trade" : dirRaw.toUpperCase();
+  const hasDirectionalPlan = dirClass !== "flat";
   const confidence = Number.isFinite(t.confidence_pct) ? `${Math.round(t.confidence_pct)}%` : "—";
   const rr = Number.isFinite(t.risk_reward) ? t.risk_reward.toFixed(2) : "—";
 
@@ -11640,6 +11642,14 @@ function chatAnswerHtml(answer) {
       </li>`;
     })
     .join("");
+  const analysisGaps = Array.isArray(t.analysis_gaps) ? t.analysis_gaps : [];
+  const analysisGapRows = analysisGaps.map((gap, gapIndex) => `<li class="analysis-gap">
+    <div><b>${escapeHtml(gap.skill || "Selected skill")}</b><span>${escapeHtml(gap.rule || "Unmet rule")}</span></div>
+    <p><b>Missing logic:</b> ${escapeHtml(gap.missing_logic || "Not specified")}</p>
+    <p><b>Why unavailable:</b> ${escapeHtml(gap.why_unavailable || "No available tool or indicator reading can evaluate it")}</p>
+    <p><b>Indicator request:</b> ${escapeHtml(gap.concept_indicator_request || "Define an indicator for the missing logic")}</p>
+    <button type="button" class="analysis-gap__build" data-chat-gap-turn="${turnIndex}" data-chat-gap-index="${gapIndex}">Build missing indicator</button>
+  </li>`).join("");
 
   // Provenance is a receipt, not an argument, so each entry gets one line:
   // the tool on the left, what it returned on the right. `prelude_timing` and
@@ -11677,11 +11687,12 @@ function chatAnswerHtml(answer) {
       </div>
     </header>
     <div class="report__levels">
-      <div><small>Entry</small><b>${escapeHtml(zone(t.entry ?? t.entry_price))}</b></div>
-      <div><small>Stop</small><b>${escapeHtml(zone(t.stop ?? t.stop_price))}</b></div>
-      <div><small>Target</small><b>${escapeHtml(zone(t.target ?? t.target_price))}</b></div>
+      <div><small>Entry</small><b>${escapeHtml(hasDirectionalPlan ? zone(t.entry ?? t.entry_price) : "—")}</b></div>
+      <div><small>Stop</small><b>${escapeHtml(hasDirectionalPlan ? zone(t.stop ?? t.stop_price) : "—")}</b></div>
+      <div><small>Target</small><b>${escapeHtml(hasDirectionalPlan ? zone(t.target ?? t.target_price) : "—")}</b></div>
     </div>
     ${checks.length ? `<section class="report__section"><h3>Checks <span class="report__count">${passed}/${checks.length}</span></h3><ul class="rcheck-list">${checkRows}</ul></section>` : ""}
+    ${analysisGapRows ? `<section class="report__section analysis-gaps"><h3>Skill logic unavailable</h3><ul>${analysisGapRows}</ul></section>` : ""}
     ${t.invalidation ? `<section class="report__section"><h3>Invalidation</h3><p class="report__note">${escapeHtml(t.invalidation)}</p></section>` : ""}
     ${t.narrative ? `<section class="report__section"><h3>Narrative</h3><p class="report__prose">${escapeHtml(t.narrative)}</p></section>` : ""}
     ${evidence ? `<details class="report__fold"><summary>Provenance ${(t.provenance || []).filter((e) => e && e.tool && !BOOKKEEPING.has(e.tool)).length}</summary><ul class="revidence-list">${evidence}</ul></details>` : ""}
@@ -12008,7 +12019,7 @@ async function chatAttachFiles(files) {
 }
 /// The agent asked for an indicator. Continue in the selected workspace when
 /// it matches this chart so follow-up requests refine the active revision.
-async function chatRunIndicator(description, attachments) {
+async function chatRunIndicator(description, attachments, options = {}) {
   const working = chatBubble(`<p>Building your indicator — drafting, validating, previewing…</p><div class="skl-line skeleton w70"></div><div class="skl-line skeleton w45"></div>`, "working");
   try {
     // A chat-scoped indicator workspace per symbol+timeframe: find or create it.
@@ -12016,20 +12027,21 @@ async function chatRunIndicator(description, attachments) {
     const timeframe = activeTimeframe();
     const list = await api("/indicator-workspaces");
     const wss = Array.isArray(list) ? list : (list.workspaces || []);
-    let ws = wss.find((w) => w.id === wsActiveId && w.symbol === symbol && w.timeframe === timeframe)
-      || wss.find((w) => w.name === "AI Chat Indicator" && w.symbol === symbol && w.timeframe === timeframe);
+    let ws = options.forceNewWorkspace ? null
+      : wss.find((w) => w.id === wsActiveId && w.symbol === symbol && w.timeframe === timeframe)
+        || wss.find((w) => w.name === "AI Chat Indicator" && w.symbol === symbol && w.timeframe === timeframe);
     if (!ws) {
       ws = await api("/indicator-workspaces", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "AI Chat Indicator", symbol, timeframe }),
+        body: JSON.stringify({ name: options.workspaceName || "AI Chat Indicator", symbol, timeframe }),
       });
     }
     if (ws.active_revision_id) {
       working.querySelector(".bubble").innerHTML = `<p>Refining <b>${escapeHtml(ws.name)}</b> from its active revision…</p><div class="skl-line skeleton w70"></div>`;
     }
-    const conceptStates = activeConceptStateDeclarations(32);
-    if (conceptStates.length && /\b(indicator|plot|visualization)\b/i.test(description) && /\b(concept|state|combine|compose)\b/i.test(description)) {
+    const conceptStates = options.bypassConceptComposition ? [] : activeConceptStateDeclarations(32);
+    if (!options.bypassConceptComposition && conceptStates.length && /\b(indicator|plot|visualization)\b/i.test(description) && /\b(concept|state|combine|compose)\b/i.test(description)) {
       const named = description.match(/\b(?:called|named)\s+["“]?([a-z0-9][a-z0-9 _-]{1,48})/i);
       const name = (named ? named[1].replace(/["”].*$/, "").trim() : "Concept State Indicator").slice(0, 80);
       const states = conceptStates.map((state) => ({
@@ -18679,6 +18691,19 @@ el("authorChips").addEventListener("click", (event) => {
   const chatStream = document.getElementById("wsChat");
   if (chatStream) {
     chatStream.addEventListener("click", (e) => {
+      const gapButton = e.target.closest(".analysis-gap__build");
+      if (gapButton) {
+        const turn = turns[Number(gapButton.dataset.chatGapTurn)];
+        const gap = turn?.answer?.thesis?.analysis_gaps?.[Number(gapButton.dataset.chatGapIndex)];
+        if (gap) {
+          const prompt = `Build a chart indicator for this unsupported rule from my selected trading skill. Do not compose existing concept states, substitute a similar detector, invent formulas, or silently approximate the behavior. If the rule or request leaves any input, formula, lookback, threshold, or plot behavior undefined, ask me to clarify before coding.\n\nSkill: ${gap.skill}\nRule: ${gap.rule}\nMissing logic: ${gap.missing_logic}\nWhy current tools/readings cannot evaluate it: ${gap.why_unavailable}\nRequested indicator behavior: ${gap.concept_indicator_request}\n\nWhen implemented, validate it and attach it to the active chart so its readings can be used when I rerun this skill.`;
+          chatRunIndicator(prompt, null, {
+            bypassConceptComposition: true,
+            forceNewWorkspace: true,
+            workspaceName: `${String(gap.skill || "Skill").slice(0, 60)} Indicator`,
+          });
+        }
+      }
       const btn = e.target.closest(".ws-sweep-btn");
       if (btn && btn.dataset.strategy) runParameterSweep(btn.dataset.strategy, btn);
       const reviewBtn = e.target.closest(".ws-review-btn");

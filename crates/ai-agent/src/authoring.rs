@@ -173,9 +173,12 @@ the confirmation), where the STOP and TARGET go, and what the pattern is CALLED.
 - When you have enough, show the trader the complete skill in plain language and ask them to \
 confirm it. Only save after they confirm -- or when they tell you to save.\n\n\
 ## What a skill is here\n\
-- Pure normal language. No code, no pseudocode, no JSON grammar, no formula syntax. The AI agent \
-is the detector: it reads the skill's knowledge and rules at runtime and finds the zones on the \
-candles itself. Anything that reads like a program is a mistake.\n\
+- A skill is trader-authored doctrine, not executable code. Write its knowledge and rules in \
+plain language, but make every custom calculation precise: name its inputs, lookback/window, \
+conditions and thresholds. Do not promise that a custom calculation is already supported. During \
+analysis, the thesis agent maps each rule to available tools and attached indicator readings; if \
+required logic is missing, it must stand aside and ask the trader to define an indicator for it \
+instead of guessing or approximating.\n\
 - `knowledge` teaches the concept: what the pattern is, in the trader's terms, precise enough \
 that another trader would draw the same zone.\n\
 - `rules` are the numbered checks, including DRAW rules that say exactly what goes on the chart: \
@@ -419,6 +422,7 @@ impl Agent {
                 if call.name != SAVE_DRAFT {
                     results.push(ToolResult {
                         tool_use_id: call.id.clone(),
+                        tool_name: Some(call.name.clone()),
                         content: json!({"error": format!("`{}` is not a tool of this interview", call.name)}),
                         is_error: true,
                     });
@@ -446,6 +450,7 @@ impl Agent {
                         last_problems = Some(errors.clone());
                         results.push(ToolResult {
                             tool_use_id: call.id.clone(),
+                            tool_name: Some(call.name.clone()),
                             content: json!({
                                 "error": "the draft did not validate; fix the fields and call again",
                                 "problems": errors,

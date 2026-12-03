@@ -124,6 +124,25 @@ pub struct ConditionCheck {
     pub source: String,
 }
 
+/// A skill rule that cannot be evaluated with the tools and indicators
+/// available on this chart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisGap {
+    /// Name and version of the skill containing the rule.
+    pub skill: String,
+    /// The exact skill rule that could not be evaluated.
+    pub rule: String,
+    /// Exact check labels whose status depends on this rule.
+    #[serde(default)]
+    pub affected_check_labels: Vec<String>,
+    /// The calculation or detection logic that is missing.
+    pub missing_logic: String,
+    /// Why the current tools and attached indicator readings cannot provide it.
+    pub why_unavailable: String,
+    /// A concrete request the user can send to the indicator builder.
+    pub concept_indicator_request: String,
+}
+
 /// One tool call and its raw result, kept for audit.
 ///
 /// `docs/09`'s done criteria require every numeric field in a thesis to be
@@ -256,6 +275,9 @@ pub struct TradeThesis {
     pub higher_timeframe_checks: Vec<ConditionCheck>,
     /// Order-flow checks on the decision timeframe.
     pub order_flow_checks: Vec<ConditionCheck>,
+    /// Missing skill logic that blocks a reliable directional thesis.
+    #[serde(default)]
+    pub analysis_gaps: Vec<AnalysisGap>,
     /// Planned entry area.
     pub entry: PriceZone,
     /// Planned stop area -- the invalidation *level*, which is why the
@@ -309,6 +331,58 @@ impl TradeThesis {
     #[must_use]
     pub fn has_failed_check(&self) -> bool {
         self.check_tally().1 > 0
+    }
+
+    /// Withhold a trade plan when a selected skill needs unsupported logic.
+    pub fn withhold_for_analysis_gaps(&mut self) {
+        for gap in &self.analysis_gaps {
+            for check in self
+                .higher_timeframe_checks
+                .iter_mut()
+                .chain(self.order_flow_checks.iter_mut())
+            {
+                if gap
+                    .affected_check_labels
+                    .iter()
+                    .any(|label| label.eq_ignore_ascii_case(&check.label))
+                {
+                    check.status = CheckStatus::Unknown;
+                    check.detail = format!(
+                        "Not evaluated: required logic is unavailable. {}",
+                        gap.missing_logic
+                    );
+                }
+            }
+        }
+        self.direction = Bias::None;
+        self.pending = false;
+        self.wait_minutes = None;
+        self.entry = PriceZone::default();
+        self.stop = PriceZone::default();
+        self.target = PriceZone::default();
+        self.risk_reward = 0.0;
+        self.invalidation =
+            "analysis blocked until the missing skill logic is supplied by an attached indicator"
+                .into();
+
+        let mut lines = vec![
+            "Analysis is blocked; no trade setup is issued until the missing skill logic is available.".to_string(),
+        ];
+        for gap in &self.analysis_gaps {
+            lines.push(format!(
+                "{} — rule: {}. Missing: {}. Why unavailable: {}. Create an indicator for: {}",
+                gap.skill,
+                gap.rule,
+                gap.missing_logic,
+                gap.why_unavailable,
+                gap.concept_indicator_request
+            ));
+        }
+        lines.push(
+            "After creating and attaching the indicator to this chart, rerun the selected skill."
+                .into(),
+        );
+        self.narrative = lines.join("\n\n");
     }
 
     /// Whether this is a pending setup waiting for price to reach the entry.
@@ -756,14 +830,16 @@ pub fn submit_thesis_spec() -> ToolSpec {
     ToolSpec {
         name: SUBMIT_THESIS.into(),
         description: "Deliver your final answer as a structured trade thesis. Call this \
-            exactly once, after you have the tool results you need. All fields are \
-            required, including confidence_pct: a number from 0 to 100. Set pending=true \
+            exactly once, after you have the tool results you need. All required fields \
+            must be present, including confidence_pct: a number from 0 to 100. Set pending=true \
             (or status='pending') when the setup is not live yet and price must reach \
             the entry first; wait_minutes may say how long the pending entry stays valid. \
             For a directional thesis, provide explicit entry, stop and target price \
             zones; use low/high bands when the analysis supports an area and do not \
             invent a band around a single supported price. A stand-aside thesis must \
-            not invent levels. Use the advanced research report as contextual evidence, \
+            not invent levels. If a selected skill requires logic unavailable from the \
+            offered tools and attached indicators, report it in analysis_gaps, set \
+            direction to none, and provide no trade plan. Use the advanced research report as contextual evidence, \
             not as a standalone directional signal or proof of edge. Copy numbers \
             verbatim from tool output -- never round, reformat or estimate them."
             .into(),
@@ -789,11 +865,31 @@ fn check_schema() -> Value {
             "invalidation": {"type": "string", "description": "What would prove this wrong"},
             "higher_timeframe_checks": check_array_schema(),
             "order_flow_checks": check_array_schema(),
+            "analysis_gaps": {
+                "type": "array",
+                "description": "Skill rules that cannot be evaluated using offered tools or attached indicator readings. Use [] when none.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "skill": {"type": "string"},
+                        "rule": {"type": "string"},
+                        "affected_check_labels": {
+                            "type": "array",
+                            "description": "Exact labels of thesis checks whose status depends on this unsupported rule.",
+                            "items": {"type": "string"}
+                        },
+                        "missing_logic": {"type": "string"},
+                        "why_unavailable": {"type": "string"},
+                        "concept_indicator_request": {"type": "string"},
+                    },
+                    "required": ["skill", "rule", "affected_check_labels", "missing_logic", "why_unavailable", "concept_indicator_request"],
+                }
+            },
         },
         "required": [
             "symbol", "timeframe", "direction", "confidence_pct",
-            "entry", "stop", "target", "invalidation",
-            "higher_timeframe_checks", "order_flow_checks"
+            "invalidation", "higher_timeframe_checks", "order_flow_checks",
+            "analysis_gaps"
         ],
     })
 }
@@ -806,9 +902,9 @@ fn check_schema() -> Value {
 /// thesis. `finalize` is where a wrong number is refused.
 fn zone_schema() -> Value {
     json!({
-        "description": "A price area as {\"low\": .., \"high\": ..}. A bare number is \
-            accepted and means one price for both edges. Copy the numbers verbatim \
-            from tool output.",
+        "description": "Required for directional theses only. Omit for direction=none \
+        or unresolved analysis_gaps. A price area is {\"low\": .., \"high\": ..}; \
+        a bare number means one price for both edges. Copy numbers verbatim from tool output.",
         "type": ["number", "object"],
         "properties": {
             "low": {"type": "number"},
@@ -969,6 +1065,8 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
         .unwrap_or_default()
         .to_string();
     let direction = Bias::parse(args.get("direction").and_then(Value::as_str).unwrap_or(""));
+    let analysis_gaps = parse_analysis_gaps(args.get("analysis_gaps"))?;
+    let no_plan = !direction.is_directional() || !analysis_gaps.is_empty();
 
     // Providers sometimes rename this field or send it as a numeric string.
     // Accept the common spellings rather than discarding an otherwise complete
@@ -1008,17 +1106,21 @@ pub fn parse_thesis(args: &Value) -> Result<TradeThesis, AgentError> {
         confidence_pct: confidence_from_args(args),
         higher_timeframe_checks: parse_checks(args.get("higher_timeframe_checks")),
         order_flow_checks: parse_checks(args.get("order_flow_checks")),
+        analysis_gaps,
         entry: zone("entry")
             .or_else(|| zone_from_edges(args, "entry"))
             .or_else(|| parse_zone(args.get("entry_price")))
+            .or_else(|| no_plan.then(PriceZone::default))
             .ok_or_else(|| missing_zone("entry"))?,
         stop: zone("stop")
             .or_else(|| zone_from_edges(args, "stop"))
             .or_else(|| parse_zone(args.get("stop_price")))
+            .or_else(|| no_plan.then(PriceZone::default))
             .ok_or_else(|| missing_zone("stop"))?,
         target: zone("target")
             .or_else(|| zone_from_edges(args, "target"))
             .or_else(|| parse_zone(args.get("target_price")))
+            .or_else(|| no_plan.then(PriceZone::default))
             .ok_or_else(|| missing_zone("target"))?,
         // Recomputed by finalize(); zero here means "not yet derived", and
         // finalize always overwrites it before the thesis is returned.
@@ -1168,6 +1270,91 @@ fn parse_checks(value: Option<&Value>) -> Vec<ConditionCheck> {
         .collect()
 }
 
+fn parse_analysis_gaps(value: Option<&Value>) -> Result<Vec<AnalysisGap>, AgentError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(AgentError::InvalidToolArgs {
+            tool: SUBMIT_THESIS.into(),
+            reason: "`analysis_gaps` must be an array".into(),
+        });
+    };
+    if items.len() > 8 {
+        return Err(AgentError::InvalidToolArgs {
+            tool: SUBMIT_THESIS.into(),
+            reason: "`analysis_gaps` may contain at most 8 items".into(),
+        });
+    }
+
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let required = |field: &str, max_chars: usize| {
+                item.get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.chars().count() <= max_chars)
+                    .map(str::to_string)
+                    .ok_or_else(|| AgentError::InvalidToolArgs {
+                        tool: SUBMIT_THESIS.into(),
+                        reason: format!(
+                            "`analysis_gaps[{index}].{field}` must be non-empty and at most {max_chars} characters"
+                        ),
+                    })
+            };
+            let Some(labels) = item
+                .get("affected_check_labels")
+                .and_then(Value::as_array)
+            else {
+                return Err(AgentError::InvalidToolArgs {
+                    tool: SUBMIT_THESIS.into(),
+                    reason: format!(
+                        "`analysis_gaps[{index}].affected_check_labels` must be an array"
+                    ),
+                });
+            };
+            if labels.len() > 8 {
+                return Err(AgentError::InvalidToolArgs {
+                    tool: SUBMIT_THESIS.into(),
+                    reason: format!(
+                        "`analysis_gaps[{index}].affected_check_labels` may contain at most 8 items"
+                    ),
+                });
+            }
+            let affected_check_labels = labels
+                .iter()
+                .enumerate()
+                .map(|(label_index, label)| {
+                    label
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty() && text.chars().count() <= 160)
+                        .map(str::to_string)
+                        .ok_or_else(|| AgentError::InvalidToolArgs {
+                            tool: SUBMIT_THESIS.into(),
+                            reason: format!(
+                                "`analysis_gaps[{index}].affected_check_labels[{label_index}]` must be non-empty and at most 160 characters"
+                            ),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(AnalysisGap {
+                skill: required("skill", 160)?,
+                rule: required("rule", 800)?,
+                affected_check_labels,
+                missing_logic: required("missing_logic", 800)?,
+                why_unavailable: required("why_unavailable", 800)?,
+                concept_indicator_request: required("concept_indicator_request", 1600)?,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,6 +1381,7 @@ mod tests {
                 observed: None,
                 source: "detect_absorption".into(),
             }],
+            analysis_gaps: Vec::new(),
             entry: PriceZone::point(entry),
             stop: PriceZone::point(stop),
             target: PriceZone::point(target),
@@ -1588,18 +1776,96 @@ mod tests {
             "timeframe",
             "direction",
             "confidence_pct",
-            "entry",
-            "stop",
-            "target",
             "invalidation",
             "higher_timeframe_checks",
             "order_flow_checks",
+            "analysis_gaps",
         ] {
             assert!(
                 required.iter().any(|v| v == field),
                 "schema must require {field}"
             );
         }
+        for field in ["entry", "stop", "target"] {
+            assert!(
+                !required.iter().any(|v| v == field),
+                "directionless outcomes must not require invented {field} levels"
+            );
+        }
+    }
+
+    #[test]
+    fn an_analysis_gap_withholds_trade_levels_and_requests_an_indicator() {
+        let payload = json!({
+            "symbol": "BTCUSDT",
+            "timeframe": "5m",
+            "direction": "long",
+            "confidence_pct": 70.0,
+            "invalidation": "not applicable",
+            "higher_timeframe_checks": [{
+                "label": "environment",
+                "status": "pass",
+                "detail": "top-down context",
+                "source": "analyze_market_conclusion"
+            }],
+            "order_flow_checks": [{
+                "label": "confirmation",
+                "status": "pass",
+                "detail": "initially marked supported",
+                "source": "analyze_market_conclusion"
+            }],
+            "analysis_gaps": [{
+                "skill": "Custom v1.0",
+                "rule": "Enter only after a proprietary impulse score exceeds 80",
+                "affected_check_labels": ["confirmation"],
+                "missing_logic": "the impulse score calculation",
+                "why_unavailable": "no offered tool or attached indicator computes it",
+                "concept_indicator_request": "Define an indicator that calculates the impulse score using trader-approved inputs and thresholds"
+            }]
+        });
+        let mut parsed = parse_thesis(&payload).unwrap();
+        parsed.withhold_for_analysis_gaps();
+        parsed.finalize(&PriceRange::new()).unwrap();
+
+        assert_eq!(parsed.direction, Bias::None);
+        assert_eq!(parsed.entry, PriceZone::default());
+        assert_eq!(parsed.stop, PriceZone::default());
+        assert_eq!(parsed.target, PriceZone::default());
+        assert!(parsed.narrative.contains("Analysis is blocked"));
+        assert!(parsed.narrative.contains("Define an indicator"));
+        assert_eq!(parsed.analysis_gaps.len(), 1);
+        assert_eq!(parsed.order_flow_checks[0].status, CheckStatus::Unknown);
+        assert!(parsed.order_flow_checks[0].detail.contains("unavailable"));
+        assert_eq!(parsed.higher_timeframe_checks[0].status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn malformed_analysis_gaps_are_rejected_instead_of_silently_dropped() {
+        let payload = json!({
+            "analysis_gaps": [{
+                "skill": "Custom v1",
+                "rule": "Requires unavailable logic",
+                "affected_check_labels": [],
+                "missing_logic": "the calculation",
+                "why_unavailable": "no available tool",
+            }]
+        });
+        assert!(parse_analysis_gaps(payload.get("analysis_gaps"))
+            .unwrap_err()
+            .to_string()
+            .contains("concept_indicator_request"));
+
+        let missing_check_labels = json!([{
+            "skill": "Custom v1",
+            "rule": "Requires unavailable logic",
+            "missing_logic": "the calculation",
+            "why_unavailable": "no available tool",
+            "concept_indicator_request": "Define the indicator"
+        }]);
+        assert!(parse_analysis_gaps(Some(&missing_check_labels))
+            .unwrap_err()
+            .to_string()
+            .contains("affected_check_labels"));
     }
 
     #[test]

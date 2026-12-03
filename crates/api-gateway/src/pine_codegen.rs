@@ -1107,6 +1107,7 @@ pub(crate) async fn generate_script(
                     messages.push(Message::tool_results(vec![
                         ai_agent::llm_client::ToolResult {
                             tool_use_id: call.id.clone(),
+                            tool_name: Some(call.name.clone()),
                             content: serde_json::Value::String(last_report.clone()),
                             is_error: true,
                         },
@@ -1166,6 +1167,7 @@ pub(crate) async fn generate_script(
                 messages.push(Message::tool_results(vec![
                     ai_agent::llm_client::ToolResult {
                         tool_use_id: call.id.clone(),
+                        tool_name: Some(call.name.clone()),
                         // Errors name what broke and where; the cheat sheet riding
                         // next to them names what the compiler accepts instead, so
                         // the model repairs from the language's real surface

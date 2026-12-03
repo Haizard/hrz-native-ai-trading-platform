@@ -123,6 +123,7 @@ impl Message {
                 .into_iter()
                 .map(|r| ContentBlock::ToolResult {
                     tool_use_id: r.tool_use_id,
+                    tool_name: r.tool_name,
                     content: r.content,
                     is_error: r.is_error,
                 })
@@ -192,6 +193,8 @@ pub enum ContentBlock {
     ToolResult {
         /// The `tool_use` id this answers.
         tool_use_id: String,
+        /// Name of the tool, required by some OpenAI-compatible providers.
+        tool_name: Option<String>,
         /// The payload the tool returned.
         content: Value,
         /// Whether the tool failed; the model is told to recover or explain.
@@ -215,6 +218,8 @@ pub struct ToolCall {
 pub struct ToolResult {
     /// The `tool_use` id this answers.
     pub tool_use_id: String,
+    /// Name of the tool, required by some OpenAI-compatible providers.
+    pub tool_name: Option<String>,
     /// Payload.
     pub content: Value,
     /// Whether the tool failed.
@@ -465,11 +470,13 @@ mod tests {
         let message = Message::tool_results(vec![
             ToolResult {
                 tool_use_id: "a".into(),
+                tool_name: Some("first_tool".into()),
                 content: serde_json::json!({"poc": 1.0}),
                 is_error: false,
             },
             ToolResult {
                 tool_use_id: "b".into(),
+                tool_name: Some("second_tool".into()),
                 content: serde_json::json!({"poc": 2.0}),
                 is_error: false,
             },
