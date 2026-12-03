@@ -1,6 +1,6 @@
 # 24 — Strategy execution: from signal-only stubs to simulated orders on the chart
 
-Status: **S1 + S2 + S3 implemented (VM sim, header knobs, preview stats, chart trades + equity panes, studio teaching + simulation notes); S4 partially landed — parity and the script backtest path exist, golden promote/live parity remains** · Supersedes: none · Extends: docs/23 Phase 7
+Status: **S1 + S2 + S3 implemented; inline API backtests use the native Pine-Lite simulator, including pyramiding and fill-level reports; the limited replay adapter remains for parity/CLI use** · Supersedes: none · Extends: docs/23 Phase 7
 See [`docs/60`](./60-STRATEGY-BOT-BOUNDARY.md) for the source→execution trace,
 sizing/stops/targets, the `LiveAuthorization` model, and the proven/open list.
 Authored 2026-09-30 after the v1.1 language phase (while loops, parameter
@@ -8,12 +8,12 @@ defaults, 256-object heap) landed.
 
 ## 1. The problem
 
-The studio generates strategy scripts today, but the chart cannot show what
-they *do*. `strategy.entry` / `strategy.exit` / `strategy.close` are accepted
-and vetted, yet the interpreter records them as inert intents and stubs every
-strategy builtin at `0.0`, and the preview pipeline drops those intents on the
-floor. A user who asks for "an ATR trailing-stop strategy with session
-filtering" gets lines and markers, never trades, positions or equity.
+The original gap was that generated strategy scripts could not show what they
+*do*. The VM now records `strategy.entry` / `strategy.exit` / `strategy.close`
+intents, simulates them, exposes account state, and renders orders and equity.
+The remaining task in this work is to make the inline API backtest preserve the
+same native order semantics instead of lowering every script to one replay
+signal per position.
 
 The docs/23 Phase 7 spec already called the target: intents feed the existing
 deterministic replay, and "a strategy script renders exactly like an indicator
@@ -31,35 +31,30 @@ design:
   `Close { id: Option<String> }` — stamped with the firing bar in
   `Output.intents`, and `Output.strategy_used` flips true. S1 later added
   `qty` to the entry intent (see §4.1).
-- **The replay adapter is now wired to the strategy backtest route.**
-  `backtester::script_strategy::ScriptStrategy` wraps a vetted script as a
-  `strategy_runtime::Strategy`: per-candle windowed execution, intent→signal
-  lowering with Pine's fill-on-next-open rule, a stop carried from
-  `strategy.exit(stop=)`, an ATR(14)×2 default stop when the script declares
-  none, and entry-while-in-position refused (pyramiding is out of scope, as
-  docs/23 says). `strategy_routes::backtest` constructs it for the script
-  branch; its tests pass in the backtester suite. It is still not a bot path:
-  scripts reach a backtest, never `LiveBot` (`docs/60`).
+- **Inline API backtests use the native Pine-Lite simulator.**
+  `strategy_routes::backtest` runs the vetted script through
+  `pine_lite::run`, preserving same-direction pyramiding, partial exits,
+  trailing orders, fees and the per-bar equity curve. The fill log is stored
+  with the report. `backtester::script_strategy::ScriptStrategy` remains a
+  one-position adapter for parity tests and CLI use; it explicitly rejects
+  pyramiding so it cannot silently discard legs. Scripts are still not a bot
+  path: they reach a backtest, never `LiveBot` (`docs/60`).
 - **The browser chart can already paint positions.** The shell has a
   position-box layer with `position_long: "#089981"` / `position_short:
   "#f23645"` vocabulary (frontend/app/app.js) fed by
   engine-positioned rectangles; the wasm engine positions script objects
   (lines/labels/boxes) through the frame today.
 
-Meanwhile the honest gaps: the interpreter's `strategy.*` builtins are literal
-`0.0` stubs (`strategy.position_size`, `strategy.position_avg_price`,
-`strategy.equity`, `strategy.openprofit`, `strategy.closedtrades`,
-`strategy.wintrades`), the header parser reads only `version / overlay / title
-/ sec / max_bars_back` — a `strategy(initial_capital=…)` header is vetted as
-prose today — and the preview JSON has no strategy shape at all
-(`strategy_used` is set by the VM but never surfaced).
+The generic replay adapter remains a deliberately limited one-position
+interface. Inline API script backtests bypass it; live bot execution of
+Pine-Lite scripts remains outside scope (`docs/60`).
 
 ## 3. Design principles (inherited, not invented)
 
-1. **One simulator.** Pine's fill rule is already the simulator's rule
-   (decide on closed bar, fill next open, slippage on top). We do not add a
-   second fill model in the VM or the gateway; the chart's "simulation" is
-   the same `backtester::replay` the DSL strategies use.
+1. **One canonical simulator per representation.** DSL documents use
+   `backtester::replay`; Pine-Lite scripts use `pine_lite::sim`. The inline
+   Pine-Lite API backtest must not lower rich orders into the DSL replay's
+   single-position signal model.
 2. **Same-shape runs.** A strategy script runs in preview exactly like an
    indicator (fuel budget, 2016-bar window, same vet layers) plus a
    deterministic simulation pass. No user-visible mode switch.
@@ -74,17 +69,17 @@ prose today — and the preview JSON has no strategy shape at all
 ## 4. Architecture
 
 ```
-pine-lite VM (per bar)                    backtester (existing)
-┌──────────────────────────────┐          ┌───────────────────────────┐
-│ strategy.* calls → Intent[]  │  intents │ ScriptStrategy adapter    │
-│ strategy builtins → account  │ ───────► │ (exists; wire in S1)      │
-│   state read from sim so far │          │ → Signal lowering         │
-│ header: strategy(...) knobs  │          │ → backtester::replay      │
-└──────────────────────────────┘          │ → BacktestReport          │
-                                          └────────────┬──────────────┘
-        ┌──────────────────────────────────────────────┘
-        ▼
-gateway preview JSON (S2): { plots, hlines, objects, orders[], equity[], report }
+pine-lite VM (per bar)
+┌──────────────────────────────┐
+│ strategy.* calls → Intent[]  │
+│ strategy builtins → account  │
+│   state read from sim so far │
+│ header: strategy(...) knobs  │
+└─────────────┬────────────────┘
+              ▼
+      pine_lite::sim::simulate
+              ▼
+API report: { orders[], equity[], account-currency metrics }
         ▼
 wasm engine positions orders/equity through the frame (S3)
         ▼
@@ -147,15 +142,14 @@ recorded intents) buys three things at once:
   zero (it does not exist yet), so orders GATED on state — `strategy.exit`
   under `if strategy.position_size > 0` above all — are missing from pass
   1's intents. When the two passes' intents differ, the state-aware pass is
-  the script's real intent and the simulation is rebuilt from it (gated
-  entries need no special case: the simulator's pyramiding-0 refusal makes
-  pass 1's extra entry intents harmless).
+  the script's real intent and the simulation is rebuilt from it; the native
+  simulator applies the configured pyramiding cap to pass 1's entries.
 - the browser engine gets the identical `Simulation` for free (same crate,
   compiled to wasm) — no gateway round trip for chart rendering, and the
   "re-runs on every candle" live path stays true.
-- `ScriptStrategy` (the replay adapter) stays the *backtest* path and its
-  intent-lowering is refactored in S1 to share one `simulate()` function
-  with the VM so the fill rules cannot drift apart.
+- The browser and inline API backtest use the native simulator. The generic
+  `ScriptStrategy` adapter remains for parity/CLI workflows that need its
+  one-position signal representation, and explicitly refuses pyramiding.
 
 The alternative — gateway-side simulation only — was rejected: the browser
 could not render trades without duplicating the simulator in JS, and the live
@@ -173,8 +167,8 @@ The lexer's header parser gains the knobs docs/23 already promised:
   "percent_of_equity"` (default `"percent_of_equity"`), `default_qty_value`
   (default 10 = 10%), `commission_type` = `"percent" | "absolute"`,
   `commission_value` (default 0.04% like the backtester's fee model),
-  `slippage` in percent (default 0). `pyramiding` is parsed and refused >0
-  with a message naming v2.
+  `slippage` in percent (default 0), and `pyramiding` (default 0), which
+  permits up to `1 + pyramiding` same-direction entry legs in native runs.
 - The header parser is `lex.rs`'s `key=value` scanner — extending it is a
   closed, testable change (quoted-value splitting already exists for
   `title`/`sec`).
@@ -216,8 +210,8 @@ same core; gateway preview surfaces orders/equity/report.*
 - Two-pass interpreter as in §4.2; `Output.simulation` filled;
   `strategy_used` gating preserved.
 - Header knobs (§4.3) in the lexer with the closed-scanner tests.
-- `ScriptStrategy` refactored to call `sim::simulate`-equivalent lowering;
-  its existing tests must pass unchanged (they pin fill rules).
+- Native Pine-Lite simulator remains the source of order/equity results;
+  the replay adapter is retained for supported one-position parity tests.
 - Gateway: `indicator_preview` includes `simulation` in the preview JSON;
   the chat row adds "N trades, X% net, max DD Y%" after the plots summary.
 - **Tests**: sim unit tests (entry/exit/stop/close, next-open fill, default
@@ -247,11 +241,12 @@ same core; gateway preview surfaces orders/equity/report.*
 *Deliverable: "make me a strategy" produces a working backtest in one chat.*
 
 - System prompt gains a Strategy section: header template, the builtin table
-  (§4.4), the one-position rule, "exit before re-entry," qty via
+  (§4.4), one-position-by-default guidance, "exit before re-entry," qty via
   `default_qty_*`, and a reference strategy script that must vet AND
   simulate (the reference-script test extends to it).
 - Cheat sheet gains the strategy block (header knobs, builtin table,
-  fill-on-next-open, one position, no pyramiding).
+  fill-on-next-open, one position by default, optional same-direction
+  pyramiding).
 - Repair loop unchanged — vet refusals already carry line/col; sim failures
   (e.g. zero fills because the entry condition never fires) surface as a
   non-fatal `simulation_note` in the preview JSON, and as a warning in the
@@ -265,8 +260,8 @@ same core; gateway preview surfaces orders/equity/report.*
 `ScriptStrategy` and the VM sim, and strategy-cli can backtest a workspace
 script.*
 
-**Landed 2026-11-18:** the replay adapter is wired to the strategy backtest
-route, the VM-vs-replay parity suite covers five script shapes, and
+**Landed 2026-11-18:** inline API backtests use the native simulator, the
+VM-vs-replay parity suite covers five supported one-position script shapes, and
 `crates/backtester/tests/script_boundary.rs` pins that a script cannot carry
 size, change the risk figure, or return anything but a `Signal`. The remaining
 gap is a script→promote→backtest golden and replay-vs-live parity on the same
@@ -276,8 +271,8 @@ candles; see [`docs/60`](./60-STRATEGY-BOT-BOUNDARY.md) §8.
   "pine-lite", "source": ...}` alongside DSL documents (the route exists;
   the payload branch is new). Parity test: a fixed script's VM simulation
   vs `ScriptStrategy` replay produce identical trade lists.
-- Explicit non-goals stay refused with messages: pyramiding,
-  `strategy.risk.*`, OCA groups, bracket id-theft (`strategy.exit(from_entry=)`
+- Explicit non-goals stay refused with messages: `strategy.risk.*`, OCA
+  groups, bracket id-theft (`strategy.exit(from_entry=)`
   beyond the carried stop), broker handoff.
 
 ## 6. Why not the alternatives
@@ -300,7 +295,7 @@ candles; see [`docs/60`](./60-STRATEGY-BOT-BOUNDARY.md) §8.
 
 | Layer | Test |
 |---|---|
-| Header | knob parse tests in `lex.rs`; `pyramiding>0` refusal; unknown knob refused with the known list |
+| Header | knob parse tests in `lex.rs`; native pyramiding leg cap; unknown knob refused with the known list |
 | Sim core | entry/exit/close/stop; fill = next open ± slippage; ATR×2 default stop; percent-of-equity sizing; commission math; zero-fill note |
 | Two-pass | `strategy.equity` script vs hand-computed curve; no-strategy-read scripts stay single-pass (fuel unchanged); `simulation` None for indicators |
 | Parity | `ScriptStrategy` replay == VM sim trade list on 5 fixed scripts |
@@ -308,7 +303,7 @@ candles; see [`docs/60`](./60-STRATEGY-BOT-BOUNDARY.md) §8.
 | Codegen | reference strategy script vets+simulates; taught idiom test |
 | Engine (wasm) | order/equity positioning tests |
 | Shell | visual-check additions: markers, equity pane, report card, live re-run |
-| Refusals | strategy-state builtin without header; pyramiding; `strategy.risk.*` unknown-namespace message |
+| Refusals | strategy-state builtin without header; replay-adapter pyramiding refusal; `strategy.risk.*` unknown-namespace message |
 
 ## 8. Open decisions for the owner
 
@@ -324,3 +319,38 @@ candles; see [`docs/60`](./60-STRATEGY-BOT-BOUNDARY.md) §8.
    Tester labels.
 4. **Scope of S4**: parity + CLI route are cheap; broker handoff is a
    different compliance posture and stays out of this doc.
+
+## 9. Strategy backtest report and iteration
+
+The Strategy view now keeps the persisted replay report and exposes five
+views: performance, trade analysis, a timestamped trade log, trade-order
+bootstrap simulation, and a configurable challenge evaluator. Trade-log
+navigation centers the active chart on an entry only when the matching
+symbol and candle are already loaded; it does not fetch historical data.
+
+Goal-based search tests up to three `threshold()` parameters over the existing
+five-point grid. Its chronological split defaults to 70/30; the candidates are
+ranked using only the selected in-sample objectives, while holdout metrics are
+reported separately. The holdout is not used to select a winner. The
+bootstrap panel resamples completed trade R outcomes (500 deterministic
+samples), not prices, and therefore is not a second backtest or a model of
+trade dependence.
+
+The challenge panel uses user-entered R limits and closed-trade results. Its
+daily-loss, drawdown and calendar-duration rules are an explicit generic
+approximation, not a provider's official evaluation or intraday risk monitor.
+
+DSL replay requests accept percentage commission in basis points per side and
+charge both entry and exit notional against trade R. Market-order slippage is
+also configurable in basis points per order. The UI defaults to 4 bps
+commission per side and 2 bps slippage per order; direct DSL API calls that
+omit commission retain the zero-commission default. Inline Pine-Lite runs
+preserve the script's declared percent or fixed-currency commission unless
+percentage commission is explicitly overridden. Their account-currency report
+includes the effective commission type/value, slippage, equity curve and
+order-level fills.
+
+Generated strategies now offer an explicit save-and-backtest action from both
+the editor and the chat response. Saving remains explicit and the results are
+stored as a versioned backtest observation; the chat displays the headline
+metrics and points to the full Strategy report.

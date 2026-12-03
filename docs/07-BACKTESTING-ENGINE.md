@@ -18,6 +18,7 @@ an AI-generated thesis credible ("historical win rate: 68.5%").
 
 ## Fill assumptions (Phase 3, keep simple; refine later if needed)
 - Market orders fill at next candle's open (or a configurable slippage offset).
+- A configurable percentage commission is charged on both entry and exit notional.
 - Stops/targets fill at the touched price within the candle (document the simplification
   explicitly in the report output so results aren't over-trusted).
 
@@ -43,20 +44,25 @@ DSL conditions fired) that a later "why did it lose money in June?" investigatio
 just aggregate stats.
 
 ## Parallelization
-- Backtests across multiple symbols/timeframes/parameter sets should run in parallel
-  (e.g. via `rayon` or spawned tokio blocking tasks) — this is one of Rust's clearest
-  wins here per the source research. Design the replay function to be trivially
-  shardable per (symbol, date-range) unit of work.
+- Goal-search candidates run concurrently on a bounded pool of at most four
+  scoped worker threads. Each candidate still gets independent in-sample and
+  chronological holdout engines; results and skipped-candidate messages are
+  merged in candidate order before the deterministic in-sample ranking.
 
-## Parameter optimization / walk-forward (later refinement, stub the interface now)
-```rust
-pub trait ParameterSweep {
-    fn candidate_documents(&self, base: &StrategyDocument) -> Vec<StrategyDocument>;
-}
-```
-Leave the concrete grid/walk-forward search algorithm for a later iteration once basic
-single-run backtesting is solid — but define the trait now so it slots in without a
-redesign.
+## Goal-based parameter search
+`POST /strategies/{id}/search` searches up to three `threshold()` parameters over the
+existing five-point multiplier grid (at most 125 combinations). It divides the requested
+window chronologically, defaults to 70% in-sample, ranks candidates using only user-selected
+in-sample objectives, and returns the later holdout metrics separately. The holdout must
+never influence candidate order or selection. Commission and slippage assumptions are shared with a normal replay and are
+surfaced with the report. Candidate evaluation is bounded to four workers and
+does not reuse mutable engines across parameter combinations.
+
+The Strategy view exposes performance, trade analysis, a timestamped trade log, a
+bootstrap trade-order simulation, and a user-configurable R-based challenge evaluator.
+Bootstrap results resample completed trade outcomes rather than replaying market prices,
+and therefore do not model serial dependence. Challenge rules are generic and must not be
+presented as an official provider's terms.
 
 ## CLI
 ```

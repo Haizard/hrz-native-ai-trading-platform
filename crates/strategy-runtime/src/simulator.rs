@@ -56,6 +56,9 @@ pub struct SimulatorConfig {
     /// Slippage applied to market orders, in basis points, always against the
     /// trade.
     pub slippage_bps: f64,
+    /// Commission charged on both entry and exit notional, in basis points.
+    #[serde(default)]
+    pub commission_bps: f64,
 }
 
 impl Default for SimulatorConfig {
@@ -63,6 +66,7 @@ impl Default for SimulatorConfig {
         Self {
             starting_equity: 10_000.0,
             slippage_bps: 2.0,
+            commission_bps: 0.0,
         }
     }
 }
@@ -321,7 +325,13 @@ impl Simulator {
     ) -> Option<TradeRecord> {
         let position = self.position.take()?;
 
-        let r_multiple = position.unrealized_r(price);
+        let commission_fraction = self.config.commission_bps / 10_000.0;
+        let commission_r = if position.risk_per_unit > 0.0 {
+            commission_fraction * (position.entry_price + price) / position.risk_per_unit
+        } else {
+            0.0
+        };
+        let r_multiple = position.unrealized_r(price) - commission_r;
         self.cumulative_r += r_multiple;
         self.equity_curve.push(self.cumulative_r);
 
@@ -377,6 +387,7 @@ impl Simulator {
     pub fn assumptions(&self) -> FillAssumptions {
         FillAssumptions {
             slippage_bps: self.config.slippage_bps,
+            commission_bps: self.config.commission_bps,
             ..FillAssumptions::default()
         }
     }
@@ -425,6 +436,7 @@ mod tests {
         Simulator::new(SimulatorConfig {
             starting_equity: 10_000.0,
             slippage_bps: 0.0,
+            commission_bps: 0.0,
         })
     }
 
@@ -443,6 +455,7 @@ mod tests {
         let mut sim = Simulator::new(SimulatorConfig {
             starting_equity: 10_000.0,
             slippage_bps: 100.0, // 1%, deliberately large so it is visible
+            commission_bps: 0.0,
         });
         // Buying: fills above the market.
         sim.on_entry(&long_signal(95.0, None), 0, 100.0, "ranging".into(), 0);
@@ -452,9 +465,26 @@ mod tests {
         let mut sim = Simulator::new(SimulatorConfig {
             starting_equity: 10_000.0,
             slippage_bps: 100.0,
+            commission_bps: 0.0,
         });
         sim.on_entry(&short_signal(105.0, None), 0, 100.0, "ranging".into(), 0);
         assert!((sim.position().unwrap().entry_price - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn commission_is_charged_on_entry_and_exit_notional() {
+        let mut sim = Simulator::new(SimulatorConfig {
+            starting_equity: 10_000.0,
+            slippage_bps: 0.0,
+            commission_bps: 10.0,
+        });
+        sim.on_entry(&long_signal(95.0, None), 0, 100.0, "ranging".into(), 0);
+        let trade = sim
+            .close(ExitTrigger::ExitCondition, 1, 105.0, Vec::new())
+            .expect("position closes");
+
+        assert!((trade.r_multiple - (1.0 - 0.001 * (100.0 + 105.0) / 5.0)).abs() < 1e-9);
+        assert_eq!(sim.assumptions().commission_bps, 10.0);
     }
 
     #[test]
@@ -643,6 +673,7 @@ mod tests {
         let mut sim = Simulator::new(SimulatorConfig {
             starting_equity: 10_000.0,
             slippage_bps: 100.0,
+            commission_bps: 0.0,
         });
         sim.on_entry(&long_signal(95.0, None), 0, 100.0, "ranging".into(), 0);
         assert!((sim.position().unwrap().entry_price - 101.0).abs() < 1e-9);
@@ -760,6 +791,9 @@ pub struct FillAssumptions {
     pub ambiguous_bar: String,
     /// Slippage applied to market orders, in basis points.
     pub slippage_bps: f64,
+    /// Commission charged on entry and exit notional, in basis points.
+    #[serde(default)]
+    pub commission_bps: f64,
     /// How positions are sized.
     pub position_sizing: String,
     /// What `net_return_pct` and `max_drawdown_pct` are actually measured in.
@@ -780,6 +814,7 @@ impl Default for FillAssumptions {
             ambiguous_bar: "a candle touching both stop and target is assumed to hit the stop"
                 .into(),
             slippage_bps: 2.0,
+            commission_bps: 0.0,
             position_sizing: "fixed-fractional against a constant starting equity; size does not \
                               feed the P&L"
                 .into(),

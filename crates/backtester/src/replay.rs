@@ -501,6 +501,7 @@ pub fn run_backtest(
         skipped,
         FillAssumptions {
             slippage_bps: config.simulator.slippage_bps,
+            commission_bps: config.simulator.commission_bps,
             ..FillAssumptions::default()
         },
     ))

@@ -32,6 +32,7 @@ GET    /strategies/examples              # the documents the editor offers to lo
 GET    /strategies/schema                # the DSL vocabulary, for the visual builder
 POST   /strategies/{id}/validate
 POST   /strategies/{id}/backtest
+POST   /strategies/{id}/search             # bounded threshold search with chronological holdout
 GET    /strategies/{id}/backtests
 GET    /backtests/{id}
 
@@ -162,6 +163,27 @@ exactly what the backtester produced.
 It exists because `docs/14` forbids arithmetic over market data in the shell. Normalising
 a series is arithmetic, and so is finding where zero falls in it — see
 `crates/api-gateway/src/plot.rs`, which is where that lives.
+
+Inline Pine-Lite backtests use `pine_lite::sim` directly. Their stored report
+includes fill-level `orders`, account-currency metrics, a cumulative P&L curve,
+and explicit commission/slippage assumptions. This avoids flattening pyramided
+entries and partial exits into the DSL replay adapter's single-position signal
+shape. A request `commission_bps` overrides the script commission with a
+percentage; when omitted, the Pine-Lite header's percentage or absolute model
+is retained.
+
+### `POST /strategies/{id}/search` ranks on in-sample objectives only
+
+The request supplies a symbol/date window, a 50-90% in-sample split, commission in
+basis points per side, market-order slippage in basis points, and at least one
+objective (`min_trades`, `min_win_rate`, `min_profit_factor`, `min_net_r`, or
+`max_drawdown_r`). Up to three DSL
+`threshold()` values are searched over the five-point multiplier grid (maximum 125
+candidates). The response contains each candidate's in-sample and later holdout metrics;
+candidate order is derived exclusively from in-sample objective count, net R, and
+drawdown. The holdout is validation, never a selection input. Candidates are
+evaluated concurrently with at most four scoped workers; output order and
+holdout scoring remain deterministic.
 
 ## WebSocket channels
 ```

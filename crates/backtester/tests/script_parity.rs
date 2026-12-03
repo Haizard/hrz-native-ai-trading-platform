@@ -22,6 +22,20 @@ use backtester::BacktestError;
 use pine_lite::{run as run_script, Inputs};
 use strategy_dsl::Direction;
 
+#[test]
+fn single_position_adapter_refuses_pyramiding_explicitly() {
+    let source = concat!(
+        "//@pine_lite version=1 overlay=false title=\"pyramid\" ",
+        "strategy(pyramiding=1)\n",
+        "plot(close)\n",
+    );
+    let error = match ScriptStrategy::new(source) {
+        Err(error) => error,
+        Ok(_) => panic!("adapter must refuse pyramiding"),
+    };
+    assert!(error.contains("does not support pyramiding"), "{error}");
+}
+
 /// A base wave -- flat warmup, an up-trend, a sharp reversal, a recovery --
 /// so every cross signal fires well inside the replay's own warmup window.
 fn wave() -> Vec<Candle> {

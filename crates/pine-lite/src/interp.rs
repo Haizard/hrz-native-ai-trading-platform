@@ -589,6 +589,42 @@ pub fn run(
     vm.run()
 }
 
+/// Run a vetted script with host-supplied execution-cost overrides.
+///
+/// # Errors
+/// Returns the same interpreter errors as [`run`].
+pub fn run_with_overrides(
+    script: &Script,
+    candles: &[Candle],
+    inputs: &Inputs,
+    overrides: crate::sim::StrategyExecutionOverrides,
+) -> Result<Output, crate::ScriptError> {
+    let invalid_override = |message: &str| crate::ScriptError {
+        kind: crate::ErrorKind::Type,
+        span: crate::Span::new(1, 1),
+        message: message.to_string(),
+    };
+    if overrides
+        .commission_value
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        return Err(invalid_override(
+            "commission override must be a finite non-negative value",
+        ));
+    }
+    if overrides
+        .slippage_pct
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        return Err(invalid_override(
+            "slippage override must be a finite non-negative percentage",
+        ));
+    }
+    let mut vm = Vm::new(script, candles, inputs);
+    vm.execution_overrides = overrides;
+    vm.run()
+}
+
 /// A snapshot of per-variable series state at the end of a run, suitable for
 /// initializing an incremental run over additional bars (`run_incremental`).
 ///
@@ -703,6 +739,8 @@ pub struct Vm<'a> {
     /// Pass 2's per-bar account snapshots (docs/24 S1); None in pass 1, so
     /// the strategy state builtins answer zero until the simulation exists.
     account: Option<Vec<crate::sim::SimSnapshot>>,
+    /// Host execution-cost settings applied to each simulator pass.
+    execution_overrides: crate::sim::StrategyExecutionOverrides,
     /// True while the per-bar loop runs; plot calls defer instead of acting.
     collecting: bool,
     /// Cached whole-window series for ta calls that read only builtins
@@ -867,6 +905,22 @@ impl<'a> Vm<'a> {
         Self::with_fuel(script, candles, inputs, fuel)
     }
 
+    fn strategy_knobs(&self) -> crate::sim::StrategyHeader {
+        let mut knobs = self.script.header.strategy.clone().unwrap_or_default();
+        knobs.pointvalue = self.inputs.pointvalue.unwrap_or(1.0);
+        knobs.contracts = self.inputs.contracts;
+        if let Some(commission_type) = self.execution_overrides.commission_type {
+            knobs.commission_type = commission_type;
+        }
+        if let Some(commission_value) = self.execution_overrides.commission_value {
+            knobs.commission_value = commission_value;
+        }
+        if let Some(slippage_pct) = self.execution_overrides.slippage_pct {
+            knobs.slippage_pct = slippage_pct;
+        }
+        knobs
+    }
+
     /// The pooled-series key for a `request.security` call: `SYM@TF` from
     /// its two literal arguments. The host fills `Inputs::series_pool` with
     /// exactly the keys the checker collected, so a key miss here is a host
@@ -993,6 +1047,7 @@ impl<'a> Vm<'a> {
             methods,
             security_ticker: script.header.sec.clone(),
             account: None,
+            execution_overrides: crate::sim::StrategyExecutionOverrides::default(),
             out: Output::default(),
             bar: 0,
             prev_bar_count: 0,
@@ -1109,6 +1164,7 @@ impl<'a> Vm<'a> {
             methods,
             security_ticker: script.header.sec.clone(),
             account: None,
+            execution_overrides: crate::sim::StrategyExecutionOverrides::default(),
             out: Output::default(),
             bar: 0,
             prev_bar_count,
@@ -1178,12 +1234,8 @@ impl<'a> Vm<'a> {
         // PREVIOUS state, one bar late, by construction.
         let wants_state = crate::reads_strategy_state(self.script);
         if self.out.strategy_used || (wants_state && self.script.header.strategy.is_some()) {
-            let mut knobs = self.script.header.strategy.clone().unwrap_or_default();
-            // Instrument metadata stamps the run: the host's point value
-            // scales every PnL leg (spot default 1.0), and the execution
-            // flavor comes from the instrument's product.
-            knobs.pointvalue = self.inputs.pointvalue.unwrap_or(1.0);
-            knobs.contracts = self.inputs.contracts;
+            // Instrument metadata and host execution costs stamp every pass.
+            let knobs = self.strategy_knobs();
             self.out.simulation = Some(crate::sim::simulate(
                 &self.out.intents,
                 self.candles,
@@ -1343,13 +1395,9 @@ impl<'a> Vm<'a> {
             // under `if strategy.position_size > 0` above all -- is missing
             // from pass 1's decisions. The state-aware pass is the script's
             // real intent: rebuild the simulation from it instead of
-            // shipping a gate-blind trade list. Gated entries need no special
-            // case: pass 1 may push them where the position is open, but the
-            // simulator refuses them (pyramiding 0), so the state-aware
-            // rebuild produces the same trades.
-            let mut knobs = self.script.header.strategy.clone().unwrap_or_default();
-            knobs.pointvalue = self.inputs.pointvalue.unwrap_or(1.0);
-            knobs.contracts = self.inputs.contracts;
+            // shipping a gate-blind trade list. The native simulator applies
+            // the configured pyramiding limit to any pass-1 entries.
+            let knobs = self.strategy_knobs();
             let state_sim = crate::sim::simulate(&self.out.intents, self.candles, &knobs);
             self.out.notes.push(format!(
                 "strategy state reads changed the script's decisions between passes; the trades come from the state-aware pass ({} order(s))",

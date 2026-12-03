@@ -40,8 +40,7 @@ use uuid::Uuid;
 use std::collections::BTreeMap;
 
 use analytics_core::types::Timeframe;
-use backtester::replay::{replay, run_backtest, ReplayConfig, ReplayInput};
-use backtester::script_strategy::ScriptStrategy;
+use backtester::replay::{run_backtest, ReplayConfig, ReplayInput};
 use strategy_runtime::{RuntimeConfig, StrategyEngine};
 
 use crate::auth::UserContext;
@@ -96,6 +95,9 @@ pub struct BacktestRequest {
     /// Slippage applied to market orders, in basis points.
     #[serde(default = "default_slippage_bps")]
     pub slippage_bps: f64,
+    /// Percentage commission charged per side, in basis points.
+    #[serde(default)]
+    pub commission_bps: Option<f64>,
     /// docs/24 S4: an inline pine-lite source replaces the stored document
     /// for THIS backtest. `representation` must be `"pine-lite"`; when the
     /// pair is absent the stored DSL document is replayed as before. The
@@ -418,6 +420,131 @@ pub async fn parameter_sweep(
     let parameters = crate::parameter_sweep::sweep(&input)
         .map_err(|e| ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "SWEEP_REFUSED", e))?;
     Ok(Json(SweepResponse { parameters }))
+}
+
+/// `POST /strategies/{id}/search` body.
+#[derive(Debug, Deserialize)]
+pub struct GoalSearchRequest {
+    /// Symbol to replay.
+    pub symbol: String,
+    /// Inclusive window start, `YYYY-MM-DD`.
+    pub from: String,
+    /// Inclusive window end, `YYYY-MM-DD`.
+    pub to: String,
+    /// Resolution used to resample missing declared timeframes.
+    #[serde(default = "default_source_timeframe")]
+    pub source_timeframe: String,
+    /// Percentage reserved for in-sample ranking, from 50 through 90.
+    #[serde(default = "default_in_sample_pct")]
+    pub in_sample_pct: u8,
+    /// Slippage on each market-order fill, in basis points.
+    #[serde(default = "default_slippage_bps")]
+    pub slippage_bps: f64,
+    /// Percentage commission charged per side, in basis points.
+    #[serde(default)]
+    pub commission_bps: f64,
+    /// Required user-selected objectives.
+    pub goals: crate::parameter_sweep::SearchGoals,
+}
+
+const fn default_in_sample_pct() -> u8 {
+    70
+}
+
+/// `POST /strategies/{id}/search` -- search threshold combinations using only
+/// in-sample objectives and report the later holdout independently.
+pub async fn goal_search(
+    State(state): State<AppState>,
+    user: UserContext,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<GoalSearchRequest>,
+) -> Result<Json<crate::parameter_sweep::GoalSearchResult>, ApiError> {
+    let database = database(&state)?;
+    let id = parse_id(&id, "strategy")?;
+    let row = db::strategies::get_strategy(database.pool(), user.user_id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("no such strategy"))?;
+    let source = serde_json::to_string(&row.document).map_err(|error| {
+        ApiError::internal(format!("the stored document is not readable: {error}"))
+    })?;
+    strategy_dsl::parse_and_validate(&source).map_err(ApiError::from)?;
+
+    let source_timeframe: Timeframe = request.source_timeframe.parse().map_err(|error| {
+        ApiError::bad_request(
+            "TIMEFRAME_INVALID",
+            format!(
+                "unknown source timeframe `{}`: {error}",
+                request.source_timeframe
+            ),
+        )
+    })?;
+    let from_ns = parse_date_ns(&request.from)?;
+    let to_ns = parse_date_ns(&request.to)? + 86_400 * 1_000_000_000;
+    if to_ns <= from_ns {
+        return Err(ApiError::bad_request(
+            "WINDOW_INVALID",
+            "`to` must not be before `from`",
+        ));
+    }
+    if !(50..=90).contains(&request.in_sample_pct) {
+        return Err(ApiError::bad_request(
+            "SEARCH_SPLIT_INVALID",
+            "`in_sample_pct` must be between 50 and 90",
+        ));
+    }
+    if !request.commission_bps.is_finite() || !(0.0..=10_000.0).contains(&request.commission_bps) {
+        return Err(ApiError::bad_request(
+            "COMMISSION_INVALID",
+            "`commission_bps` must be between 0 and 10000",
+        ));
+    }
+    if !request.slippage_bps.is_finite() || !(0.0..=10_000.0).contains(&request.slippage_bps) {
+        return Err(ApiError::bad_request(
+            "SLIPPAGE_INVALID",
+            "`slippage_bps` must be between 0 and 10000",
+        ));
+    }
+
+    let entitlements = enforce_usage(&state, user.user_id, UsageMetric::Backtest, 1).await?;
+    let (from_ns, _) = clamp_history(&entitlements, from_ns, to_ns, source_timeframe)?;
+    let symbol = request.symbol.to_uppercase();
+    let document: strategy_dsl::StrategyDocument = serde_json::from_value(row.document.clone())
+        .map_err(|error| {
+            ApiError::internal(format!("the stored document is not readable: {error}"))
+        })?;
+    let series = db::loading::load_timeframe_series(
+        database.pool(),
+        &symbol,
+        &document.timeframes,
+        from_ns,
+        to_ns,
+        source_timeframe,
+    )
+    .await?;
+
+    let search_input = crate::parameter_sweep::GoalSearchInput {
+        source,
+        symbol,
+        from_ns,
+        to_ns: to_ns - 1,
+        in_sample_pct: request.in_sample_pct,
+        slippage_bps: request.slippage_bps,
+        commission_bps: request.commission_bps,
+        goals: request.goals,
+        series,
+    };
+    let result =
+        tokio::task::spawn_blocking(move || crate::parameter_sweep::goal_search(&search_input))
+            .await
+            .map_err(|error| ApiError::internal(format!("goal search worker failed: {error}")))?
+            .map_err(|error| {
+                ApiError::coded(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "GOAL_SEARCH_REFUSED",
+                    error,
+                )
+            })?;
+    Ok(Json(result))
 }
 
 fn validation_summary(
@@ -893,6 +1020,21 @@ pub async fn backtest(
 ) -> Result<(StatusCode, Json<BacktestResponse>), ApiError> {
     let database = database(&state)?;
     let id = parse_id(&id, "strategy")?;
+    if request
+        .commission_bps
+        .is_some_and(|value| !value.is_finite() || !(0.0..=10_000.0).contains(&value))
+    {
+        return Err(ApiError::bad_request(
+            "COMMISSION_INVALID",
+            "`commission_bps` must be between 0 and 10000",
+        ));
+    }
+    if !request.slippage_bps.is_finite() || !(0.0..=10_000.0).contains(&request.slippage_bps) {
+        return Err(ApiError::bad_request(
+            "SLIPPAGE_INVALID",
+            "`slippage_bps` must be between 0 and 10000",
+        ));
+    }
 
     // Counted from here, so the number is "backtests this platform accepted"
     // rather than "backtests a browser asked for". A 404 on somebody else's
@@ -1061,6 +1203,9 @@ pub async fn backtest(
         let knobs = pine_lite::sim::StrategyHeader {
             default_qty_type: pine_lite::sim::QtyType::PercentOfEquity,
             default_qty_value: percent,
+            commission_type: pine_lite::sim::CommissionType::Percent,
+            commission_value: request.commission_bps.unwrap_or(4.0) / 100.0,
+            slippage_pct: request.slippage_bps / 100.0,
             guards: composition.risk.guards,
             management: composition.risk.management,
             ..pine_lite::sim::StrategyHeader::default()
@@ -1072,6 +1217,12 @@ pub async fn backtest(
             "win_rate": simulation.report.win_rate,
             "profit_factor": simulation.report.profit_factor,
             "max_drawdown": simulation.report.max_drawdown,
+            "assumptions": {
+                "commission_bps": request.commission_bps.unwrap_or(4.0),
+                "slippage_bps": request.slippage_bps,
+                "return_units": "account currency; non-compounding",
+                "ambiguous_bar": "bar-level stop/target ordering follows the Pine-lite simulator",
+            },
             "signals": signals.len(),
             "diagnostics": evaluation.diagnostics.iter().map(|(key, at, level, zone)| serde_json::json!({
                 "key": match (&key.0, &key.1) {
@@ -1126,6 +1277,33 @@ pub async fn backtest(
         }
     };
 
+    let inline_vetted = if let Some(source) = inline_source.as_deref() {
+        Some(pine_lite::vet(source).map_err(|error| {
+            ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "STRATEGY_NOT_RUNNABLE",
+                format!("{error:?}"),
+            )
+        })?)
+    } else {
+        None
+    };
+    let declared_commission_bps = inline_vetted
+        .as_ref()
+        .and_then(|(header, _)| header.strategy.as_ref())
+        .filter(|_| request.commission_bps.is_none())
+        .map_or(0.0, |strategy| match strategy.commission_type {
+            pine_lite::sim::CommissionType::Percent => strategy.commission_value * 100.0,
+            pine_lite::sim::CommissionType::Absolute => 0.0,
+        });
+    let commission_bps = request.commission_bps.unwrap_or(declared_commission_bps);
+    if !commission_bps.is_finite() || !(0.0..=10_000.0).contains(&commission_bps) {
+        return Err(ApiError::bad_request(
+            "COMMISSION_INVALID",
+            "effective commission must be between 0 and 10000 basis points per side",
+        ));
+    }
+
     let source_timeframe: Timeframe = request.source_timeframe.parse().map_err(|e| {
         ApiError::bad_request(
             "TIMEFRAME_INVALID",
@@ -1162,22 +1340,17 @@ pub async fn backtest(
         to: to_ns - 1,
         simulator: backtester::SimulatorConfig {
             slippage_bps: request.slippage_bps,
+            commission_bps,
             ..backtester::SimulatorConfig::default()
         },
         ..ReplayConfig::default()
     };
 
     // Both paths answer with one report JSON the stored row and the
-    // response share. The DSL path's report shape is the platform's backtest
-    // vocabulary; the pine path reports the same trades through the replay
-    // adapter, whose parity with the VM's own simulation is test-pinned
-    // (docs/24 S4).
-    let (report_json, equity) = if let Some(pine_source) = inline_source {
-        let mut script = ScriptStrategy::new(&pine_source).map_err(|e| {
-            ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "STRATEGY_NOT_RUNNABLE", e)
-        })?;
-        // A script declares no timeframe map: it runs on one series, named
-        // `entry` like the engine's single-timeframe documents.
+    // response share. Pine-Lite uses its native simulator so pyramiding,
+    // partial exits and trailing orders are not collapsed into replay's
+    // single-position signal adapter.
+    let (report_json, equity) = if let Some((header, script)) = inline_vetted {
         let timeframes: BTreeMap<String, Timeframe> =
             BTreeMap::from([("entry".to_string(), source_timeframe)]);
         let series = db::loading::load_timeframe_series(
@@ -1190,35 +1363,109 @@ pub async fn backtest(
         )
         .await?;
         db::loading::warn_about_short_series(&series, &timeframes, from_ns, to_ns);
-        let input = ReplayInput {
-            timeframes,
-            candles: series,
-        };
-        let output = replay(&mut script, &input, &replay_config).map_err(|e| {
+        let candles = series.get("entry").ok_or_else(|| {
+            ApiError::internal("the Pine-Lite backtest series is missing its entry timeframe")
+        })?;
+        let mut strategy_header = header.strategy.unwrap_or_default();
+        if let Some(commission_bps) = request.commission_bps {
+            strategy_header.commission_type = pine_lite::sim::CommissionType::Percent;
+            strategy_header.commission_value = commission_bps / 100.0;
+        }
+        strategy_header.slippage_pct = request.slippage_bps / 100.0;
+        let output = pine_lite::run_with_overrides(
+            &script,
+            candles,
+            &pine_lite::Inputs::default(),
+            pine_lite::sim::StrategyExecutionOverrides {
+                commission_type: request
+                    .commission_bps
+                    .map(|_| pine_lite::sim::CommissionType::Percent),
+                commission_value: request.commission_bps.map(|bps| bps / 100.0),
+                slippage_pct: Some(request.slippage_bps / 100.0),
+            },
+        )
+        .map_err(|e| {
             ApiError::coded(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "BACKTEST_FAILED",
                 e.to_string(),
             )
         })?;
-        // The replay force-liquidates a still-open position at the end of
-        // data; the closed-trade count matches what the VM's own simulation
-        // would report.
-        let closed = output
-            .trades
+        let simulation = output.simulation.ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "BACKTEST_FAILED",
+                "the Pine-Lite source did not produce a strategy simulation",
+            )
+        })?;
+        let stats = simulation.report;
+        let equity_curve: Vec<f64> = simulation
+            .equity
             .iter()
-            .filter(|t| t.exit_trigger != strategy_runtime::ExitTrigger::EndOfData)
-            .count();
+            .map(|equity| equity - strategy_header.initial_capital)
+            .collect();
+        let orders: Vec<_> = simulation
+            .orders
+            .iter()
+            .map(|order| {
+                serde_json::json!({
+                    "bar": order.bar,
+                    "kind": match order.kind {
+                        pine_lite::sim::OrderKind::Entry => "entry",
+                        pine_lite::sim::OrderKind::Exit => "exit",
+                        pine_lite::sim::OrderKind::Stop => "stop",
+                        pine_lite::sim::OrderKind::Limit => "limit",
+                        pine_lite::sim::OrderKind::Close => "close",
+                    },
+                    "direction": if order.long { "long" } else { "short" },
+                    "qty": order.qty,
+                    "price": order.price,
+                    "stop": order.stop,
+                    "pnl": order.pnl,
+                })
+            })
+            .collect();
+        let max_drawdown = equity_curve
+            .iter()
+            .fold((0.0_f64, 0.0_f64), |(peak, drawdown), equity| {
+                let peak = peak.max(*equity);
+                (peak, drawdown.max(peak - equity))
+            })
+            .1;
+        let commission_bps = (strategy_header.commission_type
+            == pine_lite::sim::CommissionType::Percent)
+            .then_some(strategy_header.commission_value * 100.0);
         let report = serde_json::json!({
             "representation": "pine-lite",
             "engine": "pine-lite-v1",
-            "candles_processed": output.candles_processed,
-            "trades": output.trades,
-            "trades_closed": closed,
-            "final_r": output.final_r,
-            "refusals": output.refusals,
+            "candles_processed": candles.len(),
+            "trades": [],
+            "total_trades": stats.total_trades,
+            "win_rate": stats.win_rate,
+            "profit_factor": stats.profit_factor,
+            "net_profit": stats.net_profit,
+            "max_drawdown": max_drawdown,
+            "equity_curve": equity_curve,
+            "orders": orders,
+            "notes": output.notes,
+            "assumptions": {
+                "commission_type": match strategy_header.commission_type {
+                    pine_lite::sim::CommissionType::Percent => "percent",
+                    pine_lite::sim::CommissionType::Absolute => "absolute",
+                },
+                "commission_value": strategy_header.commission_value,
+                "commission_unit": match strategy_header.commission_type {
+                    pine_lite::sim::CommissionType::Percent => "percent per side",
+                    pine_lite::sim::CommissionType::Absolute => "account currency per side",
+                },
+                "commission_bps": commission_bps,
+                "slippage_bps": request.slippage_bps,
+                "return_units": "account currency; non-compounding; curve is cumulative P&L",
+                "ambiguous_bar": "bar-level stop/target ordering follows the Pine-Lite simulator",
+            },
         });
-        (report, None)
+        let equity = equity_plot(&report);
+        (report, equity)
     } else {
         let source = serde_json::to_string(&row.document)
             .map_err(|e| ApiError::internal(format!("the stored document is not readable: {e}")))?;

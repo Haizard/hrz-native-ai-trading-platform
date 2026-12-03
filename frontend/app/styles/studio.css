@@ -104,6 +104,10 @@
   font: 11px/1.5 var(--mono); background: var(--bg-canvas); color: var(--text);
   border: 1px solid var(--line); border-radius: 8px; padding: 8px;
 }
+.pineDiagnostics { flex: 0 0 auto; max-height: 112px; overflow: auto; font-size: 11px; }
+.pineDiagnostics--error { color: var(--down); }
+.pineDiagnostic { display: block; width: 100%; padding: 3px 6px; border: 0; background: transparent; color: inherit; text-align: left; font: inherit; cursor: pointer; }
+.pineDiagnostic:hover { background: var(--panel-2); }
 .ws-source-open { margin-top: 6px; font-size: 11px; }
 
 /* The equity curve. The points arrive already fitted to a 0..100 box (see
@@ -119,6 +123,27 @@
 .curve-axis { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; color: var(--muted); }
 
 .run-head { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+.bt-cost, .bt-search label, .bt-challenge-controls label {
+  display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 10px;
+}
+.bt-cost input, .bt-search input, .bt-challenge-controls input { min-width: 76px; }
+.bt-search { margin: 8px 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.bt-search summary { cursor: pointer; font-size: 12px; }
+.bt-tabs { display: flex; gap: 4px; overflow-x: auto; margin: 8px 0; border-bottom: 1px solid var(--line); }
+.bt-tab { flex: 0 0 auto; padding: 5px 9px; font-size: 11px; color: var(--muted); }
+.bt-tab[aria-selected="true"] { color: var(--text); border-color: var(--accent); }
+.bt-panel[hidden] { display: none; }
+.bt-panel > h3 { margin: 8px 0 4px; font-size: 12px; }
+.bt-table-wrap { max-width: 100%; overflow: auto; }
+.bt-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.bt-table th, .bt-table td { padding: 5px 7px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.bt-table th { color: var(--muted); font-weight: 600; }
+.bt-table td button { padding: 2px 6px; font-size: 10px; }
+.bt-challenge-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; margin: 8px 0; }
+.bt-challenge-result, .bt-simulation-result, .bt-chat-result { margin-top: 8px; }
+.bt-chat-run { margin-top: 6px; font-size: 11px; }
+.bt-chat-summary { padding: 8px; border-left: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
 
 /* The live bot log. Newest first, so the thing that just happened is the
    thing you see without scrolling. */

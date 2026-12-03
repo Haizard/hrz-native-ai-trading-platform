@@ -448,6 +448,10 @@ pub fn router(state: AppState) -> Router {
             post(strategy_routes::parameter_sweep),
         )
         .route(
+            "/strategies/{id}/search",
+            post(strategy_routes::goal_search),
+        )
+        .route(
             "/indicator-workspaces/{id}/promote",
             post(indicator_workspace_routes::promote_revision),
         )

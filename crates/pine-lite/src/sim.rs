@@ -8,13 +8,11 @@
 //! ([`default_stop`], [`fill_price`], [`commission`]) are that by-construction
 //! agreement, and the S4 parity test pins the rest.
 //!
-//! Fill semantics (Pine's, and the replay's): an order decided on a closed
-//! bar fills at the NEXT bar's open; slippage moves the fill against the
-//! trader; a stop fills at its level unless the bar's open gapped through it.
-//! One position at a time — pyramiding is refused upstream, and an entry
-//! intent while a position is open is skipped, exactly like the replay
-//! adapter refuses the signal. An exit/close intent on the same bar as an
-//! entry wins (the replay's one-decision-per-bar rule).
+//! Fill semantics (Pine's): an order decided on a closed bar fills at the NEXT
+//! bar's open; slippage moves the fill against the trader; a stop fills at its
+//! level unless the bar's open gapped through it. Same-direction entries stack
+//! up to the configured pyramiding limit. An exit/close intent on the same bar
+//! as an entry wins (the simulator's one-decision-per-bar rule).
 
 use crate::interp::{Intent, RiskLimitKind};
 use analytics_core::types::Candle;
@@ -26,6 +24,15 @@ pub enum CommissionType {
     Percent,
     /// Fixed currency per side.
     Absolute,
+}
+
+/// Host overrides for execution costs. `None` preserves the script header's
+/// setting; the interpreter applies these before each simulation pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StrategyExecutionOverrides {
+    pub commission_type: Option<CommissionType>,
+    pub commission_value: Option<f64>,
+    pub slippage_pct: Option<f64>,
 }
 
 /// Position sizing, from the `strategy(...)` header.

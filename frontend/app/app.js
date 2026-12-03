@@ -8283,6 +8283,32 @@ function createChartPane(root, hooks = {}) {
       return false;
     },
 
+    /// Center the current series on a timestamp when that candle is loaded.
+    jumpToTime(timestamp) {
+      if (!Number.isFinite(timestamp) || !candles.length || !viewport) return false;
+      const firstTime = candles[0].open_time ?? candles[0].time;
+      const lastTime = candles[candles.length - 1].open_time ?? candles[candles.length - 1].time;
+      if (timestamp < firstTime || timestamp > lastTime) return false;
+      let low = 0;
+      let high = candles.length - 1;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        const time = candles[mid].open_time ?? candles[mid].time;
+        if (time < timestamp) low = mid + 1;
+        else high = mid;
+      }
+      const before = Math.max(0, low - 1);
+      const beforeTime = candles[before].open_time ?? candles[before].time;
+      const targetIndex = Math.abs(beforeTime - timestamp) <= Math.abs(
+        (candles[low].open_time ?? candles[low].time) - timestamp
+      ) ? before : low;
+      const count = Math.max(1, viewport.count || candles.length);
+      const currentCenter = (viewport.from || 0) + count / 2;
+      followLive = false;
+      stopFootprintPoll();
+      applyGesture({ kind: "pan", time: (targetIndex - currentCenter) / count, price: 0 });
+      return true;
+    },
     refresh,
     connectLive,
     draw,
@@ -12123,17 +12149,67 @@ async function chatRunStrategy(description) {
     sourceOrigin = "ai_agent";
     sourceDirty = true;
     savedStrategyId = null;
+    el("generateAndBacktest").disabled = false;
     paintStrategyActions();
     if (/(edit|change|rename|retune|adjust|update|modify|set|tune).{0,50}(concept|state|terminology|parameter|alias|description)|(concept|state|terminology|parameter|alias|description).{0,50}(edit|change|rename|retune|adjust|update|modify|set|tune)/i.test(description)) {
       applyStrategyConceptStateChanges(result.document && result.document.registry_concepts, strategyPane);
     }
     loadLibrary();
     const repairs = (result.repaired_errors || []).length;
-    working.querySelector(".bubble").innerHTML = `<p>Strategy <b>${escapeHtml(result.document.name)}</b> v${escapeHtml(result.document.version)} is generated and loaded into the Strategy tab — ${result.attempts} attempt(s)` + (repairs ? `, the validator rejected ${repairs} thing(s) and they were repaired` : "") + ` — it is loaded as your working draft; say the word and I will adjust the rules.</p>`;
+    working.querySelector(".bubble").innerHTML = `<p>Strategy <b>${escapeHtml(result.document.name)}</b> v${escapeHtml(result.document.version)} is generated and loaded into the Strategy tab — ${result.attempts} attempt(s)` + (repairs ? `, the validator rejected ${repairs} thing(s) and they were repaired` : "") + ` — it is loaded as your working draft; save and backtest it here, or ask me to adjust the rules.</p><button type="button" class="bt-chat-run">Save &amp; backtest this draft</button><div class="bt-chat-result"></div>`;
   } catch (e) {
     working.querySelector(".bubble").innerHTML = `<p class="fail">Strategy generation failed: ${escapeHtml(e.message)}</p>`;
   }
   el("chatStream").scrollTop = el("chatStream").scrollHeight;
+}
+
+async function runGeneratedDraft(button) {
+  const bubble = button.closest(".bubble");
+  const resultNode = bubble && bubble.querySelector(".bt-chat-result");
+  const source = el("strategySource").value;
+  button.disabled = true;
+  button.textContent = "Saving and backtesting…";
+  if (resultNode) resultNode.innerHTML = `<p class="muted">Saving the validated draft, then replaying the selected window…</p>`;
+  try {
+    let strategyId = savedStrategyId;
+    if (!strategyId || sourceDirty) {
+      const saved = await api(strategyId ? `/strategies/${strategyId}` : "/strategies", {
+        method: strategyId ? "PUT" : "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source, created_by: sourceOrigin }),
+      });
+      strategyId = saved.id;
+      savedStrategyId = strategyId;
+      sourceDirty = false;
+      sourceOrigin = "ai_agent";
+      paintStrategyActions();
+    }
+    const run = await api(`/strategies/${strategyId}/backtest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        symbol: activeSymbol() || "BTCUSDT",
+        from: el("btFrom").value,
+        to: el("btTo").value,
+        source_timeframe: activeTimeframe() || "1m",
+        slippage_bps: Number(el("btSlippage").value),
+        commission_bps: Number(el("btCommission").value),
+      }),
+    });
+    await refreshBacktestRuns(run.id);
+    const report = run.report || {};
+    backtestIterationPrompt = `Revise this strategy based on its measured backtest. Preserve the parts that performed well, improve the weak areas conservatively, and return a validated strategy document.\n\nCurrent strategy:\n${source}\n\nBacktest (${el("btFrom").value} to ${el("btTo").value}): ${report.total_trades ?? 0} trades, ${((report.win_rate ?? 0) * 100).toFixed(1)}% win rate, ${(report.net_return_pct ?? 0).toFixed(2)}R net, ${(report.max_drawdown_pct ?? 0).toFixed(2)}R max drawdown, ${(report.profit_factor ?? 0).toFixed(2)} profit factor. Costs: ${Number(report.assumptions?.commission_bps || 0)} bps commission per side, ${Number(report.assumptions?.slippage_bps || 0)} bps slippage.`;
+    if (resultNode) {
+      resultNode.innerHTML = `<p class="bt-chat-summary"><strong>Backtest complete:</strong> ${report.total_trades ?? 0} trades · ${((report.win_rate ?? 0) * 100).toFixed(1)}% wins · ${(report.net_return_pct ?? 0).toFixed(2)}R net · ${(report.max_drawdown_pct ?? 0).toFixed(2)}R max drawdown. Results are saved under this strategy version; open the Strategy tab for the full report.</p><button type="button" class="bt-chat-iterate">Iterate using these results</button>`;
+    } else {
+      el("strategyMsg").innerHTML = `<span class="pass">Backtest complete</span> — ${report.total_trades ?? 0} trades, ${(report.net_return_pct ?? 0).toFixed(2)}R net, ${(report.max_drawdown_pct ?? 0).toFixed(2)}R max drawdown. <button type="button" class="bt-chat-iterate">Iterate using these results</button>`;
+    }
+    button.textContent = "Backtest complete";
+  } catch (error) {
+    if (resultNode) resultNode.innerHTML = `<p class="fail">${escapeHtml(error.message)}</p>`;
+    button.disabled = false;
+    button.textContent = "Retry save & backtest";
+  }
 }
 
 function applyStrategyConceptStateChanges(declarations, targetPane) {
@@ -13981,12 +14057,73 @@ function curveSvg(plot) {
     </div>`;
 }
 
+let displayedBacktestReport = null;
+let backtestIterationPrompt = "";
+
+function backtestTimeLabel(value) {
+  const date = new Date(Number(value) / 1e6);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+}
+
+function backtestEnumLabel(value) {
+  if (typeof value === "string") return value;
+  return Object.keys(value || {})[0] || "—";
+}
+
+function renderTradeAnalysis(trades) {
+  const buckets = new Map();
+  for (const trade of trades) {
+    const key = `${backtestEnumLabel(trade.direction)} · ${backtestEnumLabel(trade.exit_trigger)}`;
+    const bucket = buckets.get(key) || { count: 0, wins: 0, netR: 0 };
+    bucket.count += 1;
+    if (Number(trade.r_multiple) > 0) bucket.wins += 1;
+    bucket.netR += Number(trade.r_multiple) || 0;
+    buckets.set(key, bucket);
+  }
+  const rows = [...buckets.entries()].map(([key, stats]) =>
+    `<tr><td>${escapeHtml(key)}</td><td>${stats.count}</td><td>${(stats.wins / stats.count * 100).toFixed(1)}%</td><td>${stats.netR.toFixed(2)}R</td><td>${(stats.netR / stats.count).toFixed(3)}R</td></tr>`
+  ).join("");
+  return trades.length
+    ? `<div class="bt-table-wrap"><table class="bt-table"><thead><tr><th>Direction · exit</th><th>Trades</th><th>Win rate</th><th>Net</th><th>Avg</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<p class="muted">No completed trades to analyze.</p>`;
+}
+
+function renderTradeLog(trades, symbol) {
+  if (!trades.length) return `<p class="muted">No completed trades in this run.</p>`;
+  const rows = trades.map((trade, index) => `
+    <tr>
+      <td>${index + 1}</td>
+      <td>${escapeHtml(backtestEnumLabel(trade.direction))}</td>
+      <td>${escapeHtml(backtestTimeLabel(trade.entry_time))}</td>
+      <td>${escapeHtml(backtestTimeLabel(trade.exit_time))}</td>
+      <td>${Number(trade.entry_price).toFixed(5)}</td>
+      <td>${Number(trade.exit_price).toFixed(5)}</td>
+      <td class="${Number(trade.r_multiple) >= 0 ? "pass" : "fail"}">${Number(trade.r_multiple).toFixed(3)}R</td>
+      <td>${escapeHtml(backtestEnumLabel(trade.exit_trigger))}</td>
+      <td><button type="button" class="bt-trade-jump" data-time="${Number(trade.entry_time)}" data-symbol="${escapeHtml(symbol)}">Entry</button></td>
+    </tr>`).join("");
+  return `<div class="bt-table-wrap"><table class="bt-table"><thead><tr><th>#</th><th>Side</th><th>Entry time</th><th>Exit time</th><th>Entry</th><th>Exit</th><th>Net R</th><th>Exit reason</th><th>Chart</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
 /// Draw one stored run.
 ///
 /// A run is read back rather than re-run: it is an observation made at a
 /// moment (`docs/13`), and the candles underneath it change.
 function renderBacktest(run) {
   const r = run.report || {};
+  const isRBased = Number.isFinite(r.net_return_pct);
+  const resultUnit = isRBased ? "R" : "currency";
+  const netResult = isRBased ? Number(r.net_return_pct) : Number(r.net_profit || 0);
+  const drawdown = isRBased ? Number(r.max_drawdown_pct || 0) : Number(r.max_drawdown || 0);
+  const trades = Array.isArray(r.trades) ? r.trades : [];
+  const orders = Array.isArray(r.orders) ? r.orders : [];
+  const commissionSummary = Number.isFinite(r.assumptions?.commission_bps)
+    ? `${Number(r.assumptions.commission_bps)} bps commission per side`
+    : r.assumptions?.commission_value != null
+      ? `${escapeHtml(String(r.assumptions.commission_value))} ${escapeHtml(String(r.assumptions.commission_unit || "commission per side"))}`
+      : "commission assumptions unavailable";
+  displayedBacktestReport = r;
+  el("backtestOut").dataset.runId = run.id || "";
   const window = `${new Date(run.from / 1e6).toLocaleDateString()} → ${new Date(
     run.to / 1e6
   ).toLocaleDateString()}`;
@@ -13997,22 +14134,136 @@ function renderBacktest(run) {
     ? ""
     : `<p class="muted">${
         r.total_trades
-          ? "This run was stored before the equity curve was kept, so there is nothing to draw."
+          ? "This run does not include a stored equity curve."
           : "No trades in this window, so there is no curve."
       }</p>`;
 
   el("backtestOut").innerHTML = `
     <div class="run-head">${escapeHtml(run.symbol)} · ${escapeHtml(window)}</div>
-    <dl class="kv">
-      <dt>trades</dt><dd>${r.total_trades ?? 0}</dd>
-      <dt>win rate</dt><dd>${((r.win_rate ?? 0) * 100).toFixed(1)}%</dd>
-      <dt>average R</dt><dd>${(r.average_r ?? 0).toFixed(3)}</dd>
-      <dt>net</dt><dd>${(r.net_return_pct ?? 0).toFixed(2)}R</dd>
-      <dt>max DD</dt><dd>${(r.max_drawdown_pct ?? 0).toFixed(2)}R</dd>
-    </dl>
-    ${run.equity_plot ? curveSvg(run.equity_plot) : ""}
-    ${note}
-    <p class="muted">${escapeHtml(r.assumptions?.return_units || "")}</p>`;
+    <div class="bt-tabs" role="tablist" aria-label="Backtest report">
+      <button type="button" class="bt-tab" role="tab" aria-selected="true" data-bt-tab="performance">Performance</button>
+      <button type="button" class="bt-tab" role="tab" aria-selected="false" data-bt-tab="analysis">Trades analysis</button>
+      <button type="button" class="bt-tab" role="tab" aria-selected="false" data-bt-tab="log">Trades log</button>
+      <button type="button" class="bt-tab" role="tab" aria-selected="false" data-bt-tab="simulation">Simulation</button>
+      <button type="button" class="bt-tab" role="tab" aria-selected="false" data-bt-tab="challenge">Challenge</button>
+    </div>
+    <section class="bt-panel" data-bt-panel="performance">
+      <dl class="kv">
+        <dt>trades</dt><dd>${r.total_trades ?? 0}</dd>
+        <dt>win rate</dt><dd>${((r.win_rate ?? 0) * 100).toFixed(1)}%</dd>
+        <dt>profit factor</dt><dd>${Number.isFinite(r.profit_factor) ? r.profit_factor.toFixed(2) : "∞"}</dd>
+        ${isRBased ? `<dt>average R</dt><dd>${(r.average_r ?? 0).toFixed(3)}</dd>` : ""}
+        <dt>net</dt><dd>${netResult.toFixed(2)} ${resultUnit}</dd>
+        <dt>max DD</dt><dd>${drawdown.toFixed(2)} ${resultUnit}</dd>
+        ${isRBased ? `<dt>Sharpe</dt><dd>${(r.sharpe_ratio ?? 0).toFixed(2)}</dd>` : ""}
+      </dl>
+      ${run.equity_plot ? curveSvg(run.equity_plot) : ""}
+      ${note}
+      <p class="muted">${escapeHtml(r.assumptions?.return_units || (isRBased ? "" : "Trade-level R metrics are not available for this report."))}</p>
+      <p class="muted">Costs: ${escapeHtml(commissionSummary)}; ${Number(r.assumptions?.slippage_bps || 0)} bps market-order slippage. ${escapeHtml(r.assumptions?.ambiguous_bar || "")}</p>
+    </section>
+    <section class="bt-panel" data-bt-panel="analysis" hidden>
+      <h3>Results by direction and exit</h3>${trades.length ? renderTradeAnalysis(trades) : `<p class="muted">${orders.length ? "This Pine-Lite run records order-level fills; see the trades log." : isRBased ? "No completed trades to analyze." : "This summary-only report does not include trade-level records."}</p>`}
+    </section>
+    <section class="bt-panel" data-bt-panel="log" hidden>
+      <h3>${orders.length ? "Order fills" : "Completed trades"}</h3>${trades.length ? renderTradeLog(trades, run.symbol) : orders.length ? renderPineOrderLog(orders) : `<p class="muted">${isRBased ? "No completed trades in this run." : "This summary-only report does not include a trade log."}</p>`}
+    </section>
+    <section class="bt-panel" data-bt-panel="simulation" hidden>
+      <p class="muted">${isRBased ? "Bootstrap resampling reorders completed trade outcomes. It is an order-risk illustration, not a new price-path backtest, and does not model trade dependence." : orders.length ? "The Pine-Lite price-path simulation is complete. Its individual fills are listed in the trades log; outcome resampling needs grouped trade records." : "Trade-outcome simulation is unavailable because this summary-only report does not include trade records."}</p>
+      <button type="button" class="bt-simulate" ${isRBased ? "" : "disabled"}>Run 500 trade-order simulations</button>
+      <div class="bt-simulation-result"></div>
+    </section>
+    <section class="bt-panel" data-bt-panel="challenge" hidden>
+      <p class="muted">${isRBased ? "Evaluate these closed trades against your own rules. This is a generic R-based approximation, not an official provider evaluation." : "Challenge evaluation requires trade-level R results, which this summary-only report does not include."}</p>
+      <div class="bt-challenge-controls">
+        <label>Profit target (R)<input class="bt-challenge-target" type="number" min="0" step="0.1" value="8" /></label>
+        <label>Max overall drawdown (R)<input class="bt-challenge-dd" type="number" min="0" step="0.1" value="5" /></label>
+        <label>Max daily loss (R)<input class="bt-challenge-daily" type="number" min="0" step="0.1" value="2" /></label>
+        <label>Max duration (days)<input class="bt-challenge-days" type="number" min="1" step="1" value="30" /></label>
+        <button type="button" class="bt-evaluate-challenge" ${isRBased ? "" : "disabled"}>Evaluate rules</button>
+      </div>
+      <div class="bt-challenge-result"></div>
+    </section>`;
+}
+
+function renderPineOrderLog(orders) {
+  const format = (value) => value == null || !Number.isFinite(Number(value))
+    ? "—"
+    : Number(value).toLocaleString(undefined, { maximumFractionDigits: 6 });
+  return `<div class="bt-table-wrap"><table class="bt-table">
+    <thead><tr><th>fill bar</th><th>order</th><th>side</th><th>qty</th><th>price</th><th>stop</th><th>P&amp;L</th></tr></thead>
+    <tbody>${orders.map((order) => `<tr>
+      <td>${format(order.bar)}</td><td>${escapeHtml(order.kind || "")}</td>
+      <td>${escapeHtml(order.direction || "")}</td><td>${format(order.qty)}</td>
+      <td>${format(order.price)}</td><td>${format(order.stop)}</td><td>${format(order.pnl)}</td>
+    </tr>`).join("")}</tbody>
+  </table></div>`;
+}
+
+function bootstrapTradeOrders(trades, seed) {
+  const outcomes = trades.map((trade) => Number(trade.r_multiple)).filter(Number.isFinite);
+  if (!outcomes.length) return null;
+  let state = seed >>> 0 || 1;
+  const random = () => {
+    state = (1664525 * state + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+  const finalValues = [];
+  const drawdowns = [];
+  for (let iteration = 0; iteration < 500; iteration += 1) {
+    let equity = 0;
+    let peak = 0;
+    let maxDrawdown = 0;
+    for (let index = 0; index < outcomes.length; index += 1) {
+      equity += outcomes[Math.floor(random() * outcomes.length)];
+      peak = Math.max(peak, equity);
+      maxDrawdown = Math.max(maxDrawdown, peak - equity);
+    }
+    finalValues.push(equity);
+    drawdowns.push(maxDrawdown);
+  }
+  const percentile = (values, p) => {
+    values.sort((a, b) => a - b);
+    return values[Math.floor((values.length - 1) * p)];
+  };
+  return {
+    finalP05: percentile(finalValues, 0.05),
+    finalP50: percentile(finalValues, 0.50),
+    finalP95: percentile(finalValues, 0.95),
+    drawdownP95: percentile(drawdowns, 0.95),
+  };
+}
+
+function evaluateCustomChallenge(trades, rules) {
+  const ordered = trades.slice().sort((a, b) => Number(a.exit_time) - Number(b.exit_time));
+  if (!ordered.length) return { status: "NO TRADES", reason: "There are no closed trades to evaluate." };
+  let equity = 0;
+  let peak = 0;
+  let maxDrawdown = 0;
+  const daily = new Map();
+  const start = Math.min(...ordered.map((trade) => Number(trade.entry_time)));
+  for (const trade of ordered) {
+    const r = Number(trade.r_multiple) || 0;
+    const exitTime = Number(trade.exit_time);
+    if ((exitTime - start) / 86_400_000_000_000 > rules.maxDays) {
+      return { status: "FAIL", reason: `Trade window exceeded ${rules.maxDays} calendar days.` };
+    }
+    const day = new Date(exitTime / 1e6).toISOString().slice(0, 10);
+    daily.set(day, (daily.get(day) || 0) + r);
+    if (daily.get(day) <= -rules.dailyLoss) {
+      return { status: "FAIL", reason: `Daily loss limit breached on ${day} (${daily.get(day).toFixed(2)}R).` };
+    }
+    equity += r;
+    peak = Math.max(peak, equity);
+    maxDrawdown = Math.max(maxDrawdown, peak - equity);
+    if (maxDrawdown >= rules.maxDrawdown) {
+      return { status: "FAIL", reason: `Maximum drawdown reached (${maxDrawdown.toFixed(2)}R).` };
+    }
+    if (equity >= rules.target) {
+      return { status: "PASS", reason: `Profit target reached at ${equity.toFixed(2)}R with ${maxDrawdown.toFixed(2)}R maximum drawdown.` };
+    }
+  }
+  return { status: "NOT MET", reason: `Closed trades ended at ${equity.toFixed(2)}R; target is ${rules.target}R.` };
 }
 
 /// List this strategy's runs, newest first, and draw one of them.
@@ -14046,9 +14297,11 @@ async function refreshBacktestRuns(selectId) {
     .map((run) => {
       const when = new Date(run.created_at / 1e6).toLocaleString();
       const r = run.report || {};
+      const net = r.net_return_pct ?? r.net_profit ?? 0;
+      const unit = r.net_return_pct === undefined ? "currency" : "R";
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(when)} · ${
         r.total_trades ?? 0
-      } trades · ${(r.net_return_pct ?? 0).toFixed(2)}R</option>`;
+      } trades · ${Number(net).toFixed(2)} ${unit}</option>`;
     })
     .join("");
 
@@ -14082,6 +14335,9 @@ async function runBacktest() {
         symbol: activeSymbol(),
         from: el("btFrom").value,
         to: el("btTo").value,
+        source_timeframe: activeTimeframe() || "1m",
+        slippage_bps: Number(el("btSlippage").value),
+        commission_bps: Number(el("btCommission").value),
       }),
     });
     // The list is what runs exist, so the new one is drawn by re-reading it
@@ -14090,6 +14346,76 @@ async function runBacktest() {
     await refreshBacktestRuns(created.id);
   } catch (e) {
     el("backtestOut").innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;
+  }
+}
+
+async function runGoalSearch() {
+  const host = el("goalSearchOut");
+  if (!savedStrategyId) {
+    host.innerHTML = `<p class="fail">Save the strategy before searching.</p>`;
+    return;
+  }
+  const split = Number(el("btSearchSplit").value);
+  const slippage = Number(el("btSlippage").value);
+  const commission = Number(el("btCommission").value);
+  const trades = Number(el("btGoalTrades").value);
+  const winRate = Number(el("btGoalWinRate").value);
+  const netR = Number(el("btGoalNetR").value);
+  const drawdown = Number(el("btGoalDrawdown").value);
+  if (!Number.isInteger(split) || split < 50 || split > 90 ||
+      !Number.isFinite(slippage) || slippage < 0 || slippage > 10000 ||
+      !Number.isFinite(commission) || commission < 0 || commission > 10000 ||
+      !Number.isInteger(trades) || trades < 0 ||
+      !Number.isFinite(winRate) || winRate < 0 || winRate > 100 ||
+      !Number.isFinite(netR) || !Number.isFinite(drawdown) || drawdown < 0) {
+    host.innerHTML = `<p class="fail">Check the search split and objective values.</p>`;
+    return;
+  }
+  const button = el("goalSearchButton");
+  button.disabled = true;
+  host.innerHTML = `<p class="empty">Searching up to 125 candidates and validating the chronological holdout…</p>`;
+  try {
+    const result = await api(`/strategies/${savedStrategyId}/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        symbol: activeSymbol() || "BTCUSDT",
+        from: el("btFrom").value,
+        to: el("btTo").value,
+        source_timeframe: activeTimeframe() || "1m",
+        slippage_bps: slippage,
+        in_sample_pct: split,
+        commission_bps: commission,
+        goals: {
+          min_trades: trades,
+          min_win_rate: winRate / 100,
+          min_net_r: netR,
+          max_drawdown_r: drawdown,
+        },
+      }),
+    });
+    const candidates = result.candidates || [];
+    if (!candidates.length) {
+      host.innerHTML = `<p class="muted">${escapeHtml((result.skipped || []).join(" · ") || "No candidate ran.")}</p>`;
+      return;
+    }
+    const rows = candidates.slice(0, 25).map((candidate, index) => {
+      const thresholds = (candidate.thresholds || [])
+        .map((item) => `${escapeHtml(item.condition)}: ${Number(item.value).toPrecision(4)}`)
+        .join("<br>");
+      const metric = (value) => `${Number(value || 0).toFixed(2)}R`;
+      return `<tr><td>${index + 1}</td><td>${thresholds}</td>
+        <td>${candidate.in_sample_goals_met}/4 objectives<br>${metric(candidate.in_sample.net_r)} · ${candidate.in_sample.trades} trades</td>
+        <td>${metric(candidate.holdout.net_r)} · ${candidate.holdout.trades} trades<br>${(Number(candidate.holdout.win_rate || 0) * 100).toFixed(1)}% win · ${Number(candidate.holdout.max_drawdown_r || 0).toFixed(2)}R DD</td></tr>`;
+    }).join("");
+    const splitDate = new Date(result.split_at_ns / 1e6).toLocaleString();
+    host.innerHTML = `<p class="muted">Split at ${escapeHtml(splitDate)}. Ranking uses in-sample objectives only; holdout metrics are never used to order candidates.</p>
+      <div class="bt-table-wrap"><table class="bt-table"><thead><tr><th>Rank</th><th>Thresholds</th><th>In sample</th><th>Held out</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${(result.skipped || []).length ? `<p class="muted">${result.skipped.length} candidate(s) skipped after validation.</p>` : ""}`;
+  } catch (error) {
+    host.innerHTML = `<p class="fail">${escapeHtml(error.message)}</p>`;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -18987,6 +19313,21 @@ el("authorChips").addEventListener("click", (event) => {
   // Retry lives on the error card, so it is delegated from the transcript
   // rather than bound to a node the next render throws away.
   document.addEventListener("click", (e) => {
+    const backtestDraft = e.target.closest(".bt-chat-run");
+    if (backtestDraft) {
+      runGeneratedDraft(backtestDraft);
+      return;
+    }
+    const iterateBacktest = e.target.closest(".bt-chat-iterate");
+    if (iterateBacktest) {
+      if (!backtestIterationPrompt) {
+        pageToast("Run a backtest first so the iteration has measured results.");
+        return;
+      }
+      chatUserBubble("Refine the strategy using the latest backtest report.");
+      chatRunStrategy(backtestIterationPrompt);
+      return;
+    }
     const retry = e.target.closest("[data-chat-retry]");
     if (retry) chatRetry(Number(retry.dataset.chatRetry));
   });
@@ -19131,6 +19472,66 @@ el("authorChips").addEventListener("click", (event) => {
   el("builderForm").addEventListener("click", onBuilderClick);
   el("backtest").addEventListener("click", runBacktest);
   el("backtestRuns").addEventListener("change", (e) => showBacktest(e.target.value));
+  el("goalSearchButton").addEventListener("click", runGoalSearch);
+  el("generateAndBacktest").addEventListener("click", (e) => runGeneratedDraft(e.currentTarget));
+  el("backtestOut").addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-bt-tab]");
+    if (tab) {
+      for (const button of el("backtestOut").querySelectorAll("[data-bt-tab]")) {
+        button.setAttribute("aria-selected", String(button === tab));
+      }
+      for (const panel of el("backtestOut").querySelectorAll("[data-bt-panel]")) {
+        panel.hidden = panel.dataset.btPanel !== tab.dataset.btTab;
+      }
+      return;
+    }
+
+    if (event.target.closest(".bt-simulate")) {
+      const trades = Array.isArray(displayedBacktestReport?.trades) ? displayedBacktestReport.trades : [];
+      let seed = 0;
+      for (const character of el("backtestOut").dataset.runId || "") {
+        seed = (seed * 31 + character.charCodeAt(0)) >>> 0;
+      }
+      const result = bootstrapTradeOrders(trades, seed);
+      const output = el("backtestOut").querySelector(".bt-simulation-result");
+      output.innerHTML = result
+        ? `<dl class="kv"><dt>final R, 5th percentile</dt><dd>${result.finalP05.toFixed(2)}R</dd><dt>median final R</dt><dd>${result.finalP50.toFixed(2)}R</dd><dt>final R, 95th percentile</dt><dd>${result.finalP95.toFixed(2)}R</dd><dt>95th percentile drawdown</dt><dd>${result.drawdownP95.toFixed(2)}R</dd></dl><p class="muted">500 deterministic bootstrap samples of ${trades.length} closed trades.</p>`
+        : `<p class="muted">There are no closed trades to resample.</p>`;
+      return;
+    }
+
+    const evaluateButton = event.target.closest(".bt-evaluate-challenge");
+    if (evaluateButton) {
+      const panel = evaluateButton.closest(".bt-panel");
+      const rules = {
+        target: Number(panel.querySelector(".bt-challenge-target").value),
+        maxDrawdown: Number(panel.querySelector(".bt-challenge-dd").value),
+        dailyLoss: Number(panel.querySelector(".bt-challenge-daily").value),
+        maxDays: Number(panel.querySelector(".bt-challenge-days").value),
+      };
+      const output = panel.querySelector(".bt-challenge-result");
+      if (Object.values(rules).some((value) => !Number.isFinite(value) || value <= 0)) {
+        output.innerHTML = `<p class="fail">All challenge limits must be positive finite values.</p>`;
+        return;
+      }
+      const trades = Array.isArray(displayedBacktestReport?.trades) ? displayedBacktestReport.trades : [];
+      const result = evaluateCustomChallenge(trades, rules);
+      output.innerHTML = `<p class="bt-challenge-status"><strong>${escapeHtml(result.status)}</strong> — ${escapeHtml(result.reason)}</p>`;
+      return;
+    }
+
+    const jump = event.target.closest(".bt-trade-jump");
+    if (jump) {
+      const symbol = jump.dataset.symbol;
+      if (!activePane || activePane.symbol() !== symbol) {
+        pageToast(`Open ${symbol} on a chart to view this trade.`);
+        return;
+      }
+      if (!activePane.jumpToTime(Number(jump.dataset.time))) {
+        pageToast("This trade is outside the chart's loaded history. Load the trade date, then retry.");
+      }
+    }
+  });
   el("launch").addEventListener("click", launchBot);
   el("refreshBots").addEventListener("click", () => {
     refreshBots();
@@ -19318,6 +19719,8 @@ async function selectWorkspace(id) {
   // lands the next time that workspace loads.
   if (wsGenAbort && id !== wsActiveId) wsGenAbort.abort();
   if (wsActiveId !== id) {
+    wsCodeVetSequence += 1;
+    clearTimeout(wsCodeVetTimer);
     wsCodeFile = null;
     const editor = el("wsCodeEditor");
     if (editor) editor.hidden = true;
@@ -19455,6 +19858,8 @@ async function sendPublish() {
 // `fresh` marks a never-saved "New file" draft, which has no revision to
 // point at yet.
 let wsCodeFile = null;
+let wsCodeVetTimer = null;
+let wsCodeVetSequence = 0;
 
 /// Render the file list from `wsRevisions` (already fetched) and restore the
 /// editor's visibility. Cheap enough to re-run on every revision load.
@@ -19510,6 +19915,78 @@ async function loadCodeDock() {
   await openCodeFile(wsActiveId, workspace.active_revision_id);
 }
 
+function focusCodeDiagnostic(line, column) {
+  const source = el("wsCodeSource");
+  if (!source) return;
+  const lineNumber = Math.max(1, Number(line) || 1);
+  const columnNumber = Math.max(1, Number(column) || 1);
+  const lines = source.value.split("\n");
+  const offset = lines.slice(0, lineNumber - 1).reduce((total, text) => total + text.length + 1, 0)
+    + Math.min(columnNumber - 1, (lines[lineNumber - 1] || "").length);
+  source.focus();
+  source.setSelectionRange(offset, offset);
+}
+
+function showCodeDiagnostics(result) {
+  const panel = el("wsCodeDiagnostics");
+  if (!panel) return;
+  panel.replaceChildren();
+  panel.classList.toggle("pineDiagnostics--error", result.valid === false);
+  if (result.valid === true) {
+    panel.textContent = "No Pine-Lite diagnostics.";
+    return;
+  }
+  const issues = Array.isArray(result.issues) ? result.issues : [];
+  if (!issues.length) {
+    panel.textContent = "Validation failed without diagnostics.";
+    return;
+  }
+  for (const issue of issues) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pineDiagnostic";
+    const line = Number(issue.line) || 1;
+    const column = Number(issue.col) || 1;
+    button.textContent = `Line ${line}:${column} — ${String(issue.message || "Invalid source")}`;
+    button.addEventListener("click", () => focusCodeDiagnostic(line, column));
+    panel.append(button);
+  }
+}
+
+function scheduleCodeVet() {
+  const source = el("wsCodeSource");
+  const panel = el("wsCodeDiagnostics");
+  if (!source || !panel) return;
+  const sequence = ++wsCodeVetSequence;
+  clearTimeout(wsCodeVetTimer);
+  panel.replaceChildren();
+  panel.classList.remove("pineDiagnostics--error");
+  const text = source.value;
+  if (!text.trim()) {
+    panel.textContent = "Enter Pine-Lite source to check diagnostics.";
+    return;
+  }
+  panel.textContent = "Checking Pine-Lite…";
+  wsCodeVetTimer = setTimeout(async () => {
+    try {
+      const result = await api("/scripts/vet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: text }),
+      });
+      if (sequence !== wsCodeVetSequence) return;
+      if (!result || typeof result.valid !== "boolean") {
+        throw new Error("The vet endpoint returned an unexpected response.");
+      }
+      showCodeDiagnostics(result);
+    } catch (error) {
+      if (sequence !== wsCodeVetSequence) return;
+      panel.classList.add("pineDiagnostics--error");
+      panel.textContent = `Diagnostics unavailable: ${error.message}`;
+    }
+  }, 300);
+}
+
 /// Paint the editor for `wsCodeFile`. `readOnlyView` keeps the textarea
 /// read-only until Edit is pressed: looking at code and changing code are
 /// different intents, and a textarea that always edits makes a stray
@@ -19525,6 +20002,7 @@ function paintCodeEditor(readOnlyView) {
   title.textContent = wsCodeFile.fresh ? "new file (unsaved)" : wsCodeFile.name;
   source.value = wsCodeFile.source;
   source.readOnly = readOnlyView;
+  scheduleCodeVet();
   if (msg) msg.textContent = "";
   const editBtn = el("wsCodeEdit");
   if (editBtn) editBtn.hidden = wsCodeFile.fresh;
@@ -19636,6 +20114,14 @@ function wireCodePanel() {
   if (save && !save.dataset.wired) {
     save.onclick = saveCodeAsRevision;
     save.dataset.wired = "1";
+  }
+  const source = el("wsCodeSource");
+  if (source && !source.dataset.vetWired) {
+    source.addEventListener("input", () => {
+      if (wsCodeFile) wsCodeFile.source = source.value;
+      scheduleCodeVet();
+    });
+    source.dataset.vetWired = "1";
   }
 }
 wireCodePanel();

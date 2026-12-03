@@ -25,8 +25,8 @@ pub struct ScriptStrategy {
     script: pine_lite::parse::Script,
     /// Host-supplied input values.
     inputs: Inputs,
-    /// Maximum `strategy.entry` positions held at once (`pyramiding=0` means
-    /// one). v1 keeps a single position, like the DSL engine.
+    /// The replay adapter only tracks one position; richer Pine-Lite
+    /// strategies use the native simulator directly.
     direction: Option<Direction>,
     /// The stop the script declared with its most recent entry, carried so an
     /// `strategy.exit(stop=...)` recorded later still prices correctly.
@@ -49,6 +49,16 @@ impl ScriptStrategy {
                 .collect::<Vec<_>>()
                 .join("; ")
         })?;
+        if header
+            .strategy
+            .as_ref()
+            .is_some_and(|strategy| strategy.pyramiding > 0)
+        {
+            return Err(
+                "the replay adapter does not support pyramiding; use native Pine-Lite simulation"
+                    .into(),
+            );
+        }
         Ok(Self {
             script,
             inputs: Inputs::default(),

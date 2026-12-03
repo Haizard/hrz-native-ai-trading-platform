@@ -88,8 +88,8 @@
   const HOSTS = {
     chat: "inspectorPaneHost", book: "inspectorPaneHost",
     trade: "inspectorPaneHost", thesis: "inspectorPaneHost",
-    indicator: "indicatorWorkspaceHost", scan: "studioHost",
-    strategy: "studioHost", skills: "studioHost",
+    indicator: "indicatorWorkspaceHost", scan: "indicatorWorkspaceHost",
+    strategy: "indicatorWorkspaceHost", skills: "indicatorWorkspaceHost",
     community: "communityHost", bots: "botsHost",
     billing: "accountHost", brokers: "accountHost", aimodel: "accountHost",
   };

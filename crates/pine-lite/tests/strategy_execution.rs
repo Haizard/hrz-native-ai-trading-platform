@@ -3,7 +3,8 @@
 //! will consume.
 
 use analytics_core::types::{Candle, Timeframe};
-use pine_lite::{run, vet, Inputs};
+use pine_lite::sim::{CommissionType, OrderKind, StrategyExecutionOverrides};
+use pine_lite::{run, run_with_overrides, vet, Inputs};
 
 fn candles(n: usize) -> Vec<Candle> {
     (0..n)
@@ -159,17 +160,61 @@ fn a_strategy_state_read_without_the_header_block_is_refused() {
 }
 
 #[test]
-fn pyramiding_above_zero_is_refused_with_the_reason() {
+fn native_simulation_accepts_and_caps_pyramiding_legs() {
     let src = concat!(
         "//@pine_lite version=1 overlay=false title=\"t\" ",
-        "strategy(pyramiding=2)\n",
-        "plot(close)\n",
+        "strategy(pyramiding=2, default_qty_type=\"fixed\", default_qty_value=1, commission_value=0)\n",
+        "if bar_index < 3\n",
+        "    strategy.entry(\"long\", direction=\"long\")\n",
+        "if bar_index == 5\n",
+        "    strategy.close_all()\n",
     );
-    let errs = vet(src).expect_err("pyramiding");
+    let (_, parsed) = vet(src).expect("native simulator supports pyramiding");
+    let output = run(&parsed, &candles(10), &Inputs::default()).expect("run");
+    let sim = output.simulation.expect("strategy simulation");
+    let entries: Vec<_> = sim
+        .orders
+        .iter()
+        .filter(|order| order.kind == OrderKind::Entry)
+        .collect();
+    assert_eq!(entries.len(), 3, "pyramiding=2 allows three entry legs");
+    assert!(entries.iter().all(|order| order.qty == 1.0));
+}
+
+#[test]
+fn execution_overrides_affect_every_simulation_pass() {
+    let src = concat!(
+        "//@pine_lite version=1 overlay=false title=\"fees\" ",
+        "strategy(default_qty_type=\"fixed\", default_qty_value=1, commission_value=0, slippage=0)\n",
+        "if bar_index == 0\n",
+        "    strategy.entry(\"long\", direction=\"long\")\n",
+        "if bar_index == 3\n",
+        "    strategy.close_all()\n",
+    );
+    let (_, parsed) = vet(src).expect("vet");
+    let baseline = run(&parsed, &candles(8), &Inputs::default()).expect("baseline");
+    let charged = run_with_overrides(
+        &parsed,
+        &candles(8),
+        &Inputs::default(),
+        StrategyExecutionOverrides {
+            commission_type: Some(CommissionType::Percent),
+            commission_value: Some(1.0),
+            slippage_pct: Some(0.5),
+        },
+    )
+    .expect("overridden run");
     assert!(
-        errs.iter()
-            .any(|e| e.message.contains("pyramiding > 0 is not supported")),
-        "{errs:?}"
+        charged
+            .simulation
+            .expect("charged simulation")
+            .report
+            .net_profit
+            < baseline
+                .simulation
+                .expect("baseline simulation")
+                .report
+                .net_profit
     );
 }
 

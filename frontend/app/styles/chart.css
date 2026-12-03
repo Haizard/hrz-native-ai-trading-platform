@@ -1868,14 +1868,21 @@
 }
 
 /* `studio.css` styles this editor by id, so the overrides have to match that
-   specificity. The editor is a two-column surface (gutter + code), not the old
-   single textarea with a toolbar above it. */
+   specificity. The body is a two-column surface (gutter + code), with
+   diagnostics below it. */
 #wsCodeEditor {
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   gap: 0;
   min-height: 0;
   flex: 1 1 auto;
+}
+
+.pineEditor__body {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
 }
 
 #wsCodeSource {

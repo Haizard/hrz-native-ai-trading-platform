@@ -342,27 +342,28 @@ language's explicit `na`/series mapping.
 
 ## Strategy semantics (Phase 7)
 
-`strategy.*` calls feed the **existing** deterministic replay
-(`backtester::replay`), not a new simulator:
+`strategy.*` calls feed the deterministic Pine-Lite simulator in
+`pine_lite::sim`, not the DSL replay adapter:
 
 - `strategy.entry(id, direction, qty=)` / `strategy.exit(...)` /
   `strategy.close(...)` record intents; the host translates intents into
   `ReplaySignal`s using Pine's fill-on-next-tick rule with a configurable
   slippage/fee model identical to the backtester's.
 - `strategy()` header sets defaults (`initial_capital`, `default_qty_type`,
-  `commission_type/value`, `pyramiding=0`).
-- Outputs: the standard backtest report (same schema as `strategy-cli`
-  reports) plus a trade list; on the chart, entries/exits become
+  `commission_type/value`, `pyramiding=0`). Same-direction entries may stack
+  up to `1 + pyramiding` legs; pyramiding defaults to zero.
+- Outputs: account-currency performance, the equity curve and fill-level
+  order log; on the chart, entries/exits become
   `plotshape`-class evidence so a strategy script renders exactly like an
   indicator script plus trade markers.
 
 > **Status:** strategy simulation is implemented in the Pine-Lite VM and
-> rendered by the chart engine (docs/24, phases S1–S3). S4 is partially landed:
-> `backtester::script_strategy` is wired to the strategy backtest route, the
-> VM-vs-replay parity suite passes, and `docs/60` records the boundary and the
-> `LiveAuthorization` model. A script→promote→backtest golden and
-> replay-vs-live parity remain open. Do not treat the adapter or chart preview
-> as live-bot deployment: the production bot path remains based on the Strategy
+> rendered by the chart engine (docs/24, phases S1–S3). Inline Pine-Lite API
+> backtests use that native simulator; the generic `ScriptStrategy` replay
+> adapter remains limited to one position and explicitly refuses pyramiding.
+> A script→promote→backtest golden and replay-vs-live parity remain open. Do
+> not treat chart preview or backtest as live-bot deployment: the production
+> bot path remains based on the Strategy
 > DSL and its sandbox.
 
 ## Vetting: "the platform vets scripts" — concretely
@@ -424,6 +425,10 @@ backtest, or a bot.
 - The studio's Code panel becomes the script editor (it already saves
   revisions Pine-editor style); the language switcher on a workspace decides
   YAML-document vs script.
+- While editing, the Code panel debounces `POST /scripts/vet`, shows every
+  diagnostic with its server-reported line and column, and lets the author
+  jump to that location. Late responses are ignored when newer source has
+  already been checked; Compile remains the explicit save-and-run action.
 - The chart gains per-script pane management: legend row per plot (title +
   live value at cursor), pane collapse/resize (the engine's `SUB_PANE_HEIGHT`
   layout already exists), settings popover per input (rendered from the
