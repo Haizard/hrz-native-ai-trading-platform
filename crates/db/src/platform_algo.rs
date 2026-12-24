@@ -357,6 +357,136 @@ pub async fn list_runs(pool: &PgPool, bot_id: Uuid, limit: i64) -> Result<Vec<Pl
     rows.iter().map(run_from_row).collect()
 }
 
+/// Stored master decision row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformDecisionRow {
+    /// Decision id.
+    pub id: Uuid,
+    /// Run id.
+    pub run_id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// As-of ns.
+    pub as_of_ns: i64,
+    /// BUY | SELL | WAIT | NO_TRADE.
+    pub decision: String,
+    /// Score.
+    pub score: f64,
+    /// Confidence.
+    pub confidence: f64,
+    /// Used sources JSON.
+    pub used_sources: serde_json::Value,
+    /// Ignored sources JSON.
+    pub ignored_sources: serde_json::Value,
+    /// Disagreements JSON.
+    pub disagreements: serde_json::Value,
+    /// Explanation JSON.
+    pub explanation: serde_json::Value,
+    /// Created at ns.
+    pub created_at: i64,
+}
+
+fn decision_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformDecisionRow, DbError> {
+    Ok(PlatformDecisionRow {
+        id: row.try_get("id")?,
+        run_id: row.try_get("run_id")?,
+        bot_id: row.try_get("bot_id")?,
+        symbol: row.try_get("symbol")?,
+        as_of_ns: row.try_get("as_of_ns")?,
+        decision: row.try_get("decision")?,
+        score: row.try_get("score")?,
+        confidence: row.try_get("confidence")?,
+        used_sources: row.try_get("used_sources")?,
+        ignored_sources: row.try_get("ignored_sources")?,
+        disagreements: row.try_get("disagreements")?,
+        explanation: row.try_get("explanation")?,
+        created_at: dt_to_ns(row.try_get("created_at")?),
+    })
+}
+
+/// List recent master decisions for a bot, optionally filtered by symbol.
+pub async fn list_decisions(
+    pool: &PgPool,
+    bot_id: Uuid,
+    symbol: Option<&str>,
+    limit: i64,
+) -> Result<Vec<PlatformDecisionRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,run_id,bot_id,symbol,as_of_ns,decision,score,confidence,used_sources,\
+                ignored_sources,disagreements,explanation,created_at \
+         FROM platform_algo_decisions \
+         WHERE bot_id=$1 AND ($2::text IS NULL OR symbol=$2) \
+         ORDER BY created_at DESC LIMIT $3",
+    )
+    .bind(bot_id)
+    .bind(symbol)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(decision_from_row).collect()
+}
+
+/// Aggregated per-slave health for a bot (from persisted slave reports).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformSlaveHealthRow {
+    /// Slave id.
+    pub slave_id: String,
+    /// Total persisted reports.
+    pub reports: i64,
+    /// Reports where the slave was vote-eligible.
+    pub vote_eligible_reports: i64,
+    /// Reports that carried a hard veto.
+    pub vetoes: i64,
+    /// Reports whose direction was `unknown` (unavailable).
+    pub unavailable_reports: i64,
+    /// Mean confidence across reports.
+    pub avg_confidence: f64,
+    /// Most recent `as_of_ns`.
+    pub last_as_of_ns: Option<i64>,
+    /// Most recent report insert time (ns).
+    pub last_seen_ns: Option<i64>,
+}
+
+/// Per-slave health summary for a platform bot.
+pub async fn slave_health(
+    pool: &PgPool,
+    bot_id: Uuid,
+) -> Result<Vec<PlatformSlaveHealthRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT slave_id, \
+                COUNT(*)::bigint AS reports, \
+                COUNT(*) FILTER (WHERE vote_eligible)::bigint AS vote_eligible_reports, \
+                COUNT(*) FILTER (WHERE veto)::bigint AS vetoes, \
+                COUNT(*) FILTER (WHERE direction = 'unknown')::bigint AS unavailable_reports, \
+                COALESCE(AVG(confidence), 0.0)::double precision AS avg_confidence, \
+                MAX(as_of_ns) AS last_as_of_ns, \
+                MAX(created_at) AS last_seen_at \
+         FROM platform_slave_reports WHERE bot_id=$1 \
+         GROUP BY slave_id ORDER BY slave_id",
+    )
+    .bind(bot_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(PlatformSlaveHealthRow {
+                slave_id: row.try_get("slave_id")?,
+                reports: row.try_get("reports")?,
+                vote_eligible_reports: row.try_get("vote_eligible_reports")?,
+                vetoes: row.try_get("vetoes")?,
+                unavailable_reports: row.try_get("unavailable_reports")?,
+                avg_confidence: row.try_get("avg_confidence")?,
+                last_as_of_ns: row.try_get("last_as_of_ns")?,
+                last_seen_ns: row
+                    .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_seen_at")?
+                    .map(dt_to_ns),
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Phase 4: platform-owned paper execution ledger (orders, positions, PnL).
 // ---------------------------------------------------------------------------
@@ -389,6 +519,91 @@ pub async fn set_bot_capital(pool: &PgPool, id: Uuid, capital: f64) -> Result<()
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Update a platform bot's lifecycle status (`active` | `paused` | `killed`).
+pub async fn set_bot_status(pool: &PgPool, id: Uuid, status: &str) -> Result<bool, DbError> {
+    let result =
+        sqlx::query("UPDATE platform_algo_bots SET status = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Set a platform bot's kill switch flag.
+pub async fn set_bot_kill_switch(
+    pool: &PgPool,
+    id: Uuid,
+    kill_switch: bool,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(
+        "UPDATE platform_algo_bots SET kill_switch = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(kill_switch)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Partial config update for a platform bot. `None` fields stay unchanged.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlatformBotConfigUpdate {
+    /// Symbol universe JSON (array of strings).
+    pub symbol_universe: Option<serde_json::Value>,
+    /// Ladder JSON (array of timeframe strings).
+    pub ladder: Option<serde_json::Value>,
+    /// Cadence seconds.
+    pub cadence_sec: Option<i32>,
+    /// Capital.
+    pub capital: Option<f64>,
+    /// Max daily loss percent.
+    pub max_daily_loss_pct: Option<f64>,
+    /// Max position percent.
+    pub max_position_pct: Option<f64>,
+    /// Max open positions.
+    pub max_open_positions: Option<i32>,
+    /// Symbol cooldown seconds.
+    pub symbol_cooldown_sec: Option<i32>,
+}
+
+/// Apply a partial config update to a platform bot. Returns the updated row, or
+/// `None` when the bot does not exist.
+pub async fn update_bot_config(
+    pool: &PgPool,
+    id: Uuid,
+    update: &PlatformBotConfigUpdate,
+) -> Result<Option<PlatformAlgoBotRow>, DbError> {
+    let row = sqlx::query(
+        "UPDATE platform_algo_bots SET \
+             symbol_universe = COALESCE($2, symbol_universe), \
+             ladder = COALESCE($3, ladder), \
+             cadence_sec = COALESCE($4, cadence_sec), \
+             capital = COALESCE($5, capital), \
+             max_daily_loss_pct = COALESCE($6, max_daily_loss_pct), \
+             max_position_pct = COALESCE($7, max_position_pct), \
+             max_open_positions = COALESCE($8, max_open_positions), \
+             symbol_cooldown_sec = COALESCE($9, symbol_cooldown_sec), \
+             updated_at = now() \
+         WHERE id = $1 \
+         RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                   max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+    )
+    .bind(id)
+    .bind(&update.symbol_universe)
+    .bind(&update.ladder)
+    .bind(update.cadence_sec)
+    .bind(update.capital)
+    .bind(update.max_daily_loss_pct)
+    .bind(update.max_position_pct)
+    .bind(update.max_open_positions)
+    .bind(update.symbol_cooldown_sec)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(bot_from_row).transpose()
 }
 
 /// Delete a platform bot (cascades runs/reports/decisions/orders/positions).

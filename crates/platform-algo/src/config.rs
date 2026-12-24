@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::fusion::FusionPolicy;
+
 /// Trading mode for the platform bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +146,9 @@ pub struct PlatformBotConfig {
     pub broker_account_ref: Option<String>,
     /// Slaves to run.
     pub slaves: Vec<SlaveSpec>,
+    /// Fusion/risk policy (threshold, quorum, category weights, LTF trigger).
+    #[serde(default)]
+    pub fusion: FusionPolicy,
 }
 
 impl PlatformBotConfig {
@@ -162,6 +167,7 @@ impl PlatformBotConfig {
             kill_switch: false,
             broker_account_ref: None,
             slaves: default_v1_slaves(),
+            fusion: FusionPolicy::default(),
         }
     }
 }

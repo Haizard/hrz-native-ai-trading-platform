@@ -251,6 +251,8 @@ pub struct AppState {
     pub pine_preview: Arc<dyn pine_preview_runner::PinePreviewExecutor>,
     /// Bounds concurrent generated-script previews sharing the gateway host.
     pub pine_preview_slots: Arc<tokio::sync::Semaphore>,
+    /// Platform algo bot operator credentials and single-flight run lock.
+    pub platform_algo: Arc<platform_algo_routes::PlatformAlgoRuntime>,
 }
 
 /// The audit event type an alert is written under.
@@ -409,6 +411,31 @@ pub fn router(state: AppState) -> Router {
         .route("/scan/multiscale", get(multiscale_routes::scan_multiscale))
         .route("/platform/algo/analyze", get(platform_algo_routes::analyze))
         .route("/platform/algo/run-once", post(platform_algo_routes::run_once))
+        .route("/platform/algo/status", get(platform_algo_routes::status))
+        .route(
+            "/platform/algo/config",
+            get(platform_algo_routes::get_config).put(platform_algo_routes::update_config),
+        )
+        .route("/platform/algo/runs", get(platform_algo_routes::runs))
+        .route(
+            "/platform/algo/decisions",
+            get(platform_algo_routes::decisions),
+        )
+        .route("/platform/algo/orders", get(platform_algo_routes::orders))
+        .route(
+            "/platform/algo/positions",
+            get(platform_algo_routes::positions),
+        )
+        .route(
+            "/platform/algo/slaves/health",
+            get(platform_algo_routes::slaves_health),
+        )
+        .route(
+            "/platform/algo/kill-switch",
+            post(platform_algo_routes::kill_switch),
+        )
+        .route("/platform/algo/pause", post(platform_algo_routes::pause))
+        .route("/platform/algo/resume", post(platform_algo_routes::resume))
         .route(
             "/auto-setups",
             get(auto_thesis::list_auto_setups).post(auto_thesis::refresh_auto_setups),

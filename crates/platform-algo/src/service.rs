@@ -45,5 +45,20 @@ pub fn analyze_symbol(
 
     let slaves = adapters::default_slaves();
     let reports = run_slaves(&slaves, &config.slaves, &ctx);
-    fuse_reports(symbol, as_of_ns, &reports, FusionPolicy::default(), config.kill_switch)
+    fuse_reports(symbol, as_of_ns, &reports, config.fusion, config.kill_switch)
+}
+
+/// Analyze one symbol with an explicit fusion policy override.
+#[must_use]
+pub fn analyze_symbol_with_policy(
+    config: &PlatformBotConfig,
+    symbol: &str,
+    as_of_ns: i64,
+    series: &[(Timeframe, Vec<Candle>)],
+    trades_by_timeframe: &[(Timeframe, Vec<Trade>)],
+    policy: FusionPolicy,
+) -> MasterDecision {
+    let mut cfg = config.clone();
+    cfg.fusion = policy;
+    analyze_symbol(&cfg, symbol, as_of_ns, series, trades_by_timeframe)
 }

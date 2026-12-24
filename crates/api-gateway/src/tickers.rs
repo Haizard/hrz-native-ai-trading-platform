@@ -414,6 +414,7 @@ mod tests {
             )),
             sandbox,
             pine_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            platform_algo: Arc::new(crate::platform_algo_routes::PlatformAlgoRuntime::new(None)),
         }
     }
 

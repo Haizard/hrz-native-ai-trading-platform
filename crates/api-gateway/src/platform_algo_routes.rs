@@ -1,14 +1,32 @@
-﻿//! Platform-owned algo bot analysis and paper execution endpoints.
+﻿//! Platform-owned algo bot analysis, paper execution and operator endpoints.
 //!
 //! Isolated from user bots: all persistence goes to `platform_algo_*` tables.
+//!
+//! ## Operator auth is fail-closed
+//!
+//! Every `/platform/algo/*` route requires [`PlatformAdmin`]. Operators are
+//! configured in one of two ways:
+//!
+//! * `PLATFORM_ALGO_ADMIN_TOKEN` -- a static bearer token for scripts/ops;
+//! * `PLATFORM_ALGO_ADMIN_EMAILS` -- a comma-separated allowlist of account
+//!   emails whose normal session JWT grants platform admin.
+//!
+//! With neither configured, every route answers 503 rather than falling open.
+//! Platform capital and kill switches are not user-owned data, so the default
+//! is deny.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use analytics_core::types::Timeframe;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 
+use crate::auth::now_seconds;
 use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::AppState;
@@ -17,6 +35,197 @@ use platform_algo::{
     OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio, PositionSide, PriceBar,
     TradeDecision, DEFAULT_PAPER_CAPITAL,
 };
+
+/// Operator credentials for `/platform/algo/*` (fail-closed).
+#[derive(Clone, Default)]
+pub struct PlatformAdminConfig {
+    token: Option<String>,
+    emails: HashSet<String>,
+}
+
+impl std::fmt::Debug for PlatformAdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformAdminConfig")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("emails", &self.emails.len())
+            .finish()
+    }
+}
+
+impl PlatformAdminConfig {
+    /// Build from an operator token and/or an email allowlist (for tests and
+    /// explicit wiring).
+    #[must_use]
+    pub fn new(
+        token: Option<String>,
+        emails: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let emails = emails
+            .into_iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        Self { token, emails }
+    }
+
+    /// Read operator credentials from the environment. Returns `None` when
+    /// neither `PLATFORM_ALGO_ADMIN_TOKEN` nor `PLATFORM_ALGO_ADMIN_EMAILS` is
+    /// configured, which makes every platform route answer 503.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let token = std::env::var("PLATFORM_ALGO_ADMIN_TOKEN").ok();
+        let emails = std::env::var("PLATFORM_ALGO_ADMIN_EMAILS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let config = Self::new(token, emails);
+        config.is_configured().then_some(config)
+    }
+
+    /// Whether any credential source is configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.token.is_some() || !self.emails.is_empty()
+    }
+
+    /// Constant-time check of the static operator token.
+    #[must_use]
+    pub fn allows_token(&self, token: &str) -> bool {
+        let Some(expected) = self.token.as_deref() else {
+            return false;
+        };
+        if expected.len() != token.len() {
+            return false;
+        }
+        expected.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1
+    }
+
+    /// Case-insensitive allowlist check for an authenticated account email.
+    #[must_use]
+    pub fn allows_email(&self, email: &str) -> bool {
+        self.emails.contains(&email.trim().to_ascii_lowercase())
+    }
+}
+
+/// Process-local runtime for the platform algo bot: operator auth config plus
+/// the single-flight run lock shared by the scheduler and `run-once`.
+pub struct PlatformAlgoRuntime {
+    admin: Option<PlatformAdminConfig>,
+    run_lock: tokio::sync::Mutex<()>,
+}
+
+impl PlatformAlgoRuntime {
+    /// Build from an explicit admin configuration.
+    #[must_use]
+    pub fn new(admin: Option<PlatformAdminConfig>) -> Self {
+        Self {
+            admin,
+            run_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Build from `PLATFORM_ALGO_ADMIN_TOKEN` / `PLATFORM_ALGO_ADMIN_EMAILS`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::new(PlatformAdminConfig::from_env())
+    }
+
+    /// The configured operator credentials, if any.
+    #[must_use]
+    pub fn admin(&self) -> Option<&PlatformAdminConfig> {
+        self.admin.as_ref()
+    }
+
+    /// Try to start a single-flight platform run. Returns 409 when another run
+    /// is already in progress.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] `409 RUN_IN_PROGRESS` when the lock is held.
+    pub fn try_begin_run(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ApiError> {
+        self.run_lock.try_lock().map_err(|_| {
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                "RUN_IN_PROGRESS",
+                "a platform algo run is already in progress",
+            )
+        })
+    }
+
+    /// Whether a platform run currently holds the single-flight lock.
+    #[must_use]
+    pub fn run_active(&self) -> bool {
+        match self.run_lock.try_lock() {
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+}
+
+/// Extractor requiring platform-operator credentials.
+///
+/// Accepts either the static operator token or a valid session JWT whose email
+/// is in the admin allowlist. Missing bearer => 401, authenticated but not an
+/// operator => 403, no operator credentials configured => 503 (fail closed).
+#[derive(Debug, Clone, Copy)]
+pub struct PlatformAdmin;
+
+impl FromRequestParts<AppState> for PlatformAdmin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(admin) = state.platform_algo.admin() else {
+            return Err(ApiError::coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PLATFORM_ADMIN_NOT_CONFIGURED",
+                "platform operator access is not configured (set PLATFORM_ALGO_ADMIN_TOKEN \
+                 or PLATFORM_ALGO_ADMIN_EMAILS)",
+            ));
+        };
+        if !admin.is_configured() {
+            return Err(ApiError::coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PLATFORM_ADMIN_NOT_CONFIGURED",
+                "platform operator access is not configured",
+            ));
+        }
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ApiError::unauthorized("an `Authorization: Bearer <token>` header is required")
+            })?;
+
+        if admin.allows_token(token) {
+            return Ok(Self);
+        }
+        if let Some(auth) = state.auth.as_ref() {
+            if let Ok(claims) = auth.verify(token, now_seconds()) {
+                if admin.allows_email(&claims.email) {
+                    return Ok(Self);
+                }
+                return Err(ApiError::coded(
+                    StatusCode::FORBIDDEN,
+                    "FORBIDDEN",
+                    "this account is not a platform operator",
+                ));
+            }
+        }
+        Err(ApiError::unauthorized(
+            "platform operator credentials are missing, malformed or expired",
+        ))
+    }
+}
 
 fn decision_db_str(decision: TradeDecision) -> &'static str {
     match decision {
@@ -39,19 +248,65 @@ pub struct AnalyzeQuery {
 }
 
 fn parse_timeframe(s: &str) -> Option<Timeframe> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "1m" => Some(Timeframe::M1),
-        "3m" => Some(Timeframe::M3),
-        "5m" => Some(Timeframe::M5),
-        "15m" => Some(Timeframe::M15),
-        "30m" => Some(Timeframe::M30),
-        "1h" => Some(Timeframe::H1),
-        "2h" => Some(Timeframe::H2),
-        "4h" => Some(Timeframe::H4),
-        "1d" | "1day" => Some(Timeframe::D1),
-        "1w" => Some(Timeframe::W1),
+    let normalized = s.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "1m" | "m1" => Some(Timeframe::M1),
+        "3m" | "m3" => Some(Timeframe::M3),
+        "5m" | "m5" => Some(Timeframe::M5),
+        "15m" | "m15" => Some(Timeframe::M15),
+        "30m" | "m30" => Some(Timeframe::M30),
+        "1h" | "h1" => Some(Timeframe::H1),
+        "2h" | "h2" => Some(Timeframe::H2),
+        "4h" | "h4" => Some(Timeframe::H4),
+        "6h" | "h6" => Some(Timeframe::H6),
+        "8h" | "h8" => Some(Timeframe::H8),
+        "12h" | "h12" => Some(Timeframe::H12),
+        "1d" | "1day" | "d1" => Some(Timeframe::D1),
+        "3d" | "d3" => Some(Timeframe::D3),
+        "1w" | "w1" => Some(Timeframe::W1),
         _ => None,
     }
+}
+
+/// Canonical, parseable ladder label for a timeframe.
+fn timeframe_label(tf: Timeframe) -> &'static str {
+    match tf {
+        Timeframe::M1 => "1m",
+        Timeframe::M3 => "3m",
+        Timeframe::M5 => "5m",
+        Timeframe::M15 => "15m",
+        Timeframe::M30 => "30m",
+        Timeframe::H1 => "1h",
+        Timeframe::H2 => "2h",
+        Timeframe::H4 => "4h",
+        Timeframe::H6 => "6h",
+        Timeframe::H8 => "8h",
+        Timeframe::H12 => "12h",
+        Timeframe::D1 => "1d",
+        Timeframe::D3 => "3d",
+        Timeframe::W1 => "1w",
+    }
+}
+
+fn symbols_from_json(value: &serde_json::Value) -> Option<Vec<String>> {
+    let arr = value.as_array()?;
+    let symbols: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!symbols.is_empty()).then_some(symbols)
+}
+
+fn ladder_from_json(value: &serde_json::Value) -> Option<String> {
+    let arr = value.as_array()?;
+    let mut labels = Vec::new();
+    for item in arr {
+        let raw = item.as_str()?;
+        labels.push(timeframe_label(parse_timeframe(raw)?).to_string());
+    }
+    (!labels.is_empty()).then(|| labels.join(","))
 }
 
 fn parse_ladder(s: &str) -> Result<Vec<Timeframe>, ApiError> {
@@ -90,6 +345,31 @@ async fn load_series(
         series.push((*tf, window.candles));
     }
     Ok(series)
+}
+
+/// Load real executed trade ticks for each series window from the live tape.
+///
+/// The tape only retains recent trades (`docs/04` forbids storing them), so
+/// older frames legitimately come back empty. Order-flow slaves treat an empty
+/// slice as unavailable, never as neutral.
+fn load_trades(
+    state: &AppState,
+    symbol: &str,
+    series: &[(Timeframe, Vec<analytics_core::types::Candle>)],
+) -> Vec<(Timeframe, Vec<analytics_core::types::Trade>)> {
+    let mut trades_by_timeframe = Vec::with_capacity(series.len());
+    for (tf, candles) in series {
+        let trades = match (candles.first(), candles.last()) {
+            (Some(first), Some(last)) => {
+                let from = first.open_time;
+                let to = last.open_time.saturating_add(last.timeframe.nanos());
+                state.windows.trades(symbol, from, to)
+            }
+            _ => Vec::new(),
+        };
+        trades_by_timeframe.push((*tf, trades));
+    }
+    trades_by_timeframe
 }
 
 fn env_paper_capital() -> f64 {
@@ -299,6 +579,7 @@ async fn persist_execution(
 /// Run platform-algo top-down slave analysis for one symbol and return master decision.
 pub async fn analyze(
     State(state): State<AppState>,
+    _admin: PlatformAdmin,
     ApiQuery(q): ApiQuery<AnalyzeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let symbol = q.symbol.trim().to_uppercase();
@@ -312,13 +593,14 @@ pub async fn analyze(
     let lookback = q.lookback.unwrap_or(200).clamp(50, 500);
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let series = load_series(&state, &symbol, &ladder, lookback, now_ns).await?;
+    let trades = load_trades(&state, &symbol, &series);
     let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
-    let decision = analyze_symbol(&cfg, &symbol, now_ns, &series, &[]);
+    let decision = analyze_symbol(&cfg, &symbol, now_ns, &series, &trades);
 
     Ok(Json(serde_json::json!({
         "symbol": symbol,
         "as_of_ns": now_ns,
-        "ladder": ladder.iter().map(|tf| format!("{tf:?}")).collect::<Vec<_>>(),
+        "ladder": ladder.iter().map(|tf| timeframe_label(*tf)).collect::<Vec<_>>(),
         "decision": decision,
     })))
 }
@@ -338,8 +620,28 @@ pub struct RunOnceRequest {
 /// runs/reports/decisions and paper orders/positions.
 pub async fn run_once(
     State(state): State<AppState>,
+    _admin: PlatformAdmin,
     Json(req): Json<RunOnceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    run_once_inner(state, req).await
+}
+
+fn max_symbols_per_run() -> usize {
+    std::env::var("PLATFORM_ALGO_MAX_SYMBOLS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(50)
+}
+
+/// Single-flight inner runner shared by the HTTP handler and the scheduler.
+/// Does not perform HTTP authentication; callers are trusted in-process (the
+/// scheduler) or already gated by [`PlatformAdmin`].
+pub async fn run_once_inner(
+    state: AppState,
+    req: RunOnceRequest,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _run_guard = state.platform_algo.try_begin_run()?;
     let symbols: Vec<String> = req
         .symbols
         .iter()
@@ -350,6 +652,16 @@ pub async fn run_once(
         return Err(ApiError::bad_request(
             "INVALID_SYMBOLS",
             "symbols is required",
+        ));
+    }
+    let max_symbols = max_symbols_per_run();
+    if symbols.len() > max_symbols {
+        return Err(ApiError::bad_request(
+            "TOO_MANY_SYMBOLS",
+            format!(
+                "run requested {} symbols; limit is {max_symbols} (PLATFORM_ALGO_MAX_SYMBOLS)",
+                symbols.len()
+            ),
         ));
     }
     let ladder = parse_ladder(&req.ladder.unwrap_or_else(|| "4h,1h,15m,5m".to_string()))?;
@@ -403,7 +715,7 @@ pub async fn run_once(
                 let symbols_json =
                     serde_json::to_value(&symbols).unwrap_or(serde_json::json!([]));
                 let ladder_json = serde_json::to_value(
-                    ladder.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>(),
+                    ladder.iter().map(|t| timeframe_label(*t)).collect::<Vec<_>>(),
                 )
                 .unwrap_or(serde_json::json!([]));
                 let base_cfg =
@@ -476,7 +788,8 @@ pub async fn run_once(
     for symbol in &symbols {
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
-                let decision = analyze_symbol(&bot_cfg, symbol, now_ns, &series, &[]);
+                let trades = load_trades(&state, symbol, &series);
+                let decision = analyze_symbol(&bot_cfg, symbol, now_ns, &series, &trades);
                 let decision_id = if let (Some(db), Some(bot_id), Some(run_id)) =
                     (db.as_ref(), bot_id, run_id)
                 {
@@ -639,6 +952,521 @@ pub async fn run_once(
     })))
 }
 
+fn require_db(state: &AppState) -> Result<Arc<db::Database>, ApiError> {
+    state
+        .db
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::unavailable("database is not configured"))
+}
+
+fn default_venue() -> String {
+    std::env::var("PLATFORM_ALGO_VENUE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "binance".to_string())
+}
+
+async fn resolve_bot(
+    database: &db::Database,
+    bot_id: Option<uuid::Uuid>,
+    venue: Option<&str>,
+) -> Result<db::platform_algo::PlatformAlgoBotRow, ApiError> {
+    if let Some(bot_id) = bot_id {
+        return db::platform_algo::get_bot(database.pool(), bot_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("load bot failed: {e}")))?
+            .ok_or_else(|| ApiError::not_found(format!("platform bot {bot_id} not found")));
+    }
+    let venue = venue
+        .map(str::to_string)
+        .unwrap_or_else(default_venue);
+    db::platform_algo::find_bot_by_name(database.pool(), PLATFORM_BOT_NAME, &venue)
+        .await
+        .map_err(|e| ApiError::internal(format!("find bot failed: {e}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "no platform bot configured for venue {venue}; run run-once or pass bot_id"
+            ))
+        })
+}
+
+/// Query selecting a bot by id or venue (defaults to the platform venue).
+#[derive(Debug, Deserialize)]
+pub struct BotQuery {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue to resolve `platform-master` by when `bot_id` is omitted.
+    pub venue: Option<String>,
+}
+
+/// Query for list endpoints with optional bot selection and limit.
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue to resolve `platform-master` by when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Maximum rows returned (clamped to 1..=500).
+    pub limit: Option<i64>,
+}
+
+/// Query for decision history with optional symbol filter.
+#[derive(Debug, Deserialize)]
+pub struct DecisionsQuery {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue to resolve `platform-master` by when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Symbol filter.
+    pub symbol: Option<String>,
+    /// Maximum rows returned (clamped to 1..=500).
+    pub limit: Option<i64>,
+}
+
+fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
+    limit.unwrap_or(default).clamp(1, 500)
+}
+
+/// `GET /platform/algo/status` -- bot summaries, latest run, open positions,
+/// realized PnL and whether a run is currently active.
+pub async fn status(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bots = db::platform_algo::list_bots(database.pool(), 20)
+        .await
+        .map_err(|e| ApiError::internal(format!("list bots failed: {e}")))?;
+    let mut summaries = Vec::with_capacity(bots.len());
+    for bot in bots {
+        let latest_run = db::platform_algo::list_runs(database.pool(), bot.id, 1)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .next();
+        let open_positions = db::platform_algo::list_open_positions(database.pool(), bot.id)
+            .await
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        let realized_pnl = db::platform_algo::realized_pnl_total(database.pool(), bot.id)
+            .await
+            .unwrap_or(0.0);
+        summaries.push(serde_json::json!({
+            "bot": bot,
+            "latest_run": latest_run,
+            "open_positions": open_positions,
+            "realized_pnl": realized_pnl,
+        }));
+    }
+    let scheduler_enabled =
+        std::env::var("PLATFORM_ALGO_ENABLED").ok().as_deref() == Some("true");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "scheduler_enabled": scheduler_enabled,
+        "run_active": state.platform_algo.run_active(),
+        "max_symbols_per_run": max_symbols_per_run(),
+        "bots": summaries,
+    })))
+}
+
+/// `GET /platform/algo/config` -- resolved bot configuration.
+pub async fn get_config(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<BotQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "bot": bot })))
+}
+
+/// Request body for `PUT /platform/algo/config`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateConfigRequest {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue fallback when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Replacement symbol universe.
+    pub symbols: Option<Vec<String>>,
+    /// Replacement ladder (comma-separated, coarsest -> finest).
+    pub ladder: Option<String>,
+    /// Cadence seconds (>= 60).
+    pub cadence_sec: Option<i64>,
+    /// Paper capital (> 0).
+    pub capital: Option<f64>,
+    /// Max daily loss percent (0..=100].
+    pub max_daily_loss_pct: Option<f64>,
+    /// Max position percent (0..=100].
+    pub max_position_pct: Option<f64>,
+    /// Max open positions (>= 1).
+    pub max_open_positions: Option<i64>,
+    /// Symbol cooldown seconds (>= 0).
+    pub symbol_cooldown_sec: Option<i64>,
+}
+
+/// `PUT /platform/algo/config` -- update the watchlist, ladder, cadence, capital
+/// or risk limits for a platform bot. Validation is fail-closed: invalid values
+/// return 400 and nothing is written.
+pub async fn update_config(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<UpdateConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+
+    let symbol_universe = match req.symbols {
+        Some(raw) => {
+            let mut seen = HashSet::new();
+            let symbols: Vec<String> = raw
+                .into_iter()
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .collect();
+            if symbols.is_empty() {
+                return Err(ApiError::bad_request(
+                    "INVALID_SYMBOLS",
+                    "symbols must contain at least one symbol",
+                ));
+            }
+            Some(serde_json::json!(symbols))
+        }
+        None => None,
+    };
+    let ladder = match req.ladder {
+        Some(raw) => {
+            let parsed = parse_ladder(&raw)?;
+            Some(serde_json::json!(parsed
+                .iter()
+                .map(|tf| timeframe_label(*tf))
+                .collect::<Vec<_>>()))
+        }
+        None => None,
+    };
+    let cadence_sec = match req.cadence_sec {
+        Some(v) if (60..=86_400).contains(&v) => Some(v as i32),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_CADENCE",
+                "cadence_sec must be between 60 and 86400",
+            ))
+        }
+        None => None,
+    };
+    let capital = match req.capital {
+        Some(v) if v.is_finite() && v > 0.0 => Some(v),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_CAPITAL",
+                "capital must be a finite positive number",
+            ))
+        }
+        None => None,
+    };
+    let max_daily_loss_pct = match req.max_daily_loss_pct {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 100.0 => Some(v),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_RISK_LIMIT",
+                "max_daily_loss_pct must be in (0, 100]",
+            ))
+        }
+        None => None,
+    };
+    let max_position_pct = match req.max_position_pct {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 100.0 => Some(v),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_RISK_LIMIT",
+                "max_position_pct must be in (0, 100]",
+            ))
+        }
+        None => None,
+    };
+    let max_open_positions = match req.max_open_positions {
+        Some(v) if (1..=100).contains(&v) => Some(v as i32),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_RISK_LIMIT",
+                "max_open_positions must be between 1 and 100",
+            ))
+        }
+        None => None,
+    };
+    let symbol_cooldown_sec = match req.symbol_cooldown_sec {
+        Some(v) if (0..=2_592_000).contains(&v) => Some(v as i32),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "INVALID_RISK_LIMIT",
+                "symbol_cooldown_sec must be between 0 and 2592000",
+            ))
+        }
+        None => None,
+    };
+
+    let update = db::platform_algo::PlatformBotConfigUpdate {
+        symbol_universe,
+        ladder,
+        cadence_sec,
+        capital,
+        max_daily_loss_pct,
+        max_position_pct,
+        max_open_positions,
+        symbol_cooldown_sec,
+    };
+    let updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
+        .await
+        .map_err(|e| ApiError::internal(format!("update config failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
+    Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+}
+
+/// `GET /platform/algo/runs` -- recent runs for a bot.
+pub async fn runs(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let limit = clamp_limit(q.limit, 50);
+    let rows = db::platform_algo::list_runs(database.pool(), bot.id, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list runs failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "runs": rows,
+    })))
+}
+
+/// `GET /platform/algo/decisions` -- recent master decisions.
+pub async fn decisions(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<DecisionsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let symbol = q
+        .symbol
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty());
+    let limit = clamp_limit(q.limit, 50);
+    let rows = db::platform_algo::list_decisions(database.pool(), bot.id, symbol.as_deref(), limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list decisions failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "decisions": rows,
+    })))
+}
+
+/// `GET /platform/algo/orders` -- recent paper orders.
+pub async fn orders(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let limit = clamp_limit(q.limit, 100);
+    let rows = db::platform_algo::list_orders(database.pool(), bot.id, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list orders failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "orders": rows,
+    })))
+}
+
+/// `GET /platform/algo/positions` -- recent paper positions (open and closed).
+pub async fn positions(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let limit = clamp_limit(q.limit, 100);
+    let rows = db::platform_algo::list_positions(database.pool(), bot.id, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list positions failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "positions": rows,
+    })))
+}
+
+/// `GET /platform/algo/slaves/health` -- per-slave report/vote/veto summary.
+pub async fn slaves_health(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<BotQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let rows = db::platform_algo::slave_health(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("slave health failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "slaves": rows,
+    })))
+}
+
+/// Request body for pause/resume/kill-switch operator controls.
+#[derive(Debug, Deserialize, Default)]
+pub struct BotControlRequest {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue fallback when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Operator reason (recorded in the audit log line).
+    pub reason: Option<String>,
+    /// Kill-switch target state (defaults to `true`).
+    pub enabled: Option<bool>,
+}
+
+/// `POST /platform/algo/kill-switch` -- engage/disengage the hard kill switch.
+/// Engaging also marks the bot `killed`; disengaging leaves it `paused` so a
+/// separate `resume` is required before entries can open again.
+pub async fn kill_switch(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<BotControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let enabled = req.enabled.unwrap_or(true);
+    db::platform_algo::set_bot_kill_switch(database.pool(), bot.id, enabled)
+        .await
+        .map_err(|e| ApiError::internal(format!("set kill switch failed: {e}")))?;
+    if enabled {
+        db::platform_algo::set_bot_status(database.pool(), bot.id, "killed")
+            .await
+            .map_err(|e| ApiError::internal(format!("set bot status failed: {e}")))?;
+    } else if bot.status == "killed" {
+        db::platform_algo::set_bot_status(database.pool(), bot.id, "paused")
+            .await
+            .map_err(|e| ApiError::internal(format!("set bot status failed: {e}")))?;
+    }
+    tracing::warn!(
+        bot_id = %bot.id,
+        enabled,
+        reason = req.reason.as_deref().unwrap_or(""),
+        "platform algo kill switch updated"
+    );
+    let updated = db::platform_algo::get_bot(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("reload bot failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "kill_switch": updated.kill_switch,
+        "bot": updated,
+    })))
+}
+
+/// `POST /platform/algo/pause` -- stop new entries (exits still run).
+pub async fn pause(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<BotControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    db::platform_algo::set_bot_status(database.pool(), bot.id, "paused")
+        .await
+        .map_err(|e| ApiError::internal(format!("pause bot failed: {e}")))?;
+    tracing::info!(
+        bot_id = %bot.id,
+        reason = req.reason.as_deref().unwrap_or(""),
+        "platform algo bot paused"
+    );
+    let updated = db::platform_algo::get_bot(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("reload bot failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
+    Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+}
+
+/// `POST /platform/algo/resume` -- return a bot to `active` and clear the kill
+/// switch.
+pub async fn resume(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<BotControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    db::platform_algo::set_bot_kill_switch(database.pool(), bot.id, false)
+        .await
+        .map_err(|e| ApiError::internal(format!("clear kill switch failed: {e}")))?;
+    db::platform_algo::set_bot_status(database.pool(), bot.id, "active")
+        .await
+        .map_err(|e| ApiError::internal(format!("resume bot failed: {e}")))?;
+    tracing::info!(
+        bot_id = %bot.id,
+        reason = req.reason.as_deref().unwrap_or(""),
+        "platform algo bot resumed"
+    );
+    let updated = db::platform_algo::get_bot(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("reload bot failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
+    Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+}
+
+/// Execute one scheduler tick: resolve the configured symbol universe/ladder
+/// from the persisted `platform-master` bot row (falling back to the supplied
+/// defaults), then run one paper cycle. Public so integration tests can drive a
+/// scheduled cycle with fixture data without starting the background loop.
+///
+/// # Errors
+/// Returns `409 RUN_IN_PROGRESS` when another run holds the single-flight lock,
+/// or any validation/DB error from the run itself.
+pub async fn run_scheduled_once(
+    state: AppState,
+    venue: &str,
+    default_symbols: Vec<String>,
+    default_ladder: &str,
+    lookback: usize,
+) -> Result<serde_json::Value, ApiError> {
+    let mut symbols = default_symbols;
+    let mut ladder = default_ladder.to_string();
+    if let Some(db) = state.db.as_ref() {
+        if let Ok(Some(bot)) =
+            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, venue).await
+        {
+            if let Some(configured) = symbols_from_json(&bot.symbol_universe) {
+                symbols = configured;
+            }
+            if let Some(configured) = ladder_from_json(&bot.ladder) {
+                if parse_ladder(&configured).is_ok() {
+                    ladder = configured;
+                }
+            }
+        }
+    }
+    let req = RunOnceRequest {
+        symbols,
+        ladder: Some(ladder),
+        lookback: Some(lookback),
+        venue: Some(venue.to_string()),
+        persist: Some(true),
+        capital: None,
+    };
+    run_once_inner(state, req).await.map(|Json(v)| v)
+}
+
 /// Background scheduler for platform algo bot (paper, watchlist). Disabled unless PLATFORM_ALGO_ENABLED=true.
 pub fn spawn(state: AppState) {
     let enabled = std::env::var("PLATFORM_ALGO_ENABLED").ok().as_deref() == Some("true");
@@ -653,26 +1481,41 @@ pub fn spawn(state: AppState) {
         .filter(|s| !s.is_empty())
         .collect();
     let ladder = std::env::var("PLATFORM_ALGO_LADDER").unwrap_or_else(|_| "4h,1h,15m,5m".to_string());
-    let cadence = std::env::var("PLATFORM_ALGO_CADENCE_SEC")
+    let env_cadence = std::env::var("PLATFORM_ALGO_CADENCE_SEC")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300);
-    let venue = std::env::var("PLATFORM_ALGO_VENUE").unwrap_or_else(|_| "binance".to_string());
-    tracing::info!(?symbols, %ladder, cadence, %venue, "platform algo scheduler enabled");
+    let venue = default_venue();
+    tracing::info!(?symbols, %ladder, cadence = env_cadence, %venue, "platform algo scheduler enabled");
     tokio::spawn(async move {
+        // Prefer the persisted bot cadence when a row exists; env is the
+        // bootstrap default before the first run creates the bot.
+        let cadence = if let Some(db) = state.db.as_ref() {
+            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue)
+                .await
+                .ok()
+                .flatten()
+                .map(|bot| bot.cadence_sec.max(60) as u64)
+                .unwrap_or(env_cadence)
+        } else {
+            env_cadence
+        };
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(cadence.max(60)));
         loop {
             tick.tick().await;
-            let req = RunOnceRequest {
-                symbols: symbols.clone(),
-                ladder: Some(ladder.clone()),
-                lookback: Some(200),
-                venue: Some(venue.clone()),
-                persist: Some(true),
-                capital: None,
-            };
-            match run_once(State(state.clone()), Json(req)).await {
-                Ok(Json(v)) => tracing::info!(result=%v, "platform algo run complete"),
+            match run_scheduled_once(
+                state.clone(),
+                &venue,
+                symbols.clone(),
+                &ladder,
+                200,
+            )
+            .await
+            {
+                Ok(v) => tracing::info!(result=%v, "platform algo run complete"),
+                Err(e) if e.code() == "RUN_IN_PROGRESS" => {
+                    tracing::warn!("platform algo tick skipped: previous run still active");
+                }
                 Err(e) => tracing::warn!(error=?e, "platform algo run failed"),
             }
         }

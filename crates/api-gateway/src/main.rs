@@ -282,6 +282,7 @@ async fn main() -> anyhow::Result<()> {
         pine_preview,
         pine_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         tickers: Arc::new(tickers::TickerCache::new()),
+        platform_algo: Arc::new(api_gateway::platform_algo_routes::PlatformAlgoRuntime::from_env()),
     };
 
     api_gateway::metrics::spawn_alert_task(state.clone());

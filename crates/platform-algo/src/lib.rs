@@ -23,11 +23,11 @@ pub use executor::{
     execute_paper_decision, ExecutionOutcome, ExecutionStatus, OrderAction, OrderIntent, OrderSide,
     PaperExecutionConfig, PriceBar, DEFAULT_PAPER_CAPITAL,
 };
-pub use fusion::{fuse_reports, FusionPolicy};
+pub use fusion::{fuse_reports, CategoryQuorum, CategoryWeights, FusionPolicy};
 pub use master::{MasterDecision, TradeDecision};
 pub use portfolio::{
     utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionSide,
 };
 pub use runner::{run_slaves, Slave, SlaveContext};
-pub use service::analyze_symbol;
+pub use service::{analyze_symbol, analyze_symbol_with_policy};
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};

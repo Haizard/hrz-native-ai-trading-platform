@@ -9,13 +9,13 @@ Goal: platform-owned algo bot (master) + top-down slave analysts (all models/con
 | Phase | File | Status |
 |---|---|---|
 | 0 | `PHASE-0-DESIGN-SPEC.md` | DONE |
-| 1 | `PHASE-1-CONTRACTS-DB-CONFIG.md` | IN PROGRESS (contracts/db/config done; DB integration test pending) |
-| 2 | `PHASE-2-SLAVE-RUNNER-TOPDOWN.md` | IN PROGRESS (runner + all slave adapters scaffolded/compiling; data wiring pending) |
-| 3 | `PHASE-3-MASTER-FUSION-RISK.md` | IN PROGRESS (fusion module + basic HTF/LTF/veto/quorum rules done) |
-| 4 | `PHASE-4-PAPER-EXECUTION-BRIDGE.md` | IN PROGRESS (paper executor + ledger wired) |
-| 5 | `PHASE-5-SCHEDULER-UNIVERSE-OPS.md` | IN PROGRESS (run-once + env-driven 5-min scheduler, disabled by default) |
+| 1 | `PHASE-1-CONTRACTS-DB-CONFIG.md` | DONE (DB-backed integration test in `platform_algo_flow` on server) |
+| 2 | `PHASE-2-SLAVE-RUNNER-TOPDOWN.md` | DONE (all adapters + deep real-tick orderflow + gateway tape wiring) |
+| 3 | `PHASE-3-MASTER-FUSION-RISK.md` | DONE (category weights/quorum, HTF/LTF conflict + LTF trigger, veto, tests) |
+| 4 | `PHASE-4-PAPER-EXECUTION-BRIDGE.md` | DONE (paper executor + ledger wired) |
+| 5 | `PHASE-5-SCHEDULER-UNIVERSE-OPS.md` | DONE (admin authZ, ops routes, overlap/symbol limits, persisted-config scheduler; server deploy verification pending) |
 | 6 | `PHASE-6-LIVE-MODE-GATED.md` | NOT STARTED |
-| 7 | `PHASE-7-HARDENING-OBSERVABILITY.md` | NOT STARTED |
+| 7 | `PHASE-7-HARDENING-OBSERVABILITY.md` | IN PROGRESS |
 
 ## Global rules
 

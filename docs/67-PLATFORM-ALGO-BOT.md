@@ -1,6 +1,6 @@
 ﻿# 67 - Platform Algo Bot (Master + Top-Down Slave Agents)
 
-Status: **PLANNING / NOT IMPLEMENTED** (this document is the implementation tracker)
+Status: **IMPLEMENTED (PHASES 0-5), PHASE 7 IN PROGRESS, PHASE 6 PENDING** (this document is the implementation tracker)
 
 ## Goal
 
@@ -121,13 +121,13 @@ Implementation note: a single concept adapter can evaluate all families, but it 
 | Phase | Name | Status | Notes |
 |---|---|---:|---|
 | 0 | Design/spec/tracker | DONE | This document |
-| 1 | Contracts + DB schema + config structs | IN PROGRESS | Crate + migration + db repo + tests done; DB integration test pending |
-| 2 | Slave runner + top-down adapters (all slaves) | IN PROGRESS | Runner + discipline/Markov/scanner/research/concept/orderflow adapters compile; loader/Kronos/deep tests pending |
-| 3 | Master fusion + risk/decision policy | IN PROGRESS | `fuse_reports()` implemented with ensemble fusion + quorum/veto/HTF-LTF guards |
-| 4 | Platform-owned execution bridge (paper) | IN PROGRESS | Sim fills/PnL ledger wired via run-once |
-| 5 | Scheduler + symbol universe + ops API | IN PROGRESS | env-driven 5-min loop + run-once wired; admin auth/controls pending |
+| 1 | Contracts + DB schema + config structs | DONE | Crate + migration + db repo + tests done; DB integration test in `platform_algo_flow` |
+| 2 | Slave runner + top-down adapters (all slaves) | DONE | All adapters incl. Kronos/context, all 11 concept families, deep real-tick orderflow; gateway wires real trade tape |
+| 3 | Master fusion + risk/decision policy | DONE | Ensemble fusion + category weights/quorum + HTF/LTF conflict + explicit LTF trigger + veto/kill-switch/data gates, 11 tests |
+| 4 | Platform-owned execution bridge (paper) | DONE | Sim fills/PnL ledger wired via run-once |
+| 5 | Scheduler + symbol universe + ops API | DONE | Persisted-config 5-min loop, admin authZ, ops/audit routes, single-flight + symbol cap; server deploy verify pending |
 | 6 | Live mode (gated) | NOT STARTED | Requires platform venue creds + explicit enable |
-| 7 | Hardening/observability | NOT STARTED | Metrics, alerts, replay/audit, tests |
+| 7 | Hardening/observability | IN PROGRESS | Metrics, alerts, replay/audit, runbook, failure drills, perf |
 
 ## Phase 1 implementation spec (start here)
 

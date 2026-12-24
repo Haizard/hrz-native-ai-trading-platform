@@ -33,6 +33,9 @@ use tower::ServiceExt;
 /// rule, though these tests construct the config directly.
 pub const SECRET: &str = "a-gateway-test-secret-that-is-long-enough";
 
+/// Static platform-operator bearer token wired into the test `AppState`.
+pub const PLATFORM_ADMIN_TOKEN: &str = "platform-admin-test-token";
+
 /// Everything a test needs to talk to the app.
 pub struct Harness {
     /// The router the binary serves.
@@ -50,6 +53,12 @@ pub struct Harness {
     ///
     /// The same `Arc` the `AppState` holds, so it sees what the router sees.
     pub metrics: Arc<Registry>,
+    /// The same platform-algo runtime the `AppState` holds, so a test can hold
+    /// the single-flight run lock and prove the overlap guard.
+    pub platform_algo: Arc<api_gateway::platform_algo_routes::PlatformAlgoRuntime>,
+    /// A clone of the `AppState` the router serves, for calling in-process
+    /// entry points (e.g. the scheduler tick) directly.
+    pub state: AppState,
     /// Held for the harness's whole life, so one test at a time owns the pool.
     ///
     /// Never read. It exists to be dropped, which is what releases the turn.
@@ -149,6 +158,14 @@ impl Harness {
         let metrics = Arc::new(Registry::new());
         let sandbox =
             Arc::new(sandbox::Sandbox::new().expect("the embedded guest module compiles"));
+        let platform_algo = Arc::new(
+            api_gateway::platform_algo_routes::PlatformAlgoRuntime::new(Some(
+                api_gateway::platform_algo_routes::PlatformAdminConfig::new(
+                    Some(PLATFORM_ADMIN_TOKEN.to_string()),
+                    Vec::<String>::new(),
+                ),
+            )),
+        );
         let state = AppState {
             econ: api_gateway::econ_routes::EconStore::default(),
             db: Some(Arc::new(database.clone())),
@@ -237,13 +254,16 @@ impl Harness {
             )),
             sandbox,
             pine_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            platform_algo: Arc::clone(&platform_algo),
         };
         Some(Self {
-            app: router(state),
+            app: router(state.clone()),
             database: Arc::new(database),
             supervisor,
             limits,
             metrics,
+            platform_algo,
+            state,
             _turn: turn,
         })
     }
