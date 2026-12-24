@@ -23,7 +23,7 @@ Enable live execution for the platform algo bot using platform-owned venue crede
 - [x] Manual "arm live" step + explicit confirmation token required (`/platform/algo/live/arm`).
 - [x] Dry-run/live-shadow mode: live-mode run records blocked/shadow outcome (no paper fill, no venue send).
 - [ ] Reconciliation loop for real venue orders/fills.
-- [ ] Dry-run/live-shadow comparison report before full enable.
+- [x] Dry-run/live-shadow comparison report before full enable (`GET /platform/algo/live/shadow-report`).
 
 ## Exit criteria
 - Live orders only when explicitly armed and all gates pass.

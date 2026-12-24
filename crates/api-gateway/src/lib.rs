@@ -415,6 +415,7 @@ pub fn router(state: AppState) -> Router {
         .route("/platform/algo/summary", get(platform_algo_routes::summary))
         .route("/platform/algo/replay", post(platform_algo_routes::replay))
         .route("/platform/algo/live/status", get(platform_algo_routes::live_status))
+        .route("/platform/algo/live/shadow-report", get(platform_algo_routes::live_shadow_report))
         .route("/platform/algo/live/arm", post(platform_algo_routes::live_arm))
         .route("/platform/algo/live/disarm", post(platform_algo_routes::live_disarm))
         .route(

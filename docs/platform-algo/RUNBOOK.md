@@ -168,6 +168,13 @@ curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
   "https://<host>/platform/algo/live/status?venue=binance"
 ```
 
+Shadow report (recent decisions vs live gates):
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  "https://<host>/platform/algo/live/shadow-report?venue=binance&limit=50"
+```
+
 Arm shadow (dry-run) live mode (no venue orders sent):
 
 ```bash

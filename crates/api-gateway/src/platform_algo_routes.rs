@@ -1959,3 +1959,80 @@ fn md5_like(input: &str) -> u64 {
     input.hash(&mut h);
     h.finish()
 }
+
+/// `GET /platform/algo/live/shadow-report` - dry-run/shadow report for recent decisions.
+pub async fn live_shadow_report(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let limit = clamp_limit(q.limit, 50);
+    let decisions = db::platform_algo::list_decisions(database.pool(), bot.id, None, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list decisions failed: {e}")))?;
+    let arm = db::platform_algo::get_live_arm(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("get live arm failed: {e}")))?;
+    let cfg = platform_algo::live::LiveGateConfig::from_env();
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let arm_state = arm.as_ref().map(|a| platform_algo::live::LiveArmState {
+        bot_id: a.bot_id.to_string(),
+        armed: a.armed,
+        dry_run: a.dry_run,
+        expires_at_ns: a.expires_at,
+        max_notional_usd: a.max_notional_usd,
+        max_orders_per_run: a.max_orders_per_run.max(0) as u32,
+        reason: a.reason.clone(),
+    });
+    let mut would_send = 0usize;
+    let mut would_block = 0usize;
+    let mut shadow = Vec::new();
+    for d in &decisions {
+        let notional = bot.capital * (bot.max_position_pct / 100.0);
+        let gate = platform_algo::live::evaluate_live_gates(
+            &cfg,
+            arm_state.as_ref(),
+            bot.mode == "live",
+            &bot.venue,
+            now_ns,
+            notional,
+            0,
+        );
+        let actionable = matches!(d.decision.as_str(), "BUY" | "SELL");
+        if actionable && gate.allow_live_send {
+            would_send += 1;
+        }
+        if actionable && !gate.allow_live_send {
+            would_block += 1;
+        }
+        shadow.push(serde_json::json!({
+            "decision_id": d.id,
+            "symbol": d.symbol,
+            "decision": d.decision,
+            "score": d.score,
+            "actionable": actionable,
+            "gate": gate,
+        }));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "bot_mode": bot.mode,
+        "arm": arm,
+        "config": {
+            "live_enabled": cfg.live_enabled,
+            "dry_run": cfg.dry_run,
+            "confirm_token_configured": cfg.confirm_token.is_some(),
+            "max_notional_usd": cfg.max_notional_usd,
+            "max_orders_per_run": cfg.max_orders_per_run,
+        },
+        "summary": {
+            "decisions": decisions.len(),
+            "actionable_would_send": would_send,
+            "actionable_would_block": would_block,
+        },
+        "decisions": shadow,
+    })))
+}
