@@ -10,6 +10,7 @@ pub mod adapters;
 pub mod config;
 pub mod executor;
 pub mod fusion;
+pub mod live;
 pub mod master;
 pub mod metrics;
 pub mod portfolio;

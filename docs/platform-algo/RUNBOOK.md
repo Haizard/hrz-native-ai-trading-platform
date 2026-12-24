@@ -145,3 +145,48 @@ curl -sS https://<host>/metrics | grep platform_algo | head
 ```
 
 Then run a dry-run and one persisted run with admin token, confirm `summary` and `replay` respond.
+
+## Live mode (Phase 6 - gated, fail-closed)
+
+Live mode is **not** enabled by real order sends in this build. The gate/arm framework exists so operators can arm shadow mode and verify gates before any adapter is wired.
+
+Required env (server):
+
+```bash
+PLATFORM_ALGO_LIVE_ENABLED=true              # feature flag (still fail-closed without arm)
+PLATFORM_ALGO_LIVE_DRY_RUN=true              # keep true until real adapter is vetted
+PLATFORM_ALGO_LIVE_CONFIRM_TOKEN=<secret>    # required for /live/arm
+PLATFORM_ALGO_LIVE_MAX_NOTIONAL_USD=100      # hard cap
+PLATFORM_ALGO_LIVE_MAX_ORDERS_PER_RUN=2
+PLATFORM_ALGO_LIVE_VENUES=BINANCE
+```
+
+Check gate status:
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  "https://<host>/platform/algo/live/status?venue=binance"
+```
+
+Arm shadow (dry-run) live mode (no venue orders sent):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance","confirm_token":"<token>","dry_run":true,"max_notional_usd":100,"max_orders_per_run":2,"expires_in_sec":3600,"reason":"shadow test"}' \
+  https://<host>/platform/algo/live/arm
+```
+
+Disarm:
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance","reason":"end shadow test"}' \
+  https://<host>/platform/algo/live/disarm
+```
+
+Safety notes:
+- Real venue order sending is intentionally fail-closed (`adapter_not_wired`) in this build.
+- Kill switch / pause / risk limits still apply.
+- Do not set `PLATFORM_ALGO_LIVE_DRY_RUN=false` until a vetted adapter + reconciliation + production shadow report are complete.

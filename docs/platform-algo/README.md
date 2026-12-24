@@ -14,7 +14,7 @@ Goal: platform-owned algo bot (master) + top-down slave analysts (all models/con
 | 3 | `PHASE-3-MASTER-FUSION-RISK.md` | DONE (category weights/quorum, HTF/LTF conflict + LTF trigger, veto, tests) |
 | 4 | `PHASE-4-PAPER-EXECUTION-BRIDGE.md` | DONE (paper executor + ledger wired) |
 | 5 | `PHASE-5-SCHEDULER-UNIVERSE-OPS.md` | DONE (admin authZ, ops routes, overlap/symbol limits, persisted-config scheduler; server deploy verification pending) |
-| 6 | `PHASE-6-LIVE-MODE-GATED.md` | NOT STARTED |
+| 6 | `PHASE-6-LIVE-MODE-GATED.md` | IN PROGRESS (gated framework; real send fail-closed) |
 | 7 | `PHASE-7-HARDENING-OBSERVABILITY.md` | DONE (code/tests complete; server deploy + live alert verification pending) |
 
 ## Global rules

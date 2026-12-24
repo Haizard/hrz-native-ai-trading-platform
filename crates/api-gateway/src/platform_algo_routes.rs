@@ -1,4 +1,4 @@
-﻿//! Platform-owned algo bot analysis, paper execution and operator endpoints.
+//! Platform-owned algo bot analysis, paper execution and operator endpoints.
 //!
 //! Isolated from user bots: all persistence goes to `platform_algo_*` tables.
 //!
@@ -408,6 +408,10 @@ fn config_from_row(
     symbols: Vec<String>,
 ) -> PlatformBotConfig {
     let mut cfg = PlatformBotConfig::paper_v1(row.name.clone(), row.venue.clone(), symbols);
+    cfg.mode = match row.mode.as_str() {
+        "live" => platform_algo::BotMode::Live,
+        _ => platform_algo::BotMode::Paper,
+    };
     cfg.status = match row.status.as_str() {
         "active" => BotStatus::Active,
         "paused" => BotStatus::Paused,
@@ -498,26 +502,26 @@ async fn persist_execution(
     for order in &outcome.orders {
         let order_id = db::platform_algo::insert_order(
             database.pool(),
-            &db::platform_algo::NewPlatformOrder {
+            &db::platform_algo::NewPlatformOrder::paper(
                 bot_id,
-                run_id: Some(run_id),
+                Some(run_id),
                 decision_id,
-                client_order_id: order.client_order_id.clone(),
-                symbol: order.symbol.clone(),
-                action: order.action.as_str().to_string(),
-                side: order.side.as_str().to_string(),
-                quantity: order.quantity,
-                price: order.price,
-                notional: order.notional,
-                fee: order.fee,
-                status: "filled".to_string(),
-                reason: Some(order.reason.clone()),
-                metadata: serde_json::json!({
+                order.client_order_id.clone(),
+                order.symbol.clone(),
+                order.action.as_str().to_string(),
+                order.side.as_str().to_string(),
+                order.quantity,
+                order.price,
+                order.notional,
+                order.fee,
+                "filled".to_string(),
+                Some(order.reason.clone()),
+                serde_json::json!({
                     "stop_loss": order.stop_loss,
                     "take_profit": order.take_profit,
                 }),
-                filled_at_ns: Some(order.filled_at_ns),
-            },
+                Some(order.filled_at_ns),
+            ),
         )
         .await
         .map_err(|e| format!("insert order failed: {e}"))?;
@@ -788,6 +792,30 @@ pub async fn run_once_inner(
         )
     };
 
+    let live_gate_cfg = platform_algo::live::LiveGateConfig::from_env();
+    let live_arm_state = if persist && matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
+        if let (Some(database), Some(bot_id)) = (state.db.as_ref(), bot_id) {
+            db::platform_algo::get_live_arm(database.pool(), bot_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|a| platform_algo::live::LiveArmState {
+                    bot_id: a.bot_id.to_string(),
+                    armed: a.armed,
+                    dry_run: a.dry_run,
+                    expires_at_ns: a.expires_at,
+                    max_notional_usd: a.max_notional_usd,
+                    max_orders_per_run: a.max_orders_per_run.max(0) as u32,
+                    reason: a.reason.clone(),
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut live_orders_sent_this_run: u32 = 0;
+
     let mut decisions = Vec::new();
     let mut errors = Vec::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
@@ -886,7 +914,7 @@ pub async fn run_once_inner(
                 };
 
                 let finest = series.iter().min_by_key(|(tf, _)| tf.nanos());
-                let outcome = match finest.and_then(|(tf, candles)| {
+                let (outcome, execution_mode_label) = match finest.and_then(|(tf, candles)| {
                     candles.last().map(|candle| {
                         (
                             *tf,
@@ -900,32 +928,82 @@ pub async fn run_once_inner(
                         )
                     })
                 }) {
-                    Some((_, bar)) => execute_paper_decision(
-                        &mut portfolio,
-                        &bot_cfg,
-                        &exec_cfg,
-                        &bot_key,
-                        &decision,
-                        &bar,
-                        now_ns,
-                    ),
-                    None => ExecutionOutcome::no_action("no finest candle for execution"),
+                    Some((_, bar)) => {
+                        if matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
+                            let notional = bot_cfg.capital * (bot_cfg.risk.max_position_pct / 100.0);
+                            let gate = platform_algo::live::evaluate_live_gates(
+                                &live_gate_cfg,
+                                live_arm_state.as_ref(),
+                                true,
+                                &bot_cfg.venue,
+                                now_ns,
+                                notional,
+                                live_orders_sent_this_run,
+                            );
+                            if gate.allow_live_send {
+                                // Real send adapter wiring is intentionally unavailable in this
+                                // build: fail closed and record the blocked intent.
+                                live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
+                                (
+                                    ExecutionOutcome::blocked(format!(
+                                        "live send blocked: adapter_not_wired ({})",
+                                        gate.reasons.join("; ")
+                                    )),
+                                    "live",
+                                )
+                            } else if gate.allow_shadow {
+                                (
+                                    ExecutionOutcome::blocked(format!(
+                                        "live shadow (no order sent): {}",
+                                        gate.reasons.join("; ")
+                                    )),
+                                    "live_shadow",
+                                )
+                            } else {
+                                (
+                                    ExecutionOutcome::blocked(format!(
+                                        "live blocked: {}",
+                                        gate.reasons.join("; ")
+                                    )),
+                                    "live_shadow",
+                                )
+                            }
+                        } else {
+                            (
+                                execute_paper_decision(
+                                    &mut portfolio,
+                                    &bot_cfg,
+                                    &exec_cfg,
+                                    &bot_key,
+                                    &decision,
+                                    &bar,
+                                    now_ns,
+                                ),
+                                "paper",
+                            )
+                        }
+                    }
+                    None => (ExecutionOutcome::no_action("no finest candle for execution"), "paper"),
                 };
                 record_execution(&state.metrics, &outcome);
 
                 if let (Some(db), Some(bot_id), Some(run_id)) =
                     (db.as_ref(), bot_id, run_id)
                 {
-                    if let Err(e) =
-                        persist_execution(db, bot_id, run_id, decision_id, &outcome).await
-                    {
-                        record_run_error(&state.metrics, "execution_persist");
-                        record_execution_failure(&state.metrics, "execution_persist");
-                        errors.push(serde_json::json!({
-                            "symbol": symbol,
-                            "stage": "execution_persist",
-                            "error": e
-                        }));
+                    // For live shadow/blocked outcomes there is no paper fill to persist as
+                    // a filled order; only paper execution persists orders/positions.
+                    if execution_mode_label == "paper" {
+                        if let Err(e) =
+                            persist_execution(db, bot_id, run_id, decision_id, &outcome).await
+                        {
+                            record_run_error(&state.metrics, "execution_persist");
+                            record_execution_failure(&state.metrics, "execution_persist");
+                            errors.push(serde_json::json!({
+                                "symbol": symbol,
+                                "stage": "execution_persist",
+                                "error": e
+                            }));
+                        }
                     }
                 }
 
@@ -936,6 +1014,7 @@ pub async fn run_once_inner(
                     "confidence": decision.confidence,
                     "decision_id": decision_id,
                     "execution": outcome,
+                    "execution_mode": execution_mode_label,
                 }));
             }
             Err(e) => {
@@ -1720,4 +1799,163 @@ pub fn spawn(state: AppState) {
             }
         }
     });
+}
+
+/// Request body for live arm.
+#[derive(Debug, Deserialize)]
+pub struct LiveArmRequest {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue fallback when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Confirmation token; must match `PLATFORM_ALGO_LIVE_CONFIRM_TOKEN`.
+    pub confirm_token: String,
+    /// Arm dry-run/shadow mode (default true; real send requires false and env gates).
+    pub dry_run: Option<bool>,
+    /// Max notional per order in quote currency.
+    pub max_notional_usd: Option<f64>,
+    /// Max live orders per run.
+    pub max_orders_per_run: Option<i64>,
+    /// Optional expiry in seconds from now.
+    pub expires_in_sec: Option<i64>,
+    /// Operator reason.
+    pub reason: Option<String>,
+}
+
+/// `GET /platform/algo/live/status` - live gate/arm status (fail-closed).
+pub async fn live_status(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<BotQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let arm = db::platform_algo::get_live_arm(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("get live arm failed: {e}")))?;
+    let cfg = platform_algo::live::LiveGateConfig::from_env();
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let arm_state = arm.as_ref().map(|a| platform_algo::live::LiveArmState {
+        bot_id: a.bot_id.to_string(),
+        armed: a.armed,
+        dry_run: a.dry_run,
+        expires_at_ns: a.expires_at,
+        max_notional_usd: a.max_notional_usd,
+        max_orders_per_run: a.max_orders_per_run.max(0) as u32,
+        reason: a.reason.clone(),
+    });
+    let gate = platform_algo::live::evaluate_live_gates(
+        &cfg,
+        arm_state.as_ref(),
+        bot.mode == "live",
+        &bot.venue,
+        now_ns,
+        0.0,
+        0,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "bot_mode": bot.mode,
+        "arm": arm,
+        "gate": gate,
+        "config": {
+            "live_enabled": cfg.live_enabled,
+            "dry_run": cfg.dry_run,
+            "max_notional_usd": cfg.max_notional_usd,
+            "max_orders_per_run": cfg.max_orders_per_run,
+            "allowed_venues": cfg.allowed_venues,
+            "confirm_token_configured": cfg.confirm_token.is_some(),
+        }
+    })))
+}
+
+/// `POST /platform/algo/live/arm` - explicitly arm live mode (defaults to shadow/dry-run).
+pub async fn live_arm(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<LiveArmRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let cfg = platform_algo::live::LiveGateConfig::from_env();
+    let expected = cfg.confirm_token.clone().ok_or_else(|| {
+        ApiError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "LIVE_CONFIRM_NOT_CONFIGURED",
+            "PLATFORM_ALGO_LIVE_CONFIRM_TOKEN is not configured",
+        )
+    })?;
+    if req.confirm_token.trim() != expected {
+        return Err(ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "INVALID_CONFIRM_TOKEN",
+            "live confirmation token is invalid",
+        ));
+    }
+    let dry_run = req.dry_run.unwrap_or(true);
+    let max_notional_usd = req
+        .max_notional_usd
+        .or(Some(cfg.max_notional_usd))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let max_orders_per_run = req.max_orders_per_run.unwrap_or(cfg.max_orders_per_run as i64).max(0) as i32;
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let expires_at_ns = req
+        .expires_in_sec
+        .filter(|s| *s > 0)
+        .map(|s| now_ns + s * 1_000_000_000);
+    let hash = format!("{:x}", md5_like(&req.confirm_token));
+    let row = db::platform_algo::upsert_live_arm(
+        database.pool(),
+        bot.id,
+        true,
+        dry_run,
+        Some(&hash),
+        Some("platform-admin"),
+        req.reason.as_deref(),
+        max_notional_usd,
+        max_orders_per_run,
+        Some(now_ns),
+        expires_at_ns,
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("upsert live arm failed: {e}")))?;
+    tracing::warn!(bot_id=%bot.id, dry_run, max_notional_usd, max_orders_per_run, "platform algo live arm updated");
+    Ok(Json(serde_json::json!({"ok": true, "arm": row})))
+}
+
+/// `POST /platform/algo/live/disarm` - disarm live mode.
+pub async fn live_disarm(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<BotControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let row = db::platform_algo::upsert_live_arm(
+        database.pool(),
+        bot.id,
+        false,
+        true,
+        None,
+        Some("platform-admin"),
+        req.reason.as_deref(),
+        0.0,
+        0,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("disarm live failed: {e}")))?;
+    tracing::warn!(bot_id=%bot.id, "platform algo live disarmed");
+    Ok(Json(serde_json::json!({"ok": true, "arm": row})))
+}
+
+fn md5_like(input: &str) -> u64 {
+    // Non-cryptographic confirmation marker for audit only (never used for auth).
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    input.hash(&mut h);
+    h.finish()
 }

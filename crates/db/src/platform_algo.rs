@@ -725,6 +725,7 @@ pub async fn delete_bot(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
 
 /// New platform paper order record.
 #[derive(Debug, Clone, PartialEq)]
+/// New platform order record.
 pub struct NewPlatformOrder {
     /// Bot id.
     pub bot_id: Uuid,
@@ -756,6 +757,58 @@ pub struct NewPlatformOrder {
     pub metadata: serde_json::Value,
     /// Fill timestamp ns (None for non-filled intents).
     pub filled_at_ns: Option<i64>,
+    /// Execution mode: `paper` | `live_shadow` | `live`.
+    pub execution_mode: String,
+    /// Venue order id (live only).
+    pub venue_order_id: Option<String>,
+    /// Whether this live-mode record was a dry-run/shadow (no venue order sent).
+    pub live_dry_run: bool,
+    /// Raw venue response / reconciliation payload.
+    pub venue_response: serde_json::Value,
+}
+
+impl NewPlatformOrder {
+    /// Paper order constructor defaults (backward-compatible).
+    #[must_use]
+    pub fn paper(
+        bot_id: Uuid,
+        run_id: Option<Uuid>,
+        decision_id: Option<Uuid>,
+        client_order_id: String,
+        symbol: String,
+        action: String,
+        side: String,
+        quantity: f64,
+        price: f64,
+        notional: f64,
+        fee: f64,
+        status: String,
+        reason: Option<String>,
+        metadata: serde_json::Value,
+        filled_at_ns: Option<i64>,
+    ) -> Self {
+        Self {
+            bot_id,
+            run_id,
+            decision_id,
+            client_order_id,
+            symbol,
+            action,
+            side,
+            quantity,
+            price,
+            notional,
+            fee,
+            status,
+            reason,
+            metadata,
+            filled_at_ns,
+            execution_mode: "paper".to_string(),
+            venue_order_id: None,
+            live_dry_run: false,
+            venue_response: serde_json::json!({}),
+        }
+    }
 }
 
 /// Insert an order idempotently. Returns `None` when the client order id
@@ -766,8 +819,8 @@ pub async fn insert_order(
 ) -> Result<Option<Uuid>, DbError> {
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO platform_algo_orders \
-         (bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,notional,fee,status,reason,metadata,filled_at) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+         (bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,notional,fee,status,reason,metadata,filled_at,execution_mode,venue_order_id,live_dry_run,venue_response) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
          ON CONFLICT (bot_id, client_order_id) DO NOTHING \
          RETURNING id",
     )
@@ -786,6 +839,10 @@ pub async fn insert_order(
     .bind(&new.reason)
     .bind(&new.metadata)
     .bind(new.filled_at_ns.map(ns_to_dt))
+    .bind(&new.execution_mode)
+    .bind(&new.venue_order_id)
+    .bind(new.live_dry_run)
+    .bind(&new.venue_response)
     .fetch_optional(pool)
     .await?;
     Ok(id)
@@ -1106,6 +1163,14 @@ pub struct PlatformOrderRow {
     pub created_at: i64,
     /// Filled at ns.
     pub filled_at: Option<i64>,
+    /// Execution mode (`paper` | `live_shadow` | `live`).
+    pub execution_mode: String,
+    /// Venue order id (live only).
+    pub venue_order_id: Option<String>,
+    /// Whether this was a live dry-run/shadow record.
+    pub live_dry_run: bool,
+    /// Venue response/reconciliation payload.
+    pub venue_response: serde_json::Value,
 }
 
 fn order_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformOrderRow, DbError> {
@@ -1129,6 +1194,14 @@ fn order_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformOrderRow, DbErr
         filled_at: row
             .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("filled_at")?
             .map(dt_to_ns),
+        execution_mode: row
+            .try_get::<Option<String>, _>("execution_mode")?
+            .unwrap_or_else(|| "paper".to_string()),
+        venue_order_id: row.try_get("venue_order_id")?,
+        live_dry_run: row.try_get::<Option<bool>, _>("live_dry_run")?.unwrap_or(false),
+        venue_response: row
+            .try_get::<Option<serde_json::Value>, _>("venue_response")?
+            .unwrap_or_else(|| serde_json::json!({})),
     })
 }
 
@@ -1140,7 +1213,8 @@ pub async fn list_orders(
 ) -> Result<Vec<PlatformOrderRow>, DbError> {
     let rows = sqlx::query(
         "SELECT id,bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,\
-                notional,fee,status,reason,metadata,created_at,filled_at \
+                notional,fee,status,reason,metadata,created_at,filled_at,\
+                execution_mode,venue_order_id,live_dry_run,venue_response \
          FROM platform_algo_orders WHERE bot_id=$1 ORDER BY created_at DESC LIMIT $2",
     )
     .bind(bot_id)
@@ -1148,4 +1222,106 @@ pub async fn list_orders(
     .fetch_all(pool)
     .await?;
     rows.iter().map(order_from_row).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: live-mode arm/gate persistence.
+// ---------------------------------------------------------------------------
+
+/// Persisted live arm row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformLiveArmRow {
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Armed flag.
+    pub armed: bool,
+    /// Dry-run/shadow only.
+    pub dry_run: bool,
+    /// Confirmation hash (opaque).
+    pub confirmation_hash: Option<String>,
+    /// Operator identity.
+    pub armed_by: Option<String>,
+    /// Reason.
+    pub reason: Option<String>,
+    /// Max notional cap in quote currency.
+    pub max_notional_usd: f64,
+    /// Max orders per run.
+    pub max_orders_per_run: i32,
+    /// Armed at ns.
+    pub armed_at: Option<i64>,
+    /// Expires at ns.
+    pub expires_at: Option<i64>,
+    /// Updated at ns.
+    pub updated_at: i64,
+}
+
+fn live_arm_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformLiveArmRow, DbError> {
+    Ok(PlatformLiveArmRow {
+        bot_id: row.try_get("bot_id")?,
+        armed: row.try_get("armed")?,
+        dry_run: row.try_get("dry_run")?,
+        confirmation_hash: row.try_get("confirmation_hash")?,
+        armed_by: row.try_get("armed_by")?,
+        reason: row.try_get("reason")?,
+        max_notional_usd: row.try_get("max_notional_usd")?,
+        max_orders_per_run: row.try_get("max_orders_per_run")?,
+        armed_at: row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("armed_at")?
+            .map(dt_to_ns),
+        expires_at: row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at")?
+            .map(dt_to_ns),
+        updated_at: dt_to_ns(row.try_get("updated_at")?),
+    })
+}
+
+/// Get live arm state for a bot.
+pub async fn get_live_arm(pool: &PgPool, bot_id: Uuid) -> Result<Option<PlatformLiveArmRow>, DbError> {
+    let row = sqlx::query(
+        "SELECT bot_id,armed,dry_run,confirmation_hash,armed_by,reason,max_notional_usd,max_orders_per_run,armed_at,expires_at,updated_at \
+         FROM platform_algo_live_arms WHERE bot_id=$1",
+    )
+    .bind(bot_id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(live_arm_from_row).transpose()
+}
+
+/// Upsert (arm) live state for a bot.
+pub async fn upsert_live_arm(
+    pool: &PgPool,
+    bot_id: Uuid,
+    armed: bool,
+    dry_run: bool,
+    confirmation_hash: Option<&str>,
+    armed_by: Option<&str>,
+    reason: Option<&str>,
+    max_notional_usd: f64,
+    max_orders_per_run: i32,
+    armed_at_ns: Option<i64>,
+    expires_at_ns: Option<i64>,
+) -> Result<PlatformLiveArmRow, DbError> {
+    let row = sqlx::query(
+        "INSERT INTO platform_algo_live_arms \
+         (bot_id,armed,dry_run,confirmation_hash,armed_by,reason,max_notional_usd,max_orders_per_run,armed_at,expires_at,updated_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()) \
+         ON CONFLICT (bot_id) DO UPDATE SET \
+           armed=EXCLUDED.armed,dry_run=EXCLUDED.dry_run,confirmation_hash=EXCLUDED.confirmation_hash,\
+           armed_by=EXCLUDED.armed_by,reason=EXCLUDED.reason,max_notional_usd=EXCLUDED.max_notional_usd,\
+           max_orders_per_run=EXCLUDED.max_orders_per_run,armed_at=EXCLUDED.armed_at,expires_at=EXCLUDED.expires_at,updated_at=now() \
+         RETURNING bot_id,armed,dry_run,confirmation_hash,armed_by,reason,max_notional_usd,max_orders_per_run,armed_at,expires_at,updated_at",
+    )
+    .bind(bot_id)
+    .bind(armed)
+    .bind(dry_run)
+    .bind(confirmation_hash)
+    .bind(armed_by)
+    .bind(reason)
+    .bind(max_notional_usd)
+    .bind(max_orders_per_run)
+    .bind(armed_at_ns.map(ns_to_dt))
+    .bind(expires_at_ns.map(ns_to_dt))
+    .fetch_one(pool)
+    .await?;
+    live_arm_from_row(&row)
 }
