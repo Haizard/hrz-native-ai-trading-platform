@@ -492,7 +492,7 @@ async fn load_portfolio(
 }
 
 async fn persist_execution(
-    database: &db::Database,
+    database: &std::sync::Arc<db::Database>,
     bot_id: uuid::Uuid,
     run_id: uuid::Uuid,
     decision_id: Option<uuid::Uuid>,
@@ -552,6 +552,16 @@ async fn persist_execution(
                     )
                     .await
                     .map_err(|e| format!("insert position failed: {e}"))?;
+                    platform_algo_draw_setup(
+                        database,
+                        &pos.symbol,
+                        pos.side.as_str(),
+                        pos.entry_price,
+                        pos.stop_loss,
+                        pos.take_profit,
+                        None,
+                    )
+                    .await;
                 }
             }
             platform_algo::OrderAction::Exit => {
@@ -576,6 +586,9 @@ async fn persist_execution(
                         )
                         .await
                         .map_err(|e| format!("close position failed: {e}"))?;
+                    }
+                    if let Some(user_id) = platform_algo_draw_user_id() {
+                        platform_algo_remove_setup_drawings(database, user_id, &order.symbol).await;
                     }
                 }
             }
@@ -2542,4 +2555,85 @@ pub async fn live_account_snapshot(
         "balances": balances_json,
         "drift": drift,
     })))
+}
+
+fn platform_algo_draw_user_id() -> Option<uuid::Uuid> {
+    std::env::var("PLATFORM_ALGO_DRAW_USER_ID")
+        .ok()
+        .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
+}
+
+async fn platform_algo_remove_setup_drawings(
+    database: &std::sync::Arc<db::Database>,
+    user_id: uuid::Uuid,
+    symbol: &str,
+) {
+    use ai_agent::{DrawingWriter, UserDrawingsSource};
+    let source = crate::market_data::DbUserDrawings::new(std::sync::Arc::clone(database));
+    let Ok(drawings) = source.drawings(&user_id.to_string(), symbol).await else {
+        return;
+    };
+    for drawing in drawings {
+        if drawing
+            .label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("platform-algo "))
+        {
+            if let Some(id) = drawing.id {
+                let writer = crate::market_data::DbDrawingWriter::new(std::sync::Arc::clone(database));
+                let _ = writer.delete(&user_id.to_string(), symbol, &id).await;
+            }
+        }
+    }
+}
+
+async fn platform_algo_draw_setup(
+    database: &std::sync::Arc<db::Database>,
+    symbol: &str,
+    side: &str,
+    entry: f64,
+    stop: f64,
+    tp: f64,
+    confidence: Option<f64>,
+) {
+    use ai_agent::DrawingWriter;
+    let Some(user_id) = platform_algo_draw_user_id() else {
+        return;
+    };
+    platform_algo_remove_setup_drawings(database, user_id, symbol).await;
+    let writer = crate::market_data::DbDrawingWriter::new(std::sync::Arc::clone(database));
+    let now_ms = crate::now_ns() as f64 / 1_000_000.0;
+    let future = now_ms + 24.0 * 300.0 * 1000.0;
+    let (aligned, opposite) = if side.eq_ignore_ascii_case("long") || side.eq_ignore_ascii_case("buy") {
+        ("demand_zone", "supply_zone")
+    } else {
+        ("supply_zone", "demand_zone")
+    };
+    let band = (entry.abs() * 0.0005).max(entry.abs() * 0.0001).max(1e-8);
+    let zones = [
+        (opposite, stop, "platform-algo STOPLOSS"),
+        (aligned, entry, "platform-algo ENTRY"),
+        ("take_profit_zone", tp, "platform-algo TAKE PROFIT"),
+    ];
+    for (kind, price, label) in zones {
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
+        let (lo, hi) = (price - band, price + band);
+        let drawing = ai_agent::user_drawings::NewAgentDrawing {
+            kind: kind.into(),
+            label: Some(label.into()),
+            points: vec![
+                ai_agent::user_drawings::AgentPoint::at(now_ms, lo),
+                ai_agent::user_drawings::AgentPoint::at(future, hi),
+            ],
+            provenance: Some(ai_agent::user_drawings::DrawingProvenance {
+                confidence: confidence.map(|c| c.clamp(0.0, 1.0)),
+                reason: Some("platform-algo bot setup".into()),
+            }),
+        };
+        if let Err(error) = writer.create(&user_id.to_string(), symbol, &drawing).await {
+            tracing::warn!(%error, %symbol, "could not draw platform algo setup zone");
+        }
+    }
 }
