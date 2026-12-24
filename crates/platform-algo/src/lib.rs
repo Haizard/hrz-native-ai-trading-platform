@@ -1,0 +1,33 @@
+//! Platform-owned algorithmic trading bot contracts and orchestration.
+//!
+//! This crate is isolated from user-owned bots (`db::bots` / bot_routes).
+//! It defines the master/slave analysis contracts used by the platform algo bot.
+//! Phase 1 provides contracts/config only (no scheduler, no execution).
+
+#![deny(missing_docs)]
+
+pub mod adapters;
+pub mod config;
+pub mod executor;
+pub mod fusion;
+pub mod master;
+pub mod portfolio;
+pub mod runner;
+pub mod service;
+pub mod slave;
+
+pub use config::{
+    BotMode, BotStatus, PlatformBotConfig, RiskLimits, SlaveKind, SlaveSpec, SymbolUniverse,
+};
+pub use executor::{
+    execute_paper_decision, ExecutionOutcome, ExecutionStatus, OrderAction, OrderIntent, OrderSide,
+    PaperExecutionConfig, PriceBar, DEFAULT_PAPER_CAPITAL,
+};
+pub use fusion::{fuse_reports, FusionPolicy};
+pub use master::{MasterDecision, TradeDecision};
+pub use portfolio::{
+    utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionSide,
+};
+pub use runner::{run_slaves, Slave, SlaveContext};
+pub use service::analyze_symbol;
+pub use slave::{FrameFinding, SlaveDirection, SlaveReport};

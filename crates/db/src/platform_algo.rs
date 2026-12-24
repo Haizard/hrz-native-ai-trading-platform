@@ -1,0 +1,828 @@
+//! Storage for the platform-owned algo bot (master + slave reports).
+
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::DbError;
+use crate::repositories::{dt_to_ns, ns_to_dt};
+
+/// Stored platform bot config row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformAlgoBotRow {
+    /// Bot id.
+    pub id: Uuid,
+    /// Name.
+    pub name: String,
+    /// Mode: paper/live.
+    pub mode: String,
+    /// Venue.
+    pub venue: String,
+    /// Status: active/paused/killed.
+    pub status: String,
+    /// Symbol universe JSON.
+    pub symbol_universe: serde_json::Value,
+    /// Ladder JSON.
+    pub ladder: serde_json::Value,
+    /// Cadence seconds.
+    pub cadence_sec: i32,
+    /// Capital.
+    pub capital: f64,
+    /// Max daily loss percent.
+    pub max_daily_loss_pct: f64,
+    /// Max position percent.
+    pub max_position_pct: f64,
+    /// Max open positions.
+    pub max_open_positions: i32,
+    /// Symbol cooldown seconds.
+    pub symbol_cooldown_sec: i32,
+    /// Kill switch.
+    pub kill_switch: bool,
+    /// Broker account ref.
+    pub broker_account_ref: Option<String>,
+    /// Slave config JSON.
+    pub slaves: serde_json::Value,
+    /// Created at ns.
+    pub created_at: i64,
+    /// Updated at ns.
+    pub updated_at: i64,
+}
+
+/// New platform bot config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPlatformAlgoBot {
+    /// Name.
+    pub name: String,
+    /// Mode.
+    pub mode: String,
+    /// Venue.
+    pub venue: String,
+    /// Status.
+    pub status: String,
+    /// Symbol universe JSON.
+    pub symbol_universe: serde_json::Value,
+    /// Ladder JSON.
+    pub ladder: serde_json::Value,
+    /// Cadence seconds.
+    pub cadence_sec: i32,
+    /// Capital.
+    pub capital: f64,
+    /// Max daily loss percent.
+    pub max_daily_loss_pct: f64,
+    /// Max position percent.
+    pub max_position_pct: f64,
+    /// Max open positions.
+    pub max_open_positions: i32,
+    /// Symbol cooldown seconds.
+    pub symbol_cooldown_sec: i32,
+    /// Kill switch.
+    pub kill_switch: bool,
+    /// Broker account ref.
+    pub broker_account_ref: Option<String>,
+    /// Slave config JSON.
+    pub slaves: serde_json::Value,
+}
+
+fn bot_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformAlgoBotRow, DbError> {
+    Ok(PlatformAlgoBotRow {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        mode: row.try_get("mode")?,
+        venue: row.try_get("venue")?,
+        status: row.try_get("status")?,
+        symbol_universe: row.try_get("symbol_universe")?,
+        ladder: row.try_get("ladder")?,
+        cadence_sec: row.try_get("cadence_sec")?,
+        capital: row.try_get("capital")?,
+        max_daily_loss_pct: row.try_get("max_daily_loss_pct")?,
+        max_position_pct: row.try_get("max_position_pct")?,
+        max_open_positions: row.try_get("max_open_positions")?,
+        symbol_cooldown_sec: row.try_get("symbol_cooldown_sec")?,
+        kill_switch: row.try_get("kill_switch")?,
+        broker_account_ref: row.try_get("broker_account_ref")?,
+        slaves: row.try_get("slaves")?,
+        created_at: dt_to_ns(row.try_get("created_at")?),
+        updated_at: dt_to_ns(row.try_get("updated_at")?),
+    })
+}
+
+/// Create a platform algo bot config.
+pub async fn create_bot(pool: &PgPool, new: &NewPlatformAlgoBot) -> Result<PlatformAlgoBotRow, DbError> {
+    let row = sqlx::query(
+        "INSERT INTO platform_algo_bots \
+         (name, mode, venue, status, symbol_universe, ladder, cadence_sec, capital, \
+          max_daily_loss_pct, max_position_pct, max_open_positions, symbol_cooldown_sec, \
+          kill_switch, broker_account_ref, slaves) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+         RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                   max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+    )
+    .bind(&new.name)
+    .bind(&new.mode)
+    .bind(&new.venue)
+    .bind(&new.status)
+    .bind(&new.symbol_universe)
+    .bind(&new.ladder)
+    .bind(new.cadence_sec)
+    .bind(new.capital)
+    .bind(new.max_daily_loss_pct)
+    .bind(new.max_position_pct)
+    .bind(new.max_open_positions)
+    .bind(new.symbol_cooldown_sec)
+    .bind(new.kill_switch)
+    .bind(&new.broker_account_ref)
+    .bind(&new.slaves)
+    .fetch_one(pool)
+    .await?;
+    bot_from_row(&row)
+}
+
+/// Get a platform algo bot by id.
+pub async fn get_bot(pool: &PgPool, id: Uuid) -> Result<Option<PlatformAlgoBotRow>, DbError> {
+    let row = sqlx::query(
+        "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+         FROM platform_algo_bots WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(bot_from_row).transpose()
+}
+
+/// List platform algo bots.
+pub async fn list_bots(pool: &PgPool, limit: i64) -> Result<Vec<PlatformAlgoBotRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+         FROM platform_algo_bots ORDER BY created_at DESC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(bot_from_row).collect()
+}
+
+/// Stored run row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformAlgoRunRow {
+    /// Run id.
+    pub id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Started at ns.
+    pub started_at: i64,
+    /// Finished at ns.
+    pub finished_at: Option<i64>,
+    /// Status.
+    pub status: String,
+    /// Symbols scanned.
+    pub symbols_scanned: i32,
+    /// Decisions count.
+    pub decisions_count: i32,
+    /// Error.
+    pub error: Option<String>,
+}
+
+fn run_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformAlgoRunRow, DbError> {
+    Ok(PlatformAlgoRunRow {
+        id: row.try_get("id")?,
+        bot_id: row.try_get("bot_id")?,
+        started_at: dt_to_ns(row.try_get("started_at")?),
+        finished_at: row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at")?
+            .map(dt_to_ns),
+        status: row.try_get("status")?,
+        symbols_scanned: row.try_get("symbols_scanned")?,
+        decisions_count: row.try_get("decisions_count")?,
+        error: row.try_get("error")?,
+    })
+}
+
+/// Create a run row.
+pub async fn create_run(pool: &PgPool, bot_id: Uuid, started_at_ns: i64) -> Result<PlatformAlgoRunRow, DbError> {
+    let row = sqlx::query(
+        "INSERT INTO platform_algo_runs (bot_id, started_at, status) VALUES ($1,$2,'running') \
+         RETURNING id,bot_id,started_at,finished_at,status,symbols_scanned,decisions_count,error",
+    )
+    .bind(bot_id)
+    .bind(ns_to_dt(started_at_ns))
+    .fetch_one(pool)
+    .await?;
+    run_from_row(&row)
+}
+
+/// Finish a run row.
+pub async fn finish_run(
+    pool: &PgPool,
+    run_id: Uuid,
+    finished_at_ns: i64,
+    status: &str,
+    symbols_scanned: i32,
+    decisions_count: i32,
+    error: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE platform_algo_runs SET finished_at=$2,status=$3,symbols_scanned=$4,decisions_count=$5,error=$6 WHERE id=$1",
+    )
+    .bind(run_id)
+    .bind(ns_to_dt(finished_at_ns))
+    .bind(status)
+    .bind(symbols_scanned)
+    .bind(decisions_count)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// New slave report row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPlatformSlaveReport {
+    /// Run id.
+    pub run_id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// Slave id.
+    pub slave_id: String,
+    /// Observation timestamp ns.
+    pub as_of_ns: i64,
+    /// Ladder JSON.
+    pub ladder: serde_json::Value,
+    /// Direction.
+    pub direction: String,
+    /// Strength.
+    pub strength: f64,
+    /// Confidence.
+    pub confidence: f64,
+    /// Vote eligible.
+    pub vote_eligible: bool,
+    /// Veto.
+    pub veto: bool,
+    /// Data quality JSON.
+    pub data_quality: serde_json::Value,
+    /// Full report JSON.
+    pub report: serde_json::Value,
+}
+
+/// Insert a slave report.
+pub async fn insert_slave_report(pool: &PgPool, new: &NewPlatformSlaveReport) -> Result<Uuid, DbError> {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform_slave_reports \
+         (run_id,bot_id,symbol,slave_id,as_of_ns,ladder,direction,strength,confidence,vote_eligible,veto,data_quality,report) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id",
+    )
+    .bind(new.run_id)
+    .bind(new.bot_id)
+    .bind(&new.symbol)
+    .bind(&new.slave_id)
+    .bind(new.as_of_ns)
+    .bind(&new.ladder)
+    .bind(&new.direction)
+    .bind(new.strength)
+    .bind(new.confidence)
+    .bind(new.vote_eligible)
+    .bind(new.veto)
+    .bind(&new.data_quality)
+    .bind(&new.report)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+/// New master decision row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPlatformDecision {
+    /// Run id.
+    pub run_id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// As-of ns.
+    pub as_of_ns: i64,
+    /// Decision.
+    pub decision: String,
+    /// Score.
+    pub score: f64,
+    /// Confidence.
+    pub confidence: f64,
+    /// Used sources JSON.
+    pub used_sources: serde_json::Value,
+    /// Ignored sources JSON.
+    pub ignored_sources: serde_json::Value,
+    /// Disagreements JSON.
+    pub disagreements: serde_json::Value,
+    /// Explanation JSON.
+    pub explanation: serde_json::Value,
+}
+
+/// Insert a master decision.
+pub async fn insert_decision(pool: &PgPool, new: &NewPlatformDecision) -> Result<Uuid, DbError> {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform_algo_decisions \
+         (run_id,bot_id,symbol,as_of_ns,decision,score,confidence,used_sources,ignored_sources,disagreements,explanation) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+    )
+    .bind(new.run_id)
+    .bind(new.bot_id)
+    .bind(&new.symbol)
+    .bind(new.as_of_ns)
+    .bind(&new.decision)
+    .bind(new.score)
+    .bind(new.confidence)
+    .bind(&new.used_sources)
+    .bind(&new.ignored_sources)
+    .bind(&new.disagreements)
+    .bind(&new.explanation)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+/// List recent runs for a bot.
+pub async fn list_runs(pool: &PgPool, bot_id: Uuid, limit: i64) -> Result<Vec<PlatformAlgoRunRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,bot_id,started_at,finished_at,status,symbols_scanned,decisions_count,error \
+         FROM platform_algo_runs WHERE bot_id=$1 ORDER BY started_at DESC LIMIT $2",
+    )
+    .bind(bot_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(run_from_row).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: platform-owned paper execution ledger (orders, positions, PnL).
+// ---------------------------------------------------------------------------
+
+/// Find a platform bot by name + venue (most recent first).
+pub async fn find_bot_by_name(
+    pool: &PgPool,
+    name: &str,
+    venue: &str,
+) -> Result<Option<PlatformAlgoBotRow>, DbError> {
+    let row = sqlx::query(
+        "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+         FROM platform_algo_bots WHERE name = $1 AND venue = $2 \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(name)
+    .bind(venue)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(bot_from_row).transpose()
+}
+
+/// Update a platform bot's configured capital.
+pub async fn set_bot_capital(pool: &PgPool, id: Uuid, capital: f64) -> Result<(), DbError> {
+    sqlx::query("UPDATE platform_algo_bots SET capital = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(capital)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Delete a platform bot (cascades runs/reports/decisions/orders/positions).
+pub async fn delete_bot(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
+    let result = sqlx::query("DELETE FROM platform_algo_bots WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// New platform paper order record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPlatformOrder {
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Run id.
+    pub run_id: Option<Uuid>,
+    /// Decision id.
+    pub decision_id: Option<Uuid>,
+    /// Idempotency key (unique per bot).
+    pub client_order_id: String,
+    /// Symbol.
+    pub symbol: String,
+    /// entry | exit.
+    pub action: String,
+    /// buy | sell.
+    pub side: String,
+    /// Base quantity.
+    pub quantity: f64,
+    /// Fill price.
+    pub price: f64,
+    /// Filled notional.
+    pub notional: f64,
+    /// Fee paid.
+    pub fee: f64,
+    /// filled | rejected | ...
+    pub status: String,
+    /// Reason / trigger.
+    pub reason: Option<String>,
+    /// Extra structured metadata.
+    pub metadata: serde_json::Value,
+    /// Fill timestamp ns (None for non-filled intents).
+    pub filled_at_ns: Option<i64>,
+}
+
+/// Insert an order idempotently. Returns `None` when the client order id
+/// already exists for this bot.
+pub async fn insert_order(
+    pool: &PgPool,
+    new: &NewPlatformOrder,
+) -> Result<Option<Uuid>, DbError> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO platform_algo_orders \
+         (bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,notional,fee,status,reason,metadata,filled_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+         ON CONFLICT (bot_id, client_order_id) DO NOTHING \
+         RETURNING id",
+    )
+    .bind(new.bot_id)
+    .bind(new.run_id)
+    .bind(new.decision_id)
+    .bind(&new.client_order_id)
+    .bind(&new.symbol)
+    .bind(&new.action)
+    .bind(&new.side)
+    .bind(new.quantity)
+    .bind(new.price)
+    .bind(new.notional)
+    .bind(new.fee)
+    .bind(&new.status)
+    .bind(&new.reason)
+    .bind(&new.metadata)
+    .bind(new.filled_at_ns.map(ns_to_dt))
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+/// New platform position record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPlatformPosition {
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// long | short.
+    pub side: String,
+    /// Base quantity.
+    pub quantity: f64,
+    /// Entry fill price.
+    pub entry_price: f64,
+    /// Stop loss.
+    pub stop_loss: Option<f64>,
+    /// Take profit.
+    pub take_profit: Option<f64>,
+    /// Entry fee.
+    pub entry_fee: f64,
+    /// Opening decision id.
+    pub opened_decision_id: Option<Uuid>,
+    /// Opening order id.
+    pub open_order_id: Option<Uuid>,
+    /// Open timestamp ns.
+    pub opened_at_ns: i64,
+    /// Extra metadata.
+    pub metadata: serde_json::Value,
+}
+
+/// Insert an open position. Returns `None` if an open position already exists
+/// for this bot/symbol (unique partial index).
+pub async fn insert_position(
+    pool: &PgPool,
+    new: &NewPlatformPosition,
+) -> Result<Option<Uuid>, DbError> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO platform_algo_positions \
+         (bot_id,symbol,side,status,quantity,entry_price,stop_loss,take_profit,entry_fee,\
+          opened_decision_id,open_order_id,opened_at,metadata) \
+         VALUES ($1,$2,$3,'open',$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+         ON CONFLICT DO NOTHING \
+         RETURNING id",
+    )
+    .bind(new.bot_id)
+    .bind(&new.symbol)
+    .bind(&new.side)
+    .bind(new.quantity)
+    .bind(new.entry_price)
+    .bind(new.stop_loss)
+    .bind(new.take_profit)
+    .bind(new.entry_fee)
+    .bind(new.opened_decision_id)
+    .bind(new.open_order_id)
+    .bind(ns_to_dt(new.opened_at_ns))
+    .bind(&new.metadata)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Stored platform position row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformPositionRow {
+    /// Position id.
+    pub id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// long | short.
+    pub side: String,
+    /// open | closed.
+    pub status: String,
+    /// Quantity.
+    pub quantity: f64,
+    /// Entry price.
+    pub entry_price: f64,
+    /// Stop loss.
+    pub stop_loss: Option<f64>,
+    /// Take profit.
+    pub take_profit: Option<f64>,
+    /// Entry fee.
+    pub entry_fee: f64,
+    /// Exit price.
+    pub exit_price: Option<f64>,
+    /// Exit fee.
+    pub exit_fee: f64,
+    /// Realized PnL.
+    pub realized_pnl: Option<f64>,
+    /// Exit reason.
+    pub exit_reason: Option<String>,
+    /// Opening decision id.
+    pub opened_decision_id: Option<Uuid>,
+    /// Opening order id.
+    pub open_order_id: Option<Uuid>,
+    /// Closing order id.
+    pub close_order_id: Option<Uuid>,
+    /// Opened at ns.
+    pub opened_at: i64,
+    /// Closed at ns.
+    pub closed_at: Option<i64>,
+    /// Metadata.
+    pub metadata: serde_json::Value,
+}
+
+fn position_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformPositionRow, DbError> {
+    Ok(PlatformPositionRow {
+        id: row.try_get("id")?,
+        bot_id: row.try_get("bot_id")?,
+        symbol: row.try_get("symbol")?,
+        side: row.try_get("side")?,
+        status: row.try_get("status")?,
+        quantity: row.try_get("quantity")?,
+        entry_price: row.try_get("entry_price")?,
+        stop_loss: row.try_get("stop_loss")?,
+        take_profit: row.try_get("take_profit")?,
+        entry_fee: row.try_get("entry_fee")?,
+        exit_price: row.try_get("exit_price")?,
+        exit_fee: row.try_get("exit_fee")?,
+        realized_pnl: row.try_get("realized_pnl")?,
+        exit_reason: row.try_get("exit_reason")?,
+        opened_decision_id: row.try_get("opened_decision_id")?,
+        open_order_id: row.try_get("open_order_id")?,
+        close_order_id: row.try_get("close_order_id")?,
+        opened_at: dt_to_ns(row.try_get("opened_at")?),
+        closed_at: row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("closed_at")?
+            .map(dt_to_ns),
+        metadata: row.try_get("metadata")?,
+    })
+}
+
+const POSITION_COLUMNS: &str = "id,bot_id,symbol,side,status,quantity,entry_price,stop_loss,\
+    take_profit,entry_fee,exit_price,exit_fee,realized_pnl,exit_reason,opened_decision_id,\
+    open_order_id,close_order_id,opened_at,closed_at,metadata";
+
+/// List open positions for a bot.
+pub async fn list_open_positions(
+    pool: &PgPool,
+    bot_id: Uuid,
+) -> Result<Vec<PlatformPositionRow>, DbError> {
+    let sql = format!(
+        "SELECT {POSITION_COLUMNS} FROM platform_algo_positions \
+         WHERE bot_id = $1 AND status = 'open' ORDER BY opened_at ASC"
+    );
+    let rows = sqlx::query(&sql).bind(bot_id).fetch_all(pool).await?;
+    rows.iter().map(position_from_row).collect()
+}
+
+/// Get the open position for one symbol, if any.
+pub async fn get_open_position(
+    pool: &PgPool,
+    bot_id: Uuid,
+    symbol: &str,
+) -> Result<Option<PlatformPositionRow>, DbError> {
+    let sql = format!(
+        "SELECT {POSITION_COLUMNS} FROM platform_algo_positions \
+         WHERE bot_id = $1 AND symbol = $2 AND status = 'open' LIMIT 1"
+    );
+    let row = sqlx::query(&sql)
+        .bind(bot_id)
+        .bind(symbol)
+        .fetch_optional(pool)
+        .await?;
+    row.as_ref().map(position_from_row).transpose()
+}
+
+/// List positions for a bot (most recent first).
+pub async fn list_positions(
+    pool: &PgPool,
+    bot_id: Uuid,
+    limit: i64,
+) -> Result<Vec<PlatformPositionRow>, DbError> {
+    let sql = format!(
+        "SELECT {POSITION_COLUMNS} FROM platform_algo_positions \
+         WHERE bot_id = $1 ORDER BY opened_at DESC LIMIT $2"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(bot_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(position_from_row).collect()
+}
+
+/// Close an open position with exit details. Returns false if no open row.
+#[allow(clippy::too_many_arguments)]
+pub async fn close_position(
+    pool: &PgPool,
+    position_id: Uuid,
+    exit_price: f64,
+    exit_fee: f64,
+    realized_pnl: f64,
+    exit_reason: &str,
+    close_order_id: Option<Uuid>,
+    closed_at_ns: i64,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(
+        "UPDATE platform_algo_positions \
+         SET status='closed', exit_price=$2, exit_fee=$3, realized_pnl=$4, exit_reason=$5, \
+             close_order_id=$6, closed_at=$7, updated_at=now() \
+         WHERE id=$1 AND status='open'",
+    )
+    .bind(position_id)
+    .bind(exit_price)
+    .bind(exit_fee)
+    .bind(realized_pnl)
+    .bind(exit_reason)
+    .bind(close_order_id)
+    .bind(ns_to_dt(closed_at_ns))
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Total realized PnL across closed positions.
+pub async fn realized_pnl_total(pool: &PgPool, bot_id: Uuid) -> Result<f64, DbError> {
+    let value: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(realized_pnl), 0.0)::double precision \
+         FROM platform_algo_positions WHERE bot_id=$1 AND status='closed'",
+    )
+    .bind(bot_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(value)
+}
+
+/// Realized PnL on closed positions closed at/after `since_ns`.
+pub async fn realized_pnl_since(
+    pool: &PgPool,
+    bot_id: Uuid,
+    since_ns: i64,
+) -> Result<f64, DbError> {
+    let value: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(realized_pnl), 0.0)::double precision \
+         FROM platform_algo_positions WHERE bot_id=$1 AND status='closed' AND closed_at >= $2",
+    )
+    .bind(bot_id)
+    .bind(ns_to_dt(since_ns))
+    .fetch_one(pool)
+    .await?;
+    Ok(value)
+}
+
+/// Latest filled order timestamp for a symbol (cooldown accounting).
+pub async fn last_filled_order_ns(
+    pool: &PgPool,
+    bot_id: Uuid,
+    symbol: &str,
+) -> Result<Option<i64>, DbError> {
+    let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT MAX(COALESCE(filled_at, created_at)) FROM platform_algo_orders \
+         WHERE bot_id=$1 AND symbol=$2 AND status='filled'",
+    )
+    .bind(bot_id)
+    .bind(symbol)
+    .fetch_one(pool)
+    .await?;
+    Ok(ts.map(dt_to_ns))
+}
+
+/// Recent idempotency keys for a bot (replay protection).
+pub async fn recent_order_client_ids(
+    pool: &PgPool,
+    bot_id: Uuid,
+    limit: i64,
+) -> Result<Vec<String>, DbError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT client_order_id FROM platform_algo_orders \
+         WHERE bot_id=$1 ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(bot_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Stored platform order row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformOrderRow {
+    /// Order id.
+    pub id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Run id.
+    pub run_id: Option<Uuid>,
+    /// Decision id.
+    pub decision_id: Option<Uuid>,
+    /// Idempotency key.
+    pub client_order_id: String,
+    /// Symbol.
+    pub symbol: String,
+    /// entry | exit.
+    pub action: String,
+    /// buy | sell.
+    pub side: String,
+    /// Quantity.
+    pub quantity: f64,
+    /// Price.
+    pub price: f64,
+    /// Notional.
+    pub notional: f64,
+    /// Fee.
+    pub fee: f64,
+    /// Status.
+    pub status: String,
+    /// Reason.
+    pub reason: Option<String>,
+    /// Metadata.
+    pub metadata: serde_json::Value,
+    /// Created at ns.
+    pub created_at: i64,
+    /// Filled at ns.
+    pub filled_at: Option<i64>,
+}
+
+fn order_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformOrderRow, DbError> {
+    Ok(PlatformOrderRow {
+        id: row.try_get("id")?,
+        bot_id: row.try_get("bot_id")?,
+        run_id: row.try_get("run_id")?,
+        decision_id: row.try_get("decision_id")?,
+        client_order_id: row.try_get("client_order_id")?,
+        symbol: row.try_get("symbol")?,
+        action: row.try_get("action")?,
+        side: row.try_get("side")?,
+        quantity: row.try_get("quantity")?,
+        price: row.try_get("price")?,
+        notional: row.try_get("notional")?,
+        fee: row.try_get("fee")?,
+        status: row.try_get("status")?,
+        reason: row.try_get("reason")?,
+        metadata: row.try_get("metadata")?,
+        created_at: dt_to_ns(row.try_get("created_at")?),
+        filled_at: row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("filled_at")?
+            .map(dt_to_ns),
+    })
+}
+
+/// List recent orders for a bot (newest first).
+pub async fn list_orders(
+    pool: &PgPool,
+    bot_id: Uuid,
+    limit: i64,
+) -> Result<Vec<PlatformOrderRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,\
+                notional,fee,status,reason,metadata,created_at,filled_at \
+         FROM platform_algo_orders WHERE bot_id=$1 ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(bot_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(order_from_row).collect()
+}

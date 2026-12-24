@@ -41,6 +41,7 @@ pub mod models;
 pub mod opportunity_memory;
 pub mod paper;
 pub mod pattern_library;
+pub mod platform_algo;
 pub mod provider_configs;
 pub mod pump;
 pub mod repositories;
@@ -55,6 +56,26 @@ pub mod workspace_state;
 pub use markov_evidence::{
     get_evidence, insert_evidence, list_evidence, list_unsettled, settle, settle_with_market,
     MarkovEvidenceRow, NewMarkovEvidence, Settlement,
+};
+
+pub use platform_algo::{
+    close_position as close_platform_position, create_bot as create_platform_algo_bot,
+    create_run as create_platform_algo_run, delete_bot as delete_platform_algo_bot,
+    find_bot_by_name as find_platform_algo_bot_by_name,
+    finish_run as finish_platform_algo_run, get_bot as get_platform_algo_bot,
+    get_open_position as get_platform_open_position,
+    insert_decision as insert_platform_algo_decision, insert_order as insert_platform_order,
+    insert_position as insert_platform_position,
+    insert_slave_report as insert_platform_slave_report,
+    last_filled_order_ns as last_platform_order_ns, list_bots as list_platform_algo_bots,
+    list_open_positions as list_platform_open_positions, list_orders as list_platform_orders,
+    list_positions as list_platform_positions, list_runs as list_platform_algo_runs,
+    realized_pnl_since as platform_realized_pnl_since,
+    realized_pnl_total as platform_realized_pnl_total,
+    recent_order_client_ids as recent_platform_order_client_ids,
+    set_bot_capital as set_platform_bot_capital, NewPlatformAlgoBot, NewPlatformDecision,
+    NewPlatformOrder, NewPlatformPosition, NewPlatformSlaveReport, PlatformAlgoBotRow,
+    PlatformAlgoRunRow, PlatformOrderRow, PlatformPositionRow,
 };
 
 pub use auto_setups::{

@@ -37,6 +37,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 analytics-core   = { path = "crates/analytics-core" }
 auto-thesis      = { path = "crates/auto-thesis" }
+platform-algo    = { path = "crates/platform-algo" }
 capabilities     = { path = "crates/capabilities" }
 market-data      = { path = "crates/market-data" }
 hierarchical-intelligence = { path = "crates/hierarchical-intelligence" }

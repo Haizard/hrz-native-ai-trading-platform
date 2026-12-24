@@ -26,6 +26,7 @@ trading-engine = { workspace = true }
 pine-lite = { workspace = true }
 # The supervisor opens a market feed for the symbols its bots need.
 market-data = { workspace = true }
+platform-algo = { workspace = true }
 strategy-runtime = { workspace = true }
 sandbox = { workspace = true }
 # The drawing layer's vocabulary: `DrawingKind` and `Anchor` are the shape the

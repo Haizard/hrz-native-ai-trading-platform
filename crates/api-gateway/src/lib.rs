@@ -81,6 +81,7 @@ pub mod metrics;
 pub mod multiscale_routes;
 pub mod orderflow_routes;
 pub mod parameter_sweep;
+pub mod platform_algo_routes;
 pub mod pine_cheatsheet;
 pub mod pine_codegen;
 pub mod pine_preview_runner;
@@ -406,6 +407,8 @@ pub fn router(state: AppState) -> Router {
         .route("/scan", get(scan_routes::scan))
         .route("/kronos/forecast", get(kronos_routes::forecast))
         .route("/scan/multiscale", get(multiscale_routes::scan_multiscale))
+        .route("/platform/algo/analyze", get(platform_algo_routes::analyze))
+        .route("/platform/algo/run-once", post(platform_algo_routes::run_once))
         .route(
             "/auto-setups",
             get(auto_thesis::list_auto_setups).post(auto_thesis::refresh_auto_setups),

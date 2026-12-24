@@ -46,6 +46,7 @@ pub mod econ;
 pub mod error;
 #[cfg(feature = "net")]
 pub mod exchanges;
+#[cfg(feature = "net")]
 pub mod external_candles;
 #[cfg(feature = "net")]
 pub mod external_streams;

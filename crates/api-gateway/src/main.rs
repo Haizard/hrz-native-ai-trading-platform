@@ -315,6 +315,7 @@ async fn main() -> anyhow::Result<()> {
         // slow tick never holds the market loops.
         api_gateway::watcher::spawn(state.clone());
         api_gateway::auto_thesis::spawn(state.clone());
+        api_gateway::platform_algo_routes::spawn(state.clone());
 
         // Retention: the market tables have no other bound. `xtask collect`
         // and the backfills write candles, trades and book snapshots; without
