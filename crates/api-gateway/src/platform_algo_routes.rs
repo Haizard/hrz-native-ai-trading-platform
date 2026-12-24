@@ -15,8 +15,17 @@ use crate::AppState;
 use platform_algo::{
     analyze_symbol, execute_paper_decision, utc_day_start_ns, BotStatus, ExecutionOutcome,
     OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio, PositionSide, PriceBar,
-    DEFAULT_PAPER_CAPITAL,
+    TradeDecision, DEFAULT_PAPER_CAPITAL,
 };
+
+fn decision_db_str(decision: TradeDecision) -> &'static str {
+    match decision {
+        TradeDecision::Buy => "BUY",
+        TradeDecision::Sell => "SELL",
+        TradeDecision::Wait => "WAIT",
+        TradeDecision::NoTrade => "NO_TRADE",
+    }
+}
 
 const PLATFORM_BOT_NAME: &str = "platform-master";
 
@@ -472,7 +481,7 @@ pub async fn run_once(
                     (db.as_ref(), bot_id, run_id)
                 {
                     for r in &decision.slave_reports {
-                        let _ = db::platform_algo::insert_slave_report(
+                        if let Err(e) = db::platform_algo::insert_slave_report(
                             db.pool(),
                             &db::platform_algo::NewPlatformSlaveReport {
                                 run_id,
@@ -482,7 +491,13 @@ pub async fn run_once(
                                 as_of_ns: r.as_of_ns,
                                 ladder: serde_json::to_value(&r.ladder)
                                     .unwrap_or(serde_json::json!([])),
-                                direction: format!("{:?}", r.direction).to_lowercase(),
+                                direction: match r.direction {
+                                    platform_algo::SlaveDirection::Bullish => "bullish",
+                                    platform_algo::SlaveDirection::Bearish => "bearish",
+                                    platform_algo::SlaveDirection::Neutral => "neutral",
+                                    platform_algo::SlaveDirection::Unknown => "unknown",
+                                }
+                                .to_string(),
                                 strength: r.strength,
                                 confidence: r.confidence,
                                 vote_eligible: r.vote_eligible,
@@ -492,7 +507,15 @@ pub async fn run_once(
                                     .unwrap_or(serde_json::json!({})),
                             },
                         )
-                        .await;
+                        .await
+                        {
+                            errors.push(serde_json::json!({
+                                "symbol": symbol,
+                                "stage": "slave_report_persist",
+                                "slave_id": r.slave_id,
+                                "error": format!("{e}")
+                            }));
+                        }
                     }
                     match db::platform_algo::insert_decision(
                         db.pool(),
@@ -501,7 +524,7 @@ pub async fn run_once(
                             bot_id,
                             symbol: symbol.clone(),
                             as_of_ns: decision.as_of_ns,
-                            decision: format!("{:?}", decision.decision).to_uppercase(),
+                            decision: decision_db_str(decision.decision).to_string(),
                             score: decision.score,
                             confidence: decision.confidence,
                             used_sources: serde_json::to_value(&decision.used_sources)
