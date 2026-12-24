@@ -1,4 +1,4 @@
-﻿-- 0030_platform_algo_live_ledger.sql
+-- 0030_platform_algo_live_ledger.sql
 -- Full live ledger/audit support: fills/trades, account snapshots, operator actions.
 
 CREATE TABLE IF NOT EXISTS platform_algo_fills (
