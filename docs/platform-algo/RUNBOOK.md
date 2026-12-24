@@ -1,0 +1,147 @@
+# Platform Algo Bot Runbook
+
+Scope: platform-owned paper algo bot (`platform-master`) exposed via `/platform/algo/*`.
+
+## Preconditions
+
+- DB migrations applied (`0027_platform_algo_bot.sql`, `0028_platform_algo_orders.sql`).
+- Platform admin configured (fail-closed):
+  - `PLATFORM_ALGO_ADMIN_TOKEN=<secret>` for script/operator bearer auth, and/or
+  - `PLATFORM_ALGO_ADMIN_EMAILS=ops@example.com,...` for session-JWT operator accounts.
+- Scheduler (optional): `PLATFORM_ALGO_ENABLED=true`.
+- Optional tuning:
+  - `PLATFORM_ALGO_VENUE=binance`
+  - `PLATFORM_ALGO_SYMBOLS=BTCUSDT,ETHUSDT,SOLUSDT` (bootstrap fallback only)
+  - `PLATFORM_ALGO_LADDER=4h,1h,15m,5m`
+  - `PLATFORM_ALGO_CADENCE_SEC=300`
+  - `PLATFORM_ALGO_MAX_SYMBOLS=50`
+  - `PLATFORM_ALGO_PAPER_CAPITAL=10000`
+  - `PLATFORM_ALGO_FEE_BPS=5`
+  - `PLATFORM_ALGO_SLIPPAGE_BPS=2`
+
+All `/platform/algo/*` routes require `Authorization: Bearer <PLATFORM_ALGO_ADMIN_TOKEN>` (or an allowlisted session JWT). Missing/invalid credentials return 401/403; missing server config returns 503.
+
+## Normal operations
+
+Check status/health:
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  https://<host>/platform/algo/status
+```
+
+Dashboard summary (latest run, decision reasons, slave health, positions, PnL):
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  "https://<host>/platform/algo/summary?venue=binance&limit=50"
+```
+
+Manual one-shot run (persisted paper cycle):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"symbols":["BTCUSDT","ETHUSDT"],"ladder":"4h,1h,15m,5m","lookback":200,"persist":true}' \
+  https://<host>/platform/algo/run-once
+```
+
+Inspect decisions/orders/positions:
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platform/algo/decisions?venue=binance&limit=100"
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platform/algo/orders?venue=binance&limit=100"
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platform/algo/positions?venue=binance&limit=100"
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platform/algo/slaves/health?venue=binance"
+```
+
+## Pause / kill / recover
+
+Pause (stops new entries; exits/risk management still run on future bars):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance","reason":"operator pause"}' \
+  https://<host>/platform/algo/pause
+```
+
+Kill switch (hard stop; blocks new entries and marks bot killed):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance","enabled":true,"reason":"incident"}' \
+  https://<host>/platform/algo/kill-switch
+```
+
+Resume (clears kill switch and sets bot active):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance","reason":"incident resolved"}' \
+  https://<host>/platform/algo/resume
+```
+
+## Why did it not trade?
+
+Check in this order:
+
+1. `GET /platform/algo/summary` — `reason_breakdown` shows dominant `WAIT`/`NO_TRADE` causes.
+2. `GET /platform/algo/decisions` — per-symbol `explanation`, `disagreements`, `used_sources`, `ignored_sources`.
+3. `GET /platform/algo/slaves/health` — unavailable/veto-heavy slaves.
+4. `GET /platform/algo/status` — `kill_switch`, bot `status`, `run_active`.
+5. Metrics (`/metrics`): `platform_algo_decisions_by_reason_total`, `platform_algo_slave_failures_total`, `platform_algo_order_rejects_total`, `platform_algo_execution_failures_total`, `platform_algo_last_run_timestamp_seconds`.
+
+Common reason codes:
+- `kill_switch` — bot kill switch engaged.
+- `veto` — hard veto (e.g. orderflow VPIN toxicity).
+- `quorum` / `category_quorum` — not enough independent evidence.
+- `htf_ltf_conflict` — higher/lower timeframe disagreement.
+- `missing_ltf_trigger` — no lower-timeframe trigger.
+- `no_data` — no usable voting reports (missing candles/ticks/slave failures).
+- `wait` — neutral/indecisive.
+- `signal` — BUY/SELL.
+
+## Replay / audit
+
+Re-fuse stored slave reports for a run+symbol under the current fusion policy:
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"run_id":"<run-uuid>","symbol":"BTCUSDT"}' \
+  https://<host>/platform/algo/replay
+```
+
+`comparison.matched=true` means the stored decision/score is reproducible from persisted slave reports. A mismatch means policy/config changed or the stored record differs; inspect `differences` and the stored decision payload.
+
+## Failure handling
+
+- **Overlapping run**: `409 RUN_IN_PROGRESS` (single-flight lock). Scheduler skips the tick.
+- **Too many symbols**: `400 TOO_MANY_SYMBOLS` (cap via `PLATFORM_ALGO_MAX_SYMBOLS`).
+- **Missing candles**: symbol is recorded as a load error; decision path fails closed (`NO_TRADE/WAIT`, no fake neutral signal).
+- **Slave panic/error/missing ticks**: slave becomes unavailable/non-voting; run continues; metric `platform_algo_slave_failures_total` increments.
+- **DB persist failure**: error recorded in run result and `platform_algo_execution_failures_total`; response reports errors; risk gates still apply in-memory for the cycle.
+- **Kill switch / daily loss / max positions / cooldown**: execution blocked with reason (`platform_algo_order_rejects_total`).
+
+## Alerts (Prometheus rule names)
+
+- `platform_algo_kill_switch` (critical, level): kill switch engaged.
+- `platform_algo_daily_loss` (critical, level): daily loss breach gauge is 1.
+- `platform_algo_slave_failure` (warning, event): slave unavailable/panicked.
+- `platform_algo_stale_run` (warning, level): no completed run within 900s (default).
+- `platform_algo_execution_failure` (critical, event): order/persistence failure.
+
+## Deploy verification
+
+```bash
+cd /opt/quantera
+git pull --ff-only origin main
+# rebuild/restart service per deployment setup
+curl -sS https://<host>/healthz
+curl -sS https://<host>/metrics | grep platform_algo | head
+```
+
+Then run a dry-run and one persisted run with admin token, confirm `summary` and `replay` respond.

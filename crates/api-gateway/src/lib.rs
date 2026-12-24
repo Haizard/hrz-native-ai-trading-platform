@@ -412,6 +412,8 @@ pub fn router(state: AppState) -> Router {
         .route("/platform/algo/analyze", get(platform_algo_routes::analyze))
         .route("/platform/algo/run-once", post(platform_algo_routes::run_once))
         .route("/platform/algo/status", get(platform_algo_routes::status))
+        .route("/platform/algo/summary", get(platform_algo_routes::summary))
+        .route("/platform/algo/replay", post(platform_algo_routes::replay))
         .route(
             "/platform/algo/config",
             get(platform_algo_routes::get_config).put(platform_algo_routes::update_config),

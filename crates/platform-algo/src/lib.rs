@@ -11,7 +11,9 @@ pub mod config;
 pub mod executor;
 pub mod fusion;
 pub mod master;
+pub mod metrics;
 pub mod portfolio;
+pub mod replay;
 pub mod runner;
 pub mod service;
 pub mod slave;
@@ -25,9 +27,10 @@ pub use executor::{
 };
 pub use fusion::{fuse_reports, CategoryQuorum, CategoryWeights, FusionPolicy};
 pub use master::{MasterDecision, TradeDecision};
-pub use portfolio::{
-    utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionSide,
+pub use portfolio::{utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionSide};
+pub use replay::{replay_stored_decision, ReplayComparison};
+pub use runner::{run_slaves, run_slaves_observed, Slave, SlaveContext};
+pub use service::{
+    analyze_symbol, analyze_symbol_with_metrics, analyze_symbol_with_policy,
 };
-pub use runner::{run_slaves, Slave, SlaveContext};
-pub use service::{analyze_symbol, analyze_symbol_with_policy};
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};

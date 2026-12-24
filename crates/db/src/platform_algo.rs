@@ -487,6 +487,114 @@ pub async fn slave_health(
         .collect()
 }
 
+/// Stored slave report row (payload for replay/audit).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlatformSlaveReportRow {
+    /// Report id.
+    pub id: Uuid,
+    /// Run id.
+    pub run_id: Uuid,
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Symbol.
+    pub symbol: String,
+    /// Slave id.
+    pub slave_id: String,
+    /// Observation timestamp ns.
+    pub as_of_ns: i64,
+    /// Direction.
+    pub direction: String,
+    /// Vote eligible.
+    pub vote_eligible: bool,
+    /// Veto.
+    pub veto: bool,
+    /// Full report JSON as persisted.
+    pub report: serde_json::Value,
+    /// Created at ns.
+    pub created_at: i64,
+}
+
+fn slave_report_row(row: &sqlx::postgres::PgRow) -> Result<PlatformSlaveReportRow, DbError> {
+    Ok(PlatformSlaveReportRow {
+        id: row.try_get("id")?,
+        run_id: row.try_get("run_id")?,
+        bot_id: row.try_get("bot_id")?,
+        symbol: row.try_get("symbol")?,
+        slave_id: row.try_get("slave_id")?,
+        as_of_ns: row.try_get("as_of_ns")?,
+        direction: row.try_get("direction")?,
+        vote_eligible: row.try_get("vote_eligible")?,
+        veto: row.try_get("veto")?,
+        report: row.try_get("report")?,
+        created_at: dt_to_ns(row.try_get("created_at")?),
+    })
+}
+
+/// List persisted slave report payloads for one run + symbol (for replay/audit).
+pub async fn list_slave_reports_for_run(
+    pool: &PgPool,
+    run_id: Uuid,
+    symbol: &str,
+) -> Result<Vec<PlatformSlaveReportRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,run_id,bot_id,symbol,slave_id,as_of_ns,direction,vote_eligible,veto,report,created_at \
+         FROM platform_slave_reports WHERE run_id=$1 AND symbol=$2 ORDER BY created_at ASC, slave_id ASC",
+    )
+    .bind(run_id)
+    .bind(symbol)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(slave_report_row).collect()
+}
+
+/// List master decisions for one run + symbol.
+pub async fn list_decisions_for_run(
+    pool: &PgPool,
+    run_id: Uuid,
+    symbol: &str,
+) -> Result<Vec<PlatformDecisionRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,run_id,bot_id,symbol,as_of_ns,decision,score,confidence,used_sources,\
+                ignored_sources,disagreements,explanation,created_at \
+         FROM platform_algo_decisions WHERE run_id=$1 AND symbol=$2 ORDER BY created_at DESC",
+    )
+    .bind(run_id)
+    .bind(symbol)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(decision_from_row).collect()
+}
+
+/// Get a run by id.
+pub async fn get_run(pool: &PgPool, run_id: Uuid) -> Result<Option<PlatformAlgoRunRow>, DbError> {
+    let row = sqlx::query(
+        "SELECT id,bot_id,started_at,finished_at,status,symbols_scanned,decisions_count,error \
+         FROM platform_algo_runs WHERE id=$1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(run_from_row).transpose()
+}
+
+/// List master decisions for one run (all symbols).
+pub async fn list_decisions_for_run_all(
+    pool: &PgPool,
+    run_id: Uuid,
+    limit: i64,
+) -> Result<Vec<PlatformDecisionRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,run_id,bot_id,symbol,as_of_ns,decision,score,confidence,used_sources,\
+                ignored_sources,disagreements,explanation,created_at \
+         FROM platform_algo_decisions WHERE run_id=$1 ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(run_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(decision_from_row).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Phase 4: platform-owned paper execution ledger (orders, positions, PnL).
 // ---------------------------------------------------------------------------

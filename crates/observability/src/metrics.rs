@@ -118,6 +118,46 @@ pub const WS_OPENS: &str = "websocket_connections_opened_total";
 /// Messages dropped because a client's socket was slow, total.
 pub const WS_DROPS: &str = "websocket_dropped_messages_total";
 
+// --- platform algo bot ---
+/// Platform algo runs, total, by final status (`ok` | `error`).
+pub const PLATFORM_ALGO_RUNS: &str = "platform_algo_runs_total";
+/// Platform algo run duration in seconds.
+pub const PLATFORM_ALGO_RUN_DURATION: &str = "platform_algo_run_duration_seconds";
+/// Symbols scanned by platform algo runs, total.
+pub const PLATFORM_ALGO_SYMBOLS_SCANNED: &str = "platform_algo_symbols_scanned_total";
+/// Per-symbol run errors, total, by pipeline stage.
+pub const PLATFORM_ALGO_RUN_ERRORS: &str = "platform_algo_run_errors_total";
+/// Slave analysis latency in seconds, by slave id.
+pub const PLATFORM_ALGO_SLAVE_DURATION: &str = "platform_algo_slave_duration_seconds";
+/// Slave reports unavailable (missing data or panic), total, by slave id.
+pub const PLATFORM_ALGO_SLAVE_FAILURES: &str = "platform_algo_slave_failures_total";
+/// Slave hard vetoes, total, by slave id.
+pub const PLATFORM_ALGO_SLAVE_VETOES: &str = "platform_algo_slave_vetoes_total";
+/// Master decisions, total, by decision (`buy` | `sell` | `wait` | `no_trade`).
+pub const PLATFORM_ALGO_DECISIONS: &str = "platform_algo_decisions_total";
+/// Master decisions, total, by decision and primary reason code.
+pub const PLATFORM_ALGO_DECISION_REASONS: &str = "platform_algo_decisions_by_reason_total";
+/// Orders emitted (simulated filled), total, by action (`entry` | `exit`).
+pub const PLATFORM_ALGO_ORDERS_FILLED: &str = "platform_algo_orders_filled_total";
+/// Order intents blocked or rejected, total, by reason code.
+pub const PLATFORM_ALGO_ORDER_REJECTS: &str = "platform_algo_order_rejects_total";
+/// Execution/persistence failures, total, by stage.
+pub const PLATFORM_ALGO_EXECUTION_FAILURES: &str = "platform_algo_execution_failures_total";
+/// Realized PnL for a platform bot (quote currency).
+pub const PLATFORM_ALGO_REALIZED_PNL: &str = "platform_algo_realized_pnl";
+/// Mark-to-market equity for a platform bot (quote currency).
+pub const PLATFORM_ALGO_EQUITY: &str = "platform_algo_equity";
+/// Drawdown from configured capital, in percent (`>= 0`).
+pub const PLATFORM_ALGO_DRAWDOWN_PCT: &str = "platform_algo_drawdown_pct";
+/// Whether a platform bot has breached its daily loss limit: 1 or 0.
+pub const PLATFORM_ALGO_DAILY_LOSS_BREACH: &str = "platform_algo_daily_loss_breach";
+/// Open positions for a platform bot.
+pub const PLATFORM_ALGO_OPEN_POSITIONS: &str = "platform_algo_open_positions";
+/// Platform bot kill switch state: 1 engaged, 0 clear.
+pub const PLATFORM_ALGO_KILL_SWITCH: &str = "platform_algo_kill_switch";
+/// Unix timestamp (seconds) of the most recent completed platform run per bot.
+pub const PLATFORM_ALGO_LAST_RUN_TIMESTAMP: &str = "platform_algo_last_run_timestamp_seconds";
+
 /// The kind of a metric, for the `# TYPE` line in the exposition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

@@ -2172,6 +2172,7 @@ dependencies = [
  "kronos-intelligence",
  "market-data",
  "markov-intelligence",
+ "observability",
  "serde",
  "serde_json",
 ]

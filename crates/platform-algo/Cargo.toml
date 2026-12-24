@@ -13,5 +13,6 @@ hierarchical-intelligence = { workspace = true }
 kronos-intelligence = { workspace = true }
 markov-intelligence = { workspace = true }
 market-data = { workspace = true }
+observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

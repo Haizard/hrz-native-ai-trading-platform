@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::metrics::{
-    Registry, HTTP_REQUESTS, KILL_SWITCH, MD_BOOK_AGE, MD_FEED_AGE, RECONCILE_MISMATCHES,
+    Registry, HTTP_REQUESTS, KILL_SWITCH, MD_BOOK_AGE, MD_FEED_AGE,
+    PLATFORM_ALGO_DAILY_LOSS_BREACH, PLATFORM_ALGO_EXECUTION_FAILURES, PLATFORM_ALGO_KILL_SWITCH,
+    PLATFORM_ALGO_LAST_RUN_TIMESTAMP, PLATFORM_ALGO_SLAVE_FAILURES, RECONCILE_MISMATCHES,
     RISK_BREACHES, WS_OPENS,
 };
 
@@ -198,6 +200,19 @@ pub enum Rule {
     RiskBreach,
     /// Our view of orders disagrees with the exchange's.
     ReconcileMismatch,
+    /// A platform algo bot's kill switch is engaged (level).
+    PlatformKillSwitch,
+    /// A platform algo bot breached its daily loss limit (level).
+    PlatformDailyLoss,
+    /// A platform algo slave became unavailable or panicked (event).
+    PlatformSlaveFailure,
+    /// No platform algo run completed within this many seconds (level).
+    PlatformStaleRun {
+        /// Maximum age of the latest completed run.
+        max_age_secs: f64,
+    },
+    /// A platform algo order was rejected or a persistence stage failed (event).
+    PlatformExecutionFailure,
 }
 
 impl Rule {
@@ -212,6 +227,11 @@ impl Rule {
             Self::KillSwitch => "kill_switch_engaged",
             Self::RiskBreach => "risk_limit_breached",
             Self::ReconcileMismatch => "reconcile_mismatch",
+            Self::PlatformKillSwitch => "platform_algo_kill_switch",
+            Self::PlatformDailyLoss => "platform_algo_daily_loss",
+            Self::PlatformSlaveFailure => "platform_algo_slave_failure",
+            Self::PlatformStaleRun { .. } => "platform_algo_stale_run",
+            Self::PlatformExecutionFailure => "platform_algo_execution_failure",
         }
     }
 
@@ -229,7 +249,11 @@ impl Rule {
     pub const fn is_event(&self) -> bool {
         matches!(
             self,
-            Self::KillSwitch | Self::RiskBreach | Self::ReconcileMismatch
+            Self::KillSwitch
+                | Self::RiskBreach
+                | Self::ReconcileMismatch
+                | Self::PlatformSlaveFailure
+                | Self::PlatformExecutionFailure
         )
     }
 
@@ -240,8 +264,15 @@ impl Rule {
             Self::StaleFeed { .. }
             | Self::StaleBook { .. }
             | Self::ErrorRate { .. }
-            | Self::SocketChurn { .. } => Severity::Warning,
-            Self::KillSwitch | Self::RiskBreach | Self::ReconcileMismatch => Severity::Critical,
+            | Self::SocketChurn { .. }
+            | Self::PlatformSlaveFailure
+            | Self::PlatformStaleRun { .. } => Severity::Warning,
+            Self::KillSwitch
+            | Self::RiskBreach
+            | Self::ReconcileMismatch
+            | Self::PlatformKillSwitch
+            | Self::PlatformDailyLoss
+            | Self::PlatformExecutionFailure => Severity::Critical,
         }
     }
 }
@@ -297,6 +328,13 @@ pub fn default_rules() -> Vec<Rule> {
         Rule::KillSwitch,
         Rule::RiskBreach,
         Rule::ReconcileMismatch,
+        Rule::PlatformKillSwitch,
+        Rule::PlatformDailyLoss,
+        Rule::PlatformSlaveFailure,
+        Rule::PlatformStaleRun {
+            max_age_secs: 900.0,
+        },
+        Rule::PlatformExecutionFailure,
     ]
 }
 
@@ -596,6 +634,64 @@ impl Alerter {
                 .map(|delta| format!("{delta} risk-limit breach(es) recorded")),
             Rule::ReconcileMismatch => counter_rose(rule, RECONCILE_MISMATCHES, samples, last)
                 .map(|delta| format!("{delta} order(s) disagree with the exchange")),
+            Rule::PlatformKillSwitch => {
+                let engaged: Vec<String> = samples
+                    .iter()
+                    .filter(|s| s.name == PLATFORM_ALGO_KILL_SWITCH && s.value > 0.5)
+                    .map(|s| s.labels.render())
+                    .collect();
+                (!engaged.is_empty()).then(|| {
+                    format!(
+                        "platform algo kill switch engaged ({}); no new entries",
+                        engaged.join(", ")
+                    )
+                })
+            }
+            Rule::PlatformDailyLoss => {
+                let breached: Vec<String> = samples
+                    .iter()
+                    .filter(|s| s.name == PLATFORM_ALGO_DAILY_LOSS_BREACH && s.value > 0.5)
+                    .map(|s| s.labels.render())
+                    .collect();
+                (!breached.is_empty()).then(|| {
+                    format!(
+                        "platform algo daily loss limit breached ({}); new entries blocked",
+                        breached.join(", ")
+                    )
+                })
+            }
+            Rule::PlatformSlaveFailure => {
+                counter_rose(rule, PLATFORM_ALGO_SLAVE_FAILURES, samples, last).map(|delta| {
+                    format!("{delta} platform algo slave report(s) unavailable/failed")
+                })
+            }
+            Rule::PlatformStaleRun { max_age_secs } => {
+                let now_secs = now as f64 / 1000.0;
+                let mut worst: Option<(f64, String)> = None;
+                for sample in samples
+                    .iter()
+                    .filter(|s| s.name == PLATFORM_ALGO_LAST_RUN_TIMESTAMP && s.value > 0.0)
+                {
+                    let age = now_secs - sample.value;
+                    if age > max_age_secs
+                        && worst
+                            .as_ref()
+                            .is_none_or(|(value, _)| age > *value)
+                    {
+                        worst = Some((age, sample.labels.render()));
+                    }
+                }
+                worst.map(|(age, labels)| {
+                    format!(
+                        "no platform algo run completed for {age:.0}s (limit {max_age_secs:.0}s) {labels}"
+                    )
+                })
+            }
+            Rule::PlatformExecutionFailure => {
+                counter_rose(rule, PLATFORM_ALGO_EXECUTION_FAILURES, samples, last).map(|delta| {
+                    format!("{delta} platform algo execution/persistence failure(s) recorded")
+                })
+            }
         }
     }
 }
@@ -1064,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_rules_are_the_seven_that_can_actually_fire() {
+    fn the_default_rules_cover_market_data_platform_and_phases() {
         let names: Vec<&str> = default_rules().iter().map(|rule| rule.name()).collect();
         assert_eq!(
             names,
@@ -1076,6 +1172,11 @@ mod tests {
                 "kill_switch_engaged",
                 "risk_limit_breached",
                 "reconcile_mismatch",
+                "platform_algo_kill_switch",
+                "platform_algo_daily_loss",
+                "platform_algo_slave_failure",
+                "platform_algo_stale_run",
+                "platform_algo_execution_failure",
             ]
         );
     }
@@ -1107,5 +1208,59 @@ mod tests {
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         assert!(queue.drain().is_empty(), "a drain empties the queue");
+    }
+
+    #[test]
+    fn platform_kill_switch_and_daily_loss_are_level_alerts() {
+        let registry = Registry::new();
+        let (mut alerter, _sink) = alerter(vec![
+            Rule::PlatformKillSwitch,
+            Rule::PlatformDailyLoss,
+            Rule::PlatformStaleRun {
+                max_age_secs: 900.0,
+            },
+        ]);
+        let labels = Labels::new(&[("bot_id", "bot-1")]);
+        registry.set_gauge(PLATFORM_ALGO_KILL_SWITCH, "ks", &labels, 1.0);
+        registry.set_gauge(PLATFORM_ALGO_DAILY_LOSS_BREACH, "dl", &labels, 1.0);
+        registry.set_gauge(PLATFORM_ALGO_LAST_RUN_TIMESTAMP, "ts", &labels, 1_000.0);
+
+        // now = 2_000_000 ms => age = 1100s > 900s.
+        let raised = alerter.evaluate_at(&registry, 2_000_000);
+        let names: Vec<&str> = raised.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"platform_algo_kill_switch"), "{names:?}");
+        assert!(names.contains(&"platform_algo_daily_loss"), "{names:?}");
+        assert!(names.contains(&"platform_algo_stale_run"), "{names:?}");
+
+        // Unchanged state stays quiet.
+        assert!(alerter.evaluate_at(&registry, 2_000_000).is_empty());
+    }
+
+    #[test]
+    fn platform_slave_and_execution_failures_fire_on_counter_increase() {
+        let registry = Registry::new();
+        let (mut alerter, _sink) = alerter(vec![
+            Rule::PlatformSlaveFailure,
+            Rule::PlatformExecutionFailure,
+        ]);
+        assert!(alerter.evaluate(&registry).is_empty());
+        registry.count(
+            PLATFORM_ALGO_SLAVE_FAILURES,
+            "fail",
+            &Labels::new(&[("slave_id", "orderflow_vpin")]),
+        );
+        registry.count(
+            PLATFORM_ALGO_EXECUTION_FAILURES,
+            "exec",
+            &Labels::new(&[("stage", "persist")]),
+        );
+        let raised = alerter.evaluate(&registry);
+        let names: Vec<&str> = raised.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"platform_algo_slave_failure"), "{names:?}");
+        assert!(
+            names.contains(&"platform_algo_execution_failure"),
+            "{names:?}"
+        );
+        assert!(alerter.evaluate(&registry).is_empty());
     }
 }

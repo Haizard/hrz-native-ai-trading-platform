@@ -20,7 +20,15 @@ impl Slave for KronosSlave {
             Ok(m) => m,
             Err(e) => return SlaveReport::unavailable(self.id(), ctx.symbol, ctx.as_of_ns, ctx.ladder.clone(), format!("kronos unavailable: {e}")),
         };
-        let cfg = ForecastConfig { lookback: 128.min(finest.candles.len()), horizon: 4, ..ForecastConfig::default() };
+        // Context-only scenario: a short lookback/horizon/context keeps the
+        // non-voting research forecast cheap enough for a 50-symbol watchlist
+        // inside the 5-minute cadence. It never contributes a vote.
+        let cfg = ForecastConfig {
+            lookback: 32.min(finest.candles.len()),
+            horizon: 2,
+            context: 64,
+            ..ForecastConfig::default()
+        };
         match model.forecast(ctx.symbol, &finest.candles, &cfg) {
             Ok(forecast) => SlaveReport {
                 slave_id: self.id().to_string(),

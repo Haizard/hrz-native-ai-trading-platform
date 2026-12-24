@@ -1,6 +1,6 @@
 ﻿# 67 - Platform Algo Bot (Master + Top-Down Slave Agents)
 
-Status: **IMPLEMENTED (PHASES 0-5), PHASE 7 IN PROGRESS, PHASE 6 PENDING** (this document is the implementation tracker)
+Status: **IMPLEMENTED (PHASES 0-5,7 CODE), PHASE 6 PENDING** (this document is the implementation tracker)
 
 ## Goal
 
@@ -127,7 +127,7 @@ Implementation note: a single concept adapter can evaluate all families, but it 
 | 4 | Platform-owned execution bridge (paper) | DONE | Sim fills/PnL ledger wired via run-once |
 | 5 | Scheduler + symbol universe + ops API | DONE | Persisted-config 5-min loop, admin authZ, ops/audit routes, single-flight + symbol cap; server deploy verify pending |
 | 6 | Live mode (gated) | NOT STARTED | Requires platform venue creds + explicit enable |
-| 7 | Hardening/observability | IN PROGRESS | Metrics, alerts, replay/audit, runbook, failure drills, perf |
+| 7 | Hardening/observability | DONE (code/tests; deploy verify pending) | Metrics, alerts, replay/audit, runbook, failure drills, perf |
 
 ## Phase 1 implementation spec (start here)
 

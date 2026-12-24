@@ -373,6 +373,43 @@ async fn platform_algo_ops_routes_controls_and_scheduler_cycle() {
     assert_eq!(cycle["symbols_scanned"], 2, "{cycle}");
     assert_eq!(cycle["errors"], json!([]), "{cycle}");
 
+    // Summary exposes latest run, decision/reason breakdown and slave health.
+    let (status, summary) = h
+        .get(
+            &format!("/platform/algo/summary?bot_id={bot_id}&limit=50"),
+            admin,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["ok"], true, "{summary}");
+    assert!(summary["latest_run"]["id"].is_string(), "{summary}");
+    assert!(summary["open_position_count"].is_number(), "{summary}");
+    assert!(summary["slaves"].is_array(), "{summary}");
+    assert!(summary["decision_breakdown"].is_object(), "{summary}");
+    assert!(summary["reason_breakdown"].is_object(), "{summary}");
+
+    // Replay re-fuses stored slave reports and must match the stored decision.
+    let replay_run_id = cycle["run_id"].as_str().expect("run id");
+    let replay_symbol = cycle["decisions"][0]["symbol"]
+        .as_str()
+        .expect("decision symbol");
+    let (status, replay) = h
+        .post(
+            "/platform/algo/replay",
+            json!({ "run_id": replay_run_id, "symbol": replay_symbol }),
+            admin,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["ok"], true, "{replay}");
+    assert_eq!(replay["comparison"]["matched"], true, "{replay}");
+    assert!(
+        replay["comparison"]["differences"]
+            .as_array()
+            .is_some_and(|d| d.is_empty()),
+        "{replay}"
+    );
+
     // Validation limits: a run larger than the configured cap is rejected.
     let (status, too_many) = h
         .post(

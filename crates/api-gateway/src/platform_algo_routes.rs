@@ -31,9 +31,13 @@ use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::AppState;
 use platform_algo::{
-    analyze_symbol, execute_paper_decision, utc_day_start_ns, BotStatus, ExecutionOutcome,
-    OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio, PositionSide, PriceBar,
-    TradeDecision, DEFAULT_PAPER_CAPITAL,
+    analyze_symbol_with_metrics, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
+    BotStatus, ExecutionOutcome, OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio,
+    PositionSide, PriceBar, TradeDecision, DEFAULT_PAPER_CAPITAL,
+};
+use platform_algo::metrics::{
+    record_execution, record_execution_failure, record_portfolio, record_run, record_run_error,
+    record_run_timestamp, reason_code,
 };
 
 /// Operator credentials for `/platform/algo/*` (fail-closed).
@@ -595,7 +599,7 @@ pub async fn analyze(
     let series = load_series(&state, &symbol, &ladder, lookback, now_ns).await?;
     let trades = load_trades(&state, &symbol, &series);
     let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
-    let decision = analyze_symbol(&cfg, &symbol, now_ns, &series, &trades);
+    let decision = analyze_symbol_with_metrics(&cfg, &symbol, now_ns, &series, &trades, Some(&state.metrics));
 
     Ok(Json(serde_json::json!({
         "symbol": symbol,
@@ -672,6 +676,7 @@ pub async fn run_once_inner(
     let exec_cfg = exec_config_from_env();
 
     let db = state.db.clone();
+    let run_started = std::time::Instant::now();
     let (bot_id, run_id, bot_cfg, bot_key, mut portfolio) = if persist {
         let Some(db) = db.as_ref() else {
             return Err(ApiError::bad_request(
@@ -785,11 +790,22 @@ pub async fn run_once_inner(
 
     let mut decisions = Vec::new();
     let mut errors = Vec::new();
+    let mut last_prices: HashMap<String, f64> = HashMap::new();
     for symbol in &symbols {
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
                 let trades = load_trades(&state, symbol, &series);
-                let decision = analyze_symbol(&bot_cfg, symbol, now_ns, &series, &trades);
+                let decision =
+                    analyze_symbol_with_metrics(&bot_cfg, symbol, now_ns, &series, &trades, Some(&state.metrics));
+                if let Some(price) = series
+                    .iter()
+                    .min_by_key(|(tf, _)| tf.nanos())
+                    .and_then(|(_, candles)| candles.last())
+                    .map(|c| c.close)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                {
+                    last_prices.insert(symbol.clone(), price);
+                }
                 let decision_id = if let (Some(db), Some(bot_id), Some(run_id)) =
                     (db.as_ref(), bot_id, run_id)
                 {
@@ -822,6 +838,8 @@ pub async fn run_once_inner(
                         )
                         .await
                         {
+                            record_run_error(&state.metrics, "slave_report_persist");
+                            record_execution_failure(&state.metrics, "slave_report_persist");
                             errors.push(serde_json::json!({
                                 "symbol": symbol,
                                 "stage": "slave_report_persist",
@@ -853,6 +871,8 @@ pub async fn run_once_inner(
                     {
                         Ok(id) => Some(id),
                         Err(e) => {
+                            record_run_error(&state.metrics, "decision_persist");
+                            record_execution_failure(&state.metrics, "decision_persist");
                             errors.push(serde_json::json!({
                                 "symbol": symbol,
                                 "stage": "decision_persist",
@@ -891,6 +911,7 @@ pub async fn run_once_inner(
                     ),
                     None => ExecutionOutcome::no_action("no finest candle for execution"),
                 };
+                record_execution(&state.metrics, &outcome);
 
                 if let (Some(db), Some(bot_id), Some(run_id)) =
                     (db.as_ref(), bot_id, run_id)
@@ -898,6 +919,8 @@ pub async fn run_once_inner(
                     if let Err(e) =
                         persist_execution(db, bot_id, run_id, decision_id, &outcome).await
                     {
+                        record_run_error(&state.metrics, "execution_persist");
+                        record_execution_failure(&state.metrics, "execution_persist");
                         errors.push(serde_json::json!({
                             "symbol": symbol,
                             "stage": "execution_persist",
@@ -915,22 +938,48 @@ pub async fn run_once_inner(
                     "execution": outcome,
                 }));
             }
-            Err(e) => errors.push(serde_json::json!({
-                "symbol": symbol,
-                "stage": "load",
-                "error": format!("{e:?}")
-            })),
+            Err(e) => {
+                record_run_error(&state.metrics, "load");
+                record_execution_failure(&state.metrics, "load");
+                errors.push(serde_json::json!({
+                    "symbol": symbol,
+                    "stage": "load",
+                    "error": format!("{e:?}")
+                }));
+            }
         }
     }
 
+    let run_status = if errors.is_empty() { "ok" } else { "error" };
+    let duration_secs = run_started.elapsed().as_secs_f64();
+    record_run(
+        &state.metrics,
+        run_status,
+        duration_secs,
+        decisions.len(),
+    );
+    if let Some(bot_id) = bot_id {
+        record_run_timestamp(&state.metrics, &bot_id.to_string(), now_ns);
+        record_portfolio(
+            &state.metrics,
+            &bot_id.to_string(),
+            bot_cfg.capital,
+            bot_cfg.risk.max_daily_loss_pct,
+            bot_cfg.kill_switch,
+            now_ns,
+            &portfolio,
+            &last_prices,
+        );
+    }
+
     if let (Some(db), Some(run_id)) = (db.as_ref(), run_id) {
-        let status = if errors.is_empty() { "ok" } else { "error" };
+        let status = run_status;
         let err = if errors.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&errors).unwrap_or_default())
         };
-        let _ = db::platform_algo::finish_run(
+        if let Err(e) = db::platform_algo::finish_run(
             db.pool(),
             run_id,
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
@@ -939,7 +988,15 @@ pub async fn run_once_inner(
             decisions.len() as i32,
             err.as_deref(),
         )
-        .await;
+        .await
+        {
+            record_run_error(&state.metrics, "run_finish_persist");
+            record_execution_failure(&state.metrics, "run_finish_persist");
+            errors.push(serde_json::json!({
+                "stage": "run_finish_persist",
+                "error": format!("{e}")
+            }));
+        }
     }
 
     Ok(Json(serde_json::json!({
@@ -947,6 +1004,7 @@ pub async fn run_once_inner(
         "bot_id": bot_id,
         "run_id": run_id,
         "symbols_scanned": decisions.len(),
+        "duration_secs": duration_secs,
         "decisions": decisions,
         "errors": errors,
     })))
@@ -1423,6 +1481,148 @@ pub async fn resume(
         .map_err(|e| ApiError::internal(format!("reload bot failed: {e}")))?
         .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
     Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+}
+
+/// Query for summary endpoint.
+#[derive(Debug, Deserialize)]
+pub struct SummaryQuery {
+    /// Explicit bot id.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue to resolve `platform-master` by when `bot_id` is omitted.
+    pub venue: Option<String>,
+    /// Maximum recent decisions to include.
+    pub limit: Option<i64>,
+}
+
+/// `GET /platform/algo/summary` -- operator dashboard summary: latest run,
+/// decision/reason breakdown, slave health, and portfolio snapshot.
+pub async fn summary(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<SummaryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let limit = clamp_limit(q.limit, 50);
+    let latest_run = db::platform_algo::list_runs(database.pool(), bot.id, 1)
+        .await
+        .map_err(|e| ApiError::internal(format!("list runs failed: {e}")))?
+        .into_iter()
+        .next();
+    let decisions = db::platform_algo::list_decisions(database.pool(), bot.id, None, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list decisions failed: {e}")))?;
+    let mut reason_breakdown: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let mut decision_breakdown: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for row in &decisions {
+        *decision_breakdown.entry(row.decision.clone()).or_insert(0) += 1;
+        let reason = reason_code(&row.decision, &row.explanation, &row.disagreements);
+        let key = format!("{}:{reason}", row.decision);
+        *reason_breakdown.entry(key).or_insert(0) += 1;
+    }
+    let slaves = db::platform_algo::slave_health(database.pool(), bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("slave health failed: {e}")))?;
+    let open_positions = db::platform_algo::list_open_positions(database.pool(), bot.id)
+        .await
+        .unwrap_or_default();
+    let open_position_count = open_positions.len();
+    let realized_pnl = db::platform_algo::realized_pnl_total(database.pool(), bot.id)
+        .await
+        .unwrap_or(0.0);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot": bot,
+        "latest_run": latest_run,
+        "open_positions": open_positions,
+        "open_position_count": open_position_count,
+        "realized_pnl": realized_pnl,
+        "decision_breakdown": decision_breakdown,
+        "reason_breakdown": reason_breakdown,
+        "slaves": slaves,
+        "recent_decisions": decisions,
+    })))
+}
+
+/// Request body for replay endpoint.
+#[derive(Debug, Deserialize)]
+pub struct ReplayRequest {
+    /// Run id to replay.
+    pub run_id: uuid::Uuid,
+    /// Symbol within the run.
+    pub symbol: String,
+}
+
+/// `POST /platform/algo/replay` -- re-fuse stored slave reports for a run/symbol
+/// under the current fusion policy and report whether the stored decision matches.
+pub async fn replay(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<ReplayRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let symbol = req.symbol.trim().to_uppercase();
+    if symbol.is_empty() {
+        return Err(ApiError::bad_request("INVALID_SYMBOL", "symbol is required"));
+    }
+    let run = db::platform_algo::get_run(database.pool(), req.run_id)
+        .await
+        .map_err(|e| ApiError::internal(format!("get run failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform run {} not found", req.run_id)))?;
+    let bot = db::platform_algo::get_bot(database.pool(), run.bot_id)
+        .await
+        .map_err(|e| ApiError::internal(format!("get bot failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", run.bot_id)))?;
+    let decisions = db::platform_algo::list_decisions_for_run(database.pool(), req.run_id, &symbol)
+        .await
+        .map_err(|e| ApiError::internal(format!("list decisions failed: {e}")))?;
+    let stored = decisions.into_iter().next().ok_or_else(|| {
+        ApiError::not_found(format!(
+            "no stored decision for run {} symbol {}",
+            req.run_id, symbol
+        ))
+    })?;
+    let report_rows =
+        db::platform_algo::list_slave_reports_for_run(database.pool(), req.run_id, &symbol)
+            .await
+            .map_err(|e| ApiError::internal(format!("list slave reports failed: {e}")))?;
+    if report_rows.is_empty() {
+        return Err(ApiError::not_found(format!(
+            "no stored slave reports for run {} symbol {}",
+            req.run_id, symbol
+        )));
+    }
+    let mut reports = Vec::with_capacity(report_rows.len());
+    for row in &report_rows {
+        let report: platform_algo::SlaveReport = serde_json::from_value(row.report.clone())
+            .map_err(|e| {
+                ApiError::internal(format!(
+                    "stored slave report {} is invalid: {e}",
+                    row.slave_id
+                ))
+            })?;
+        reports.push(report);
+    }
+    let policy = platform_algo::FusionPolicy::default();
+    let comparison = replay_stored_decision(
+        &symbol,
+        stored.as_of_ns,
+        &stored.decision,
+        stored.score,
+        &reports,
+        policy,
+        bot.kill_switch,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "run": run,
+        "bot_id": bot.id,
+        "symbol": symbol,
+        "stored_decision_id": stored.id,
+        "comparison": comparison,
+        "policy": policy,
+        "slave_reports": report_rows.len(),
+    })))
 }
 
 /// Execute one scheduler tick: resolve the configured symbol universe/ladder
