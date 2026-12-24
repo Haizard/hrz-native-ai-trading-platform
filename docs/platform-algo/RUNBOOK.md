@@ -148,17 +148,18 @@ Then run a dry-run and one persisted run with admin token, confirm `summary` and
 
 ## Live mode (Phase 6 - gated, fail-closed)
 
-Live mode is **not** enabled by real order sends in this build. The gate/arm framework exists so operators can arm shadow mode and verify gates before any adapter is wired.
+Live sends are **fail-closed by default**. A real Binance spot market order is sent only when all gates pass (live enabled, bot mode live, arm active/not expired, dry-run false, confirm token configured, venue allowed, notional/orders-per-run caps satisfied) and the decision maps to a spot-safe action (no short entry). Missing/uncertain state blocks the action.
 
 Required env (server):
 
 ```bash
 PLATFORM_ALGO_LIVE_ENABLED=true              # feature flag (still fail-closed without arm)
-PLATFORM_ALGO_LIVE_DRY_RUN=true              # keep true until real adapter is vetted
+PLATFORM_ALGO_LIVE_DRY_RUN=true              # keep true until shadow/reconciliation validated
 PLATFORM_ALGO_LIVE_CONFIRM_TOKEN=<secret>    # required for /live/arm
 PLATFORM_ALGO_LIVE_MAX_NOTIONAL_USD=100      # hard cap
 PLATFORM_ALGO_LIVE_MAX_ORDERS_PER_RUN=2
 PLATFORM_ALGO_LIVE_VENUES=BINANCE
+# Binance credentials must also be configured for the trading-engine adapter (BINANCE_* env used by ExchangeCredentials::from_env).
 ```
 
 Check gate status:
@@ -193,7 +194,18 @@ curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
   https://<host>/platform/algo/live/disarm
 ```
 
+Reconcile recent live (non-shadow) orders against venue (Binance):
+
+```bash
+curl -X POST -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"venue":"binance"}' \
+  https://<host>/platform/algo/live/reconcile
+```
+
 Safety notes:
-- Real venue order sending is intentionally fail-closed (`adapter_not_wired`) in this build.
-- Kill switch / pause / risk limits still apply.
-- Do not set `PLATFORM_ALGO_LIVE_DRY_RUN=false` until a vetted adapter + reconciliation + production shadow report are complete.
+- Keep `PLATFORM_ALGO_LIVE_DRY_RUN=true` until production shadow report is clean and reconciliation is understood.
+- Real sends require `mode=live` bot config, active arm (`dry_run=false`), and `PLATFORM_ALGO_LIVE_DRY_RUN=false`.
+- Spot-only safety: sell-as-short-entry is blocked; exits use sell on existing long position.
+- Kill switch / pause / risk limits still apply; execution is idempotent by `(bot_id, symbol, action, side, bar_close_ns)`.
+- Reconciliation is basic (matches by client order id via Binance open-order reports); review venue responses before increasing caps.

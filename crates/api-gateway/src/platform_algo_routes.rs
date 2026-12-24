@@ -941,16 +941,105 @@ pub async fn run_once_inner(
                                 live_orders_sent_this_run,
                             );
                             if gate.allow_live_send {
-                                // Real send adapter wiring is intentionally unavailable in this
-                                // build: fail closed and record the blocked intent.
-                                live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
-                                (
-                                    ExecutionOutcome::blocked(format!(
-                                        "live send blocked: adapter_not_wired ({})",
-                                        gate.reasons.join("; ")
-                                    )),
-                                    "live",
-                                )
+                                // Fail-closed live send path (spot-safe only).
+                                let open = portfolio.position_for(symbol).cloned();
+                                let intended_side = match (decision.decision, open.as_ref()) {
+                                    (TradeDecision::Buy, None) => Some(platform_algo::OrderSide::Buy),
+                                    (TradeDecision::Sell, Some(p)) if p.side == PositionSide::Long => {
+                                        Some(platform_algo::OrderSide::Sell)
+                                    }
+                                    (TradeDecision::Sell, None) => None, // spot: no short entry
+                                    (TradeDecision::Buy, Some(p)) if p.side == PositionSide::Short => {
+                                        Some(platform_algo::OrderSide::Buy)
+                                    }
+                                    _ => None,
+                                };
+                                let qty = match (intended_side, open.as_ref()) {
+                                    (Some(platform_algo::OrderSide::Buy), None) => {
+                                        if bar.close > 0.0 { notional / bar.close } else { 0.0 }
+                                    }
+                                    (Some(platform_algo::OrderSide::Sell), Some(p)) => p.quantity,
+                                    (Some(platform_algo::OrderSide::Buy), Some(p)) => p.quantity, // close short (if any)
+                                    _ => 0.0,
+                                };
+                                let reason = if intended_side.is_none() {
+                                    "live blocked: no spot-safe order for decision/position state".to_string()
+                                } else if qty <= 0.0 || !qty.is_finite() {
+                                    "live blocked: invalid quantity".to_string()
+                                } else if !gate.reasons.is_empty() {
+                                    // should not happen, but fail closed
+                                    format!("live blocked: {}", gate.reasons.join("; "))
+                                } else {
+                                    String::new()
+                                };
+                                if let (Some(side), true) = (intended_side, reason.is_empty()) {
+                                    let client_order_id = format!(
+                                        "palgo-live-{}-{}-{}-{}-{}",
+                                        bot_key,
+                                        symbol.to_ascii_lowercase(),
+                                        match decision.decision { TradeDecision::Buy => "buy", TradeDecision::Sell => "sell", _ => "na" },
+                                        match side { platform_algo::OrderSide::Buy => "buy", platform_algo::OrderSide::Sell => "sell" },
+                                        bar.bar_close_ns
+                                    );
+                                    match send_live_market_order(&bot_cfg.venue, symbol, &client_order_id, side, qty, bar.close).await {
+                                        Ok(sent) => {
+                                            live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
+                                            // Persist live order (idempotent by client_order_id).
+                                            if let (Some(db), Some(bot_id), Some(run_id)) = (db.as_ref(), bot_id, run_id) {
+                                                let order_row = db::platform_algo::NewPlatformOrder {
+                                                    bot_id,
+                                                    run_id: Some(run_id),
+                                                    decision_id,
+                                                    client_order_id: client_order_id.clone(),
+                                                    symbol: symbol.clone(),
+                                                    action: match open.as_ref() {
+                                                        Some(_) => "exit".to_string(),
+                                                        None => "entry".to_string(),
+                                                    },
+                                                    side: match side { platform_algo::OrderSide::Buy => "buy".to_string(), platform_algo::OrderSide::Sell => "sell".to_string() },
+                                                    quantity: sent.quantity,
+                                                    price: bar.close,
+                                                    notional: sent.quantity * bar.close,
+                                                    fee: 0.0,
+                                                    status: sent.status.clone(),
+                                                    reason: Some("live_market_order".to_string()),
+                                                    metadata: serde_json::json!({"gate": gate, "decision": format!("{:?}", decision.decision), "requested_notional_cap": notional}),
+                                                    filled_at_ns: sent.filled_at_ns,
+                                                    execution_mode: "live".to_string(),
+                                                    venue_order_id: sent.venue_order_id.clone(),
+                                                    live_dry_run: false,
+                                                    venue_response: sent.venue_response.clone(),
+                                                };
+                                                if let Err(e) = db::platform_algo::insert_order(db.pool(), &order_row).await {
+                                                    record_run_error(&state.metrics, "live_order_persist");
+                                                    record_execution_failure(&state.metrics, "live_order_persist");
+                                                    errors.push(serde_json::json!({"symbol": symbol, "stage":"live_order_persist", "error": format!("{e}")}));
+                                                }
+                                            }
+                                            (
+                                                ExecutionOutcome::blocked(format!(
+                                                    "live order sent: status={} venue_order_id={}",
+                                                    sent.status,
+                                                    sent.venue_order_id.clone().unwrap_or_default()
+                                                )),
+                                                "live",
+                                            )
+                                        }
+                                        Err(e) => {
+                                            record_run_error(&state.metrics, "live_send");
+                                            record_execution_failure(&state.metrics, "live_send");
+                                            (
+                                                ExecutionOutcome::blocked(format!("live send failed: {e}")),
+                                                "live",
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    (
+                                        ExecutionOutcome::blocked(reason),
+                                        "live_shadow",
+                                    )
+                                }
                             } else if gate.allow_shadow {
                                 (
                                     ExecutionOutcome::blocked(format!(
@@ -1791,7 +1880,20 @@ pub fn spawn(state: AppState) {
             )
             .await
             {
-                Ok(v) => tracing::info!(result=%v, "platform algo run complete"),
+                Ok(v) => {
+                    tracing::info!(result=%v, "platform algo run complete");
+                    // Best-effort auto-reconcile for live bot orders.
+                    if let Some(db) = state.db.as_ref() {
+                        if let Ok(Some(bot)) = db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue).await {
+                            if bot.mode == "live" {
+                                match reconcile_live_orders_for_bot(db, &bot).await {
+                                    Ok(r) => tracing::info!(result=%r, "platform algo live reconcile complete"),
+                                    Err(e) => tracing::warn!(error=?e, "platform algo live reconcile failed"),
+                                }
+                            }
+                        }
+                    }
+                }
                 Err(e) if e.code() == "RUN_IN_PROGRESS" => {
                     tracing::warn!("platform algo tick skipped: previous run still active");
                 }
@@ -1922,6 +2024,7 @@ pub async fn live_arm(
     .await
     .map_err(|e| ApiError::internal(format!("upsert live arm failed: {e}")))?;
     tracing::warn!(bot_id=%bot.id, dry_run, max_notional_usd, max_orders_per_run, "platform algo live arm updated");
+    let _ = db::platform_algo::record_operator_action(database.pool(), Some(bot.id), "platform-admin", "live_arm", serde_json::json!({"dry_run":dry_run,"max_notional_usd":max_notional_usd,"max_orders_per_run":max_orders_per_run,"expires_at_ns":expires_at_ns,"reason":req.reason})).await;
     Ok(Json(serde_json::json!({"ok": true, "arm": row})))
 }
 
@@ -1949,6 +2052,7 @@ pub async fn live_disarm(
     .await
     .map_err(|e| ApiError::internal(format!("disarm live failed: {e}")))?;
     tracing::warn!(bot_id=%bot.id, "platform algo live disarmed");
+    let _ = db::platform_algo::record_operator_action(database.pool(), Some(bot.id), "platform-admin", "live_disarm", serde_json::json!({"reason":req.reason})).await;
     Ok(Json(serde_json::json!({"ok": true, "arm": row})))
 }
 
@@ -2034,5 +2138,408 @@ pub async fn live_shadow_report(
             "actionable_would_block": would_block,
         },
         "decisions": shadow,
+    })))
+}
+
+#[derive(Debug, Clone)]
+struct LiveSendResult {
+    status: String,
+    venue_order_id: Option<String>,
+    venue_response: serde_json::Value,
+    filled_at_ns: Option<i64>,
+    quantity: f64,
+}
+
+fn constraints_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (trading_engine::SymbolConstraints, i64)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (trading_engine::SymbolConstraints, i64)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+async fn send_live_market_order(
+    venue: &str,
+    symbol: &str,
+    client_order_id: &str,
+    side: platform_algo::OrderSide,
+    quantity: f64,
+    reference_price: f64,
+) -> Result<LiveSendResult, String> {
+    if !venue.eq_ignore_ascii_case("binance") {
+        return Err(format!("unsupported live venue: {venue} (only binance supported)"));
+    }
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return Err("invalid live order quantity".to_string());
+    }
+    let creds = trading_engine::ExchangeCredentials::from_env("BINANCE")
+        .map_err(|e| format!("credentials unavailable: {e}"))?;
+    let base_url = trading_engine::binance_base_url();
+    let rest = trading_engine::BinanceRest::new(&base_url, symbol, creds);
+
+    // Fail-closed: enforce venue symbol constraints (lot size / min notional). Cached for 10 min.
+    let cache_key = format!("{}:{}", venue.to_ascii_lowercase(), symbol.to_ascii_uppercase());
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let constraints = if let Some((c, ts)) = constraints_cache().lock().ok().and_then(|m| m.get(&cache_key).cloned()) {
+        if now_ns - ts < 600_000_000_000 { Some(c) } else { None }
+    } else { None };
+    let constraints = match constraints {
+        Some(c) => c,
+        None => {
+            let c = rest
+                .symbol_constraints()
+                .await
+                .map_err(|e| format!("failed to fetch symbol constraints: {e}"))?;
+            if let Ok(mut m) = constraints_cache().lock() {
+                m.insert(cache_key, (c.clone(), now_ns));
+            }
+            c
+        }
+    };
+    let quantity = constraints
+        .normalize_market_qty(quantity, reference_price)
+        .map_err(|e| format!("order rejected by constraints: {e}"))?;
+
+    // Balance preflight (fail-closed) using exchange-reported base/quote assets.
+    let meta = rest.symbol_meta().await.map_err(|e| format!("failed to fetch symbol meta: {e}"))?;
+    if meta.base_asset.is_empty() || meta.quote_asset.is_empty() {
+        return Err("symbol meta missing base/quote asset".to_string());
+    }
+    let (asset, needed) = match side {
+        platform_algo::OrderSide::Buy => (meta.quote_asset.clone(), quantity * reference_price),
+        platform_algo::OrderSide::Sell => (meta.base_asset.clone(), quantity),
+    };
+    let free = rest.free_balance(&asset).await.map_err(|e| format!("balance preflight failed for {asset}: {e}"))?;
+    if free + 1e-12 < needed {
+        return Err(format!("insufficient free balance: asset={asset} free={free} needed={needed}"));
+    }
+
+    let req = trading_engine::OrderRequest {
+        client_order_id: client_order_id.to_string(),
+        symbol: symbol.to_string(),
+        side: match side {
+            platform_algo::OrderSide::Buy => trading_engine::OrderSide::Buy,
+            platform_algo::OrderSide::Sell => trading_engine::OrderSide::Sell,
+        },
+        quantity,
+        order_type: trading_engine::OrderType::Market,
+    };
+    let ack = trading_engine::ExchangeAdapter::place_order(&rest, req)
+        .await
+        .map_err(|e| format!("venue place_order failed: {e}"))?;
+    let filled_at_ns = chrono::Utc::now().timestamp_nanos_opt();
+    let venue_response = serde_json::json!({
+        "client_order_id": ack.client_order_id,
+        "exchange_order_id": ack.exchange_order_id,
+        "status": ack.status.as_str(),
+        "filled_qty": ack.filled_qty,
+        "avg_price": ack.avg_price,
+        "requested_qty_normalized": quantity,
+        "constraints": {
+            "step_size": constraints.step_size,
+            "min_qty": constraints.min_qty,
+            "max_qty": constraints.max_qty,
+            "min_notional": constraints.min_notional,
+        }
+    });
+    Ok(LiveSendResult {
+        status: ack.status.as_str().to_ascii_lowercase(),
+        venue_order_id: Some(ack.exchange_order_id),
+        venue_response,
+        filled_at_ns,
+        quantity,
+    })
+}
+
+pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::platform_algo::PlatformAlgoBotRow) -> Result<serde_json::Value, ApiError> {
+    let rows = db::platform_algo::list_live_orders(database.pool(), bot.id, 100)
+        .await
+        .map_err(|e| ApiError::internal(format!("list live orders failed: {e}")))?;
+    let mut checked = 0usize;
+    let mut updated = 0usize;
+    let mut errors = Vec::new();
+    let mut details = Vec::new();
+
+    // Group by symbol for per-symbol BinanceRest.
+    let mut by_symbol: std::collections::BTreeMap<String, Vec<db::platform_algo::PlatformOrderRow>> = std::collections::BTreeMap::new();
+    for row in rows.into_iter().filter(|r| r.execution_mode == "live" && !r.live_dry_run) {
+        by_symbol.entry(row.symbol.clone()).or_default().push(row);
+    }
+
+    for (symbol, orders) in by_symbol {
+        let creds = match trading_engine::ExchangeCredentials::from_env("BINANCE") {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(serde_json::json!({"symbol": symbol, "error": format!("credentials unavailable: {e}")}));
+                continue;
+            }
+        };
+        let base_url = trading_engine::binance_base_url();
+        let rest = trading_engine::BinanceRest::new(&base_url, &symbol, creds);
+        let reports = match trading_engine::ExchangeAdapter::reconcile(&rest).await {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(serde_json::json!({"symbol": symbol, "stage":"open_orders", "error": format!("openOrders reconcile failed (will fallback to per-order query): {e}")}));
+                Vec::new()
+            }
+        };
+        for order in orders {
+            checked += 1;
+            let report = if let Some(r) = reports.iter().find(|r| r.client_order_id == order.client_order_id) {
+                Ok(r.clone())
+            } else {
+                rest.query_order(&order.client_order_id).await
+            };
+
+            match report {
+                Ok(report) => {
+                    let status = report.status.as_str().to_ascii_lowercase();
+                    let mut venue_response = serde_json::json!({
+                        "client_order_id": report.client_order_id,
+                        "exchange_order_id": report.exchange_order_id,
+                        "status": report.status.as_str(),
+                        "filled_qty": report.filled_qty,
+                        "avg_price": report.avg_price,
+                        "reconciled": true,
+                    });
+                    // Ingest trades/fills for exact fee/qty accounting (best effort).
+                    let mut fee_total = 0.0f64;
+                    let mut fee_asset: Option<String> = None;
+                    if !report.exchange_order_id.is_empty() {
+                        if let Ok(trades) = rest.my_trades_for_order(&report.exchange_order_id).await {
+                            venue_response["trade_count"] = serde_json::json!(trades.len());
+                            for t in &trades {
+                                let trade_id = t.get("id").and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string()))).unwrap_or_default();
+                                let qty = t.get("qty").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0);
+                                let price = t.get("price").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0);
+                                let quote_qty = t.get("quoteQty").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0);
+                                let fee = t.get("commission").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0);
+                                let fee_asset_row = t.get("commissionAsset").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let is_maker = t.get("isMaker").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let traded_at = t.get("time").and_then(|v| v.as_i64()).and_then(|ms| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms));
+                                if !fee_asset_row.is_empty() { fee_asset = Some(fee_asset_row.clone()); }
+                                fee_total += fee;
+                                let _ = db::platform_algo::insert_fill(database.pool(), &db::platform_algo::NewPlatformFill {
+                                    bot_id: bot.id, order_id: Some(order.id), venue: bot.venue.clone(), symbol: order.symbol.clone(),
+                                    trade_id, client_order_id: order.client_order_id.clone(), venue_order_id: report.exchange_order_id.clone(),
+                                    side: order.side.clone(), qty, price, quote_qty, fee, fee_asset: fee_asset_row, is_maker, traded_at,
+                                    metadata: t.clone(),
+                                }).await;
+                            }
+                            venue_response["fee_total"] = serde_json::json!(fee_total);
+                            if let Some(fa) = &fee_asset { venue_response["fee_asset"] = serde_json::json!(fa); }
+                        }
+                    }
+                    let prev_status = order.status.to_ascii_lowercase();
+                    if let Err(e) = db::platform_algo::update_order_reconcile_state(
+                        database.pool(),
+                        order.id,
+                        &status,
+                        Some(&report.exchange_order_id),
+                        venue_response.clone(),
+                        report.filled_qty,
+                        report.avg_price,
+                        fee_asset.as_deref(),
+                    ).await {
+                        errors.push(serde_json::json!({"order_id": order.id, "error": format!("update failed: {e}")}));
+                    } else {
+                        updated += 1;
+                        // Position sync for filled live orders (idempotent by status transition).
+                        let became_filled = status == "filled" && prev_status != "filled";
+                        if became_filled {
+                            let fill_qty = if report.filled_qty > 0.0 { report.filled_qty } else { order.quantity };
+                            let fill_price = report.avg_price.unwrap_or(order.price);
+                            let now_fill_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                            if order.action.eq_ignore_ascii_case("entry") && order.side.eq_ignore_ascii_case("buy") {
+                                if let Ok(None) = db::platform_algo::get_open_position(database.pool(), bot.id, &order.symbol).await {
+                                    let pos = db::platform_algo::NewPlatformPosition {
+                                        bot_id: bot.id,
+                                        symbol: order.symbol.clone(),
+                                        side: "long".to_string(),
+                                        quantity: fill_qty,
+                                        entry_price: fill_price,
+                                        stop_loss: None,
+                                        take_profit: None,
+                                        entry_fee: fee_total,
+                                        opened_decision_id: order.decision_id,
+                                        open_order_id: Some(order.id),
+                                        opened_at_ns: now_fill_ns,
+                                        metadata: serde_json::json!({"source":"live_reconcile","order_id":order.id, "venue_order_id": report.exchange_order_id}),
+                                    };
+                                    let _ = db::platform_algo::insert_position(database.pool(), &pos).await;
+                                }
+                            } else if order.action.eq_ignore_ascii_case("exit") {
+                                if let Ok(Some(pos)) = db::platform_algo::get_open_position(database.pool(), bot.id, &order.symbol).await {
+                                    let pnl = (fill_price - pos.entry_price) * pos.quantity - fee_total - pos.entry_fee;
+                                    let _ = db::platform_algo::close_position(
+                                        database.pool(),
+                                        pos.id,
+                                        fill_price,
+                                        fee_total,
+                                        pnl,
+                                        "live_reconcile",
+                                        Some(order.id),
+                                        now_fill_ns,
+                                    ).await;
+                                }
+                            }
+                        }
+                    }
+                    details.push(serde_json::json!({"order_id": order.id, "client_order_id": order.client_order_id, "symbol": symbol, "status": status, "venue_order_id": report.exchange_order_id, "filled_qty": report.filled_qty, "avg_price": report.avg_price}));
+                }
+                Err(e) => {
+                    details.push(serde_json::json!({"order_id": order.id, "client_order_id": order.client_order_id, "symbol": symbol, "status": "query_failed", "error": format!("{e}")}));
+                    errors.push(serde_json::json!({"order_id": order.id, "symbol": symbol, "stage":"query_order", "error": format!("{e}")}));
+                }
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "ok": errors.is_empty(),
+        "bot_id": bot.id,
+        "checked": checked,
+        "updated": updated,
+        "errors": errors,
+        "details": details,
+    }))
+}
+
+/// `POST /platform/algo/live/reconcile` - reconcile recent live orders against venue.
+pub async fn live_reconcile(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<BotControlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let result = reconcile_live_orders_for_bot(&database, &bot).await?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateBotRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub mode: Option<String>,   // paper | live
+    pub status: Option<String>, // active | paused | killed
+    pub kill_switch: Option<bool>,
+    pub symbol_universe: Option<Vec<String>>,
+    pub ladder: Option<Vec<String>>,
+    pub cadence_sec: Option<i32>,
+}
+
+/// `POST /platform/algo/bot/update` - controlled bot config/mode update.
+pub async fn update_bot(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<UpdateBotRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+
+    if let Some(mode) = req.mode.as_deref() {
+        if mode != "paper" && mode != "live" {
+            return Err(ApiError::bad_request("INVALID_MODE", "mode must be 'paper' or 'live'"));
+        }
+    }
+    if let Some(status) = req.status.as_deref() {
+        if !matches!(status, "active" | "paused" | "killed") {
+            return Err(ApiError::bad_request("INVALID_STATUS", "status must be active|paused|killed"));
+        }
+    }
+    if let Some(cadence) = req.cadence_sec {
+        if cadence < 30 || cadence > 3600 {
+            return Err(ApiError::bad_request("INVALID_CADENCE", "cadence_sec must be between 30 and 3600"));
+        }
+    }
+
+    let mut updated = bot.clone();
+    if req.mode.is_some() || req.status.is_some() || req.kill_switch.is_some() {
+        updated = db::platform_algo::update_bot_operational(
+            database.pool(),
+            bot.id,
+            req.mode.as_deref(),
+            req.status.as_deref(),
+            req.kill_switch,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("update bot operational failed: {e}")))?
+        .ok_or_else(|| ApiError::not_found("bot not found"))?;
+    }
+
+    if req.symbol_universe.is_some() || req.ladder.is_some() || req.cadence_sec.is_some() {
+        let update = db::platform_algo::PlatformBotConfigUpdate {
+            symbol_universe: req.symbol_universe.clone().map(|v| serde_json::json!(v)),
+            ladder: req.ladder.clone().map(|v| serde_json::json!(v)),
+            cadence_sec: req.cadence_sec,
+            capital: None,
+            max_daily_loss_pct: None,
+            max_position_pct: None,
+            max_open_positions: None,
+            symbol_cooldown_sec: None,
+        };
+        updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
+            .await
+            .map_err(|e| ApiError::internal(format!("update bot config failed: {e}")))?
+            .ok_or_else(|| ApiError::not_found("bot not found"))?;
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub pause_on_drift: Option<bool>,
+}
+
+/// `POST /platform/algo/live/account-snapshot` - fetch venue balances and detect drift vs DB positions.
+pub async fn live_account_snapshot(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<SnapshotRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let creds = trading_engine::ExchangeCredentials::from_env("BINANCE")
+        .map_err(|e| ApiError::internal(format!("credentials unavailable: {e}")))?;
+    let base_url = trading_engine::binance_base_url();
+    // Use first symbol for client; account endpoint is symbol-agnostic.
+    let sym = bot.symbol_universe.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("BTCUSDT");
+    let rest = trading_engine::BinanceRest::new(&base_url, sym, creds);
+    let balances = rest.account_balances().await.map_err(|e| ApiError::internal(format!("account snapshot failed: {e}")))?;
+    let open_positions = db::platform_algo::list_open_positions(database.pool(), bot.id).await
+        .map_err(|e| ApiError::internal(format!("list open positions failed: {e}")))?;
+
+    let mut drift = Vec::new();
+    for p in &open_positions {
+        // For USDT-quoted spot longs, base asset should exist with >= qty (approximate).
+        let base = p.symbol.to_ascii_uppercase().replace("USDT", "");
+        let bal = balances.get(&base).copied().unwrap_or(0.0);
+        if bal + 1e-8 < p.quantity {
+            drift.push(serde_json::json!({"symbol": p.symbol, "type":"missing_base_balance", "expected_qty": p.quantity, "actual_balance": bal, "asset": base}));
+        }
+    }
+    let has_drift = !drift.is_empty();
+    let balances_json = serde_json::to_value(&balances).unwrap_or(serde_json::json!({}));
+    let positions_json = serde_json::to_value(&open_positions).unwrap_or(serde_json::json!([]));
+    let drift_json = serde_json::json!(drift);
+    let snapshot_id = db::platform_algo::insert_account_snapshot(database.pool(), bot.id, &bot.venue, balances_json.clone(), positions_json, drift_json.clone(), has_drift).await
+        .map_err(|e| ApiError::internal(format!("insert snapshot failed: {e}")))?;
+
+    let pause_on_drift = req.pause_on_drift.unwrap_or(true);
+    let mut paused = false;
+    if has_drift && pause_on_drift {
+        let _ = db::platform_algo::update_bot_operational(database.pool(), bot.id, None, Some("paused"), Some(true)).await;
+        paused = true;
+    }
+    let _ = db::platform_algo::record_operator_action(database.pool(), Some(bot.id), "platform-admin", "account_snapshot", serde_json::json!({"has_drift":has_drift,"paused":paused,"drift_count":drift.len()})).await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "snapshot_id": snapshot_id,
+        "has_drift": has_drift,
+        "paused_on_drift": paused,
+        "balances": balances_json,
+        "drift": drift,
     })))
 }

@@ -1325,3 +1325,192 @@ pub async fn upsert_live_arm(
     .await?;
     live_arm_from_row(&row)
 }
+
+/// Update a platform order with venue response/status (reconciliation/live send).
+pub async fn update_order_venue_result(
+    pool: &PgPool,
+    order_id: Uuid,
+    status: &str,
+    venue_order_id: Option<&str>,
+    venue_response: serde_json::Value,
+    filled_at_ns: Option<i64>,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE platform_algo_orders SET status=$2, venue_order_id=COALESCE($3, venue_order_id), venue_response=$4, filled_at=COALESCE($5, filled_at), updated_at=now() WHERE id=$1",
+    )
+    .bind(order_id)
+    .bind(status)
+    .bind(venue_order_id)
+    .bind(venue_response)
+    .bind(filled_at_ns.map(ns_to_dt))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// List recent live (non-paper) orders for reconciliation.
+pub async fn list_live_orders(
+    pool: &PgPool,
+    bot_id: Uuid,
+    limit: i64,
+) -> Result<Vec<PlatformOrderRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT id,bot_id,run_id,decision_id,client_order_id,symbol,action,side,quantity,price,\
+                notional,fee,status,reason,metadata,created_at,filled_at,\
+                execution_mode,venue_order_id,live_dry_run,venue_response \
+         FROM platform_algo_orders WHERE bot_id=$1 AND execution_mode IN ('live','live_shadow') ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(bot_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(order_from_row).collect()
+}
+
+/// Update bot mode/status/kill_switch operational fields.
+pub async fn update_bot_operational(
+    pool: &PgPool,
+    id: Uuid,
+    mode: Option<&str>,
+    status: Option<&str>,
+    kill_switch: Option<bool>,
+) -> Result<Option<PlatformAlgoBotRow>, DbError> {
+    let row = sqlx::query(
+        "UPDATE platform_algo_bots SET \
+             mode = COALESCE($2, mode), \
+             status = COALESCE($3, status), \
+             kill_switch = COALESCE($4, kill_switch), \
+             updated_at = now() \
+         WHERE id = $1 \
+         RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
+                   max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
+                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+    )
+    .bind(id)
+    .bind(mode)
+    .bind(status)
+    .bind(kill_switch)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(bot_from_row).transpose()
+}
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// New fill/trade row for a live order.
+pub struct NewPlatformFill {
+    /// Bot id.
+    pub bot_id: Uuid,
+    /// Order id.
+    pub order_id: Option<Uuid>,
+    /// Venue.
+    pub venue: String,
+    /// Symbol.
+    pub symbol: String,
+    /// Venue trade id.
+    pub trade_id: String,
+    /// Client order id.
+    pub client_order_id: String,
+    /// Venue order id.
+    pub venue_order_id: String,
+    /// buy/sell.
+    pub side: String,
+    /// Filled qty.
+    pub qty: f64,
+    /// Fill price.
+    pub price: f64,
+    /// Quote qty.
+    pub quote_qty: f64,
+    /// Fee amount.
+    pub fee: f64,
+    /// Fee asset.
+    pub fee_asset: String,
+    /// Maker flag.
+    pub is_maker: bool,
+    /// Trade time.
+    pub traded_at: Option<DateTime<Utc>>,
+    /// Raw metadata.
+    pub metadata: serde_json::Value,
+}
+
+/// Insert a fill row (idempotent by venue/symbol/trade_id).
+pub async fn insert_fill(pool: &PgPool, f: &NewPlatformFill) -> Result<bool, DbError> {
+    let res = sqlx::query(
+        "INSERT INTO platform_algo_fills (bot_id,order_id,venue,symbol,trade_id,client_order_id,venue_order_id,side,qty,price,quote_qty,fee,fee_asset,is_maker,traded_at,metadata) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (venue,symbol,trade_id) DO NOTHING"
+    )
+    .bind(f.bot_id).bind(f.order_id).bind(&f.venue).bind(&f.symbol).bind(&f.trade_id)
+    .bind(&f.client_order_id).bind(&f.venue_order_id).bind(&f.side).bind(f.qty).bind(f.price)
+    .bind(f.quote_qty).bind(f.fee).bind(&f.fee_asset).bind(f.is_maker).bind(f.traded_at).bind(&f.metadata)
+    .execute(pool).await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// List fills for an order.
+pub async fn list_fills_for_order(pool: &PgPool, order_id: Uuid) -> Result<Vec<serde_json::Value>, DbError> {
+    let rows = sqlx::query("SELECT trade_id,qty,price,quote_qty,fee,fee_asset,is_maker,traded_at,metadata FROM platform_algo_fills WHERE order_id=$1 ORDER BY traded_at ASC NULLS LAST, created_at ASC")
+        .bind(order_id).fetch_all(pool).await?;
+    Ok(rows.iter().map(|r| serde_json::json!({
+        "trade_id": r.try_get::<String,_>("trade_id").unwrap_or_default(),
+        "qty": r.try_get::<f64,_>("qty").unwrap_or(0.0),
+        "price": r.try_get::<f64,_>("price").unwrap_or(0.0),
+        "quote_qty": r.try_get::<f64,_>("quote_qty").unwrap_or(0.0),
+        "fee": r.try_get::<f64,_>("fee").unwrap_or(0.0),
+        "fee_asset": r.try_get::<String,_>("fee_asset").unwrap_or_default(),
+        "is_maker": r.try_get::<bool,_>("is_maker").unwrap_or(false),
+        "traded_at": r.try_get::<Option<DateTime<Utc>>,_>("traded_at").ok().flatten().map(|dt| dt.timestamp_millis()),
+        "metadata": r.try_get::<serde_json::Value,_>("metadata").unwrap_or(serde_json::json!({})),
+    })).collect())
+}
+
+/// Record an operator action audit row.
+pub async fn record_operator_action(pool: &PgPool, bot_id: Option<Uuid>, actor: &str, action: &str, details: serde_json::Value) -> Result<Uuid, DbError> {
+    let id: Uuid = sqlx::query_scalar("INSERT INTO platform_algo_operator_actions (bot_id,actor,action,details) VALUES ($1,$2,$3,$4) RETURNING id")
+        .bind(bot_id).bind(actor).bind(action).bind(details).fetch_one(pool).await?;
+    Ok(id)
+}
+
+/// Insert an account snapshot/drift record.
+pub async fn insert_account_snapshot(pool: &PgPool, bot_id: Uuid, venue: &str, balances: serde_json::Value, positions: serde_json::Value, drift: serde_json::Value, has_drift: bool) -> Result<Uuid, DbError> {
+    let id: Uuid = sqlx::query_scalar("INSERT INTO platform_algo_account_snapshots (bot_id,venue,balances,positions,drift,has_drift) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")
+        .bind(bot_id).bind(venue).bind(balances).bind(positions).bind(drift).bind(has_drift).fetch_one(pool).await?;
+    Ok(id)
+}
+
+/// List recent operator actions for a bot.
+pub async fn list_operator_actions(pool: &PgPool, bot_id: Uuid, limit: i64) -> Result<Vec<serde_json::Value>, DbError> {
+    let rows = sqlx::query("SELECT id,actor,action,details,created_at FROM platform_algo_operator_actions WHERE bot_id=$1 ORDER BY created_at DESC LIMIT $2")
+        .bind(bot_id).bind(limit).fetch_all(pool).await?;
+    Ok(rows.iter().map(|r| serde_json::json!({
+        "id": r.try_get::<Uuid,_>("id").ok(),
+        "actor": r.try_get::<String,_>("actor").unwrap_or_default(),
+        "action": r.try_get::<String,_>("action").unwrap_or_default(),
+        "details": r.try_get::<serde_json::Value,_>("details").unwrap_or(serde_json::json!({})),
+        "created_at": r.try_get::<DateTime<Utc>,_>("created_at").ok().map(|dt| dt.timestamp()),
+    })).collect())
+}
+/// Update order reconciliation state (status/fill/fees).
+pub async fn update_order_reconcile_state(
+    pool: &PgPool,
+    order_id: Uuid,
+    status: &str,
+    venue_order_id: Option<&str>,
+    venue_response: serde_json::Value,
+    filled_qty: f64,
+    avg_fill_price: Option<f64>,
+    fee_asset: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE platform_algo_orders SET status=$2, venue_order_id=COALESCE($3, venue_order_id), venue_response=$4, filled_qty=$5, avg_fill_price=$6, fee_asset=COALESCE($7, fee_asset), last_reconciled_at=now(), updated_at=now(), filled_at=CASE WHEN $2='filled' THEN COALESCE(filled_at, now()) ELSE filled_at END WHERE id=$1",
+    )
+    .bind(order_id)
+    .bind(status)
+    .bind(venue_order_id)
+    .bind(venue_response)
+    .bind(filled_qty)
+    .bind(avg_fill_price)
+    .bind(fee_asset)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

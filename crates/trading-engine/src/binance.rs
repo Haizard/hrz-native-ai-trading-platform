@@ -1022,3 +1022,226 @@ mod tests {
         );
     }
 }
+
+impl BinanceRest {
+    /// Query one order by client order id.
+    pub async fn query_order(&self, client_order_id: &str) -> Result<OrderStatusReport, ExecutionError> {
+        let params = vec![
+            ("symbol", self.symbol.clone()),
+            ("origClientOrderId", client_order_id.to_string()),
+        ];
+        let url = self.url("/api/v3/order", &params);
+        let response = self
+            .client
+            .get(&url)
+            .header(API_KEY_HEADER, self.credentials.key())
+            .send()
+            .await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(Self::exchange_error(status, &body));
+        }
+        let filled_qty = body.get("executedQty").and_then(as_f64).unwrap_or(0.0);
+        let quote_qty = body
+            .get("cummulativeQuoteQty")
+            .and_then(as_f64)
+            .unwrap_or(0.0);
+        Ok(OrderStatusReport {
+            client_order_id: as_string(body.get("clientOrderId")),
+            exchange_order_id: as_string(body.get("orderId")),
+            status: OrderStatus::parse(
+                body.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("NEW"),
+            ),
+            filled_qty,
+            avg_price: (filled_qty > 0.0).then(|| quote_qty / filled_qty),
+        })
+    }
+}
+
+/// Spot symbol trading constraints (from exchangeInfo filters).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SymbolConstraints {
+    /// Symbol.
+    pub symbol: String,
+    /// LOT_SIZE step size.
+    pub step_size: f64,
+    /// LOT_SIZE min quantity.
+    pub min_qty: f64,
+    /// LOT_SIZE max quantity.
+    pub max_qty: f64,
+    /// MIN_NOTIONAL / NOTIONAL minimum.
+    pub min_notional: f64,
+}
+
+impl SymbolConstraints {
+    /// Round quantity down to step size and validate min/max/notional.
+    pub fn normalize_market_qty(&self, qty: f64, price: f64) -> Result<f64, ExecutionError> {
+        if !qty.is_finite() || qty <= 0.0 || !price.is_finite() || price <= 0.0 {
+            return Err(ExecutionError::Transport("invalid qty/price for normalization".to_string()));
+        }
+        let step = if self.step_size > 0.0 { self.step_size } else { 1e-8 };
+        let rounded = (qty / step).floor() * step;
+        if rounded < self.min_qty {
+            return Err(ExecutionError::Transport(format!("qty {rounded} below minQty {}", self.min_qty)));
+        }
+        if self.max_qty > 0.0 && rounded > self.max_qty {
+            return Err(ExecutionError::Transport(format!("qty {rounded} above maxQty {}", self.max_qty)));
+        }
+        let notional = rounded * price;
+        if self.min_notional > 0.0 && notional < self.min_notional {
+            return Err(ExecutionError::Transport(format!("notional {notional} below minNotional {}", self.min_notional)));
+        }
+        Ok((rounded * 1e12).round() / 1e12)
+    }
+}
+
+impl BinanceRest {
+    /// Fetch spot symbol constraints from exchangeInfo.
+    pub async fn symbol_constraints(&self) -> Result<SymbolConstraints, ExecutionError> {
+        let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.base_url, self.symbol);
+        let response = self.client.get(&url).send().await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(Self::exchange_error(status, &body));
+        }
+        let sym = body.get("symbols").and_then(|v| v.as_array()).and_then(|a| a.first())
+            .ok_or_else(|| ExecutionError::Transport("exchangeInfo missing symbol".to_string()))?;
+        let filters = sym.get("filters").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut step_size = 0.0;
+        let mut min_qty = 0.0;
+        let mut max_qty = 0.0;
+        let mut min_notional = 0.0;
+        for f in &filters {
+            match f.get("filterType").and_then(|v| v.as_str()).unwrap_or("") {
+                "LOT_SIZE" => {
+                    step_size = f.get("stepSize").and_then(as_f64).unwrap_or(step_size);
+                    min_qty = f.get("minQty").and_then(as_f64).unwrap_or(min_qty);
+                    max_qty = f.get("maxQty").and_then(as_f64).unwrap_or(max_qty);
+                }
+                "MIN_NOTIONAL" | "NOTIONAL" => {
+                    if let Some(v) = f.get("minNotional").and_then(as_f64).or_else(|| f.get("notional").and_then(as_f64)) {
+                        if v > 0.0 { min_notional = v; }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(SymbolConstraints { symbol: self.symbol.clone(), step_size, min_qty, max_qty, min_notional })
+    }
+}
+
+impl BinanceRest {
+    /// Get free balance for an asset (e.g. USDT, BTC).
+    pub async fn free_balance(&self, asset: &str) -> Result<f64, ExecutionError> {
+        let url = self.url("/api/v3/account", &[]);
+        let response = self
+            .client
+            .get(&url)
+            .header(API_KEY_HEADER, self.credentials.key())
+            .send()
+            .await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(Self::exchange_error(status, &body));
+        }
+        let balances = body.get("balances").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for b in balances {
+            if b.get("asset").and_then(|v| v.as_str()).unwrap_or("") == asset {
+                return Ok(b.get("free").and_then(as_f64).unwrap_or(0.0));
+            }
+        }
+        Ok(0.0)
+    }
+}
+
+impl BinanceRest {
+    /// Query trades for an order (to enrich fills/fees).
+    pub async fn my_trades_for_order(&self, order_id: &str) -> Result<Vec<serde_json::Value>, ExecutionError> {
+        let params = vec![
+            ("symbol", self.symbol.clone()),
+            ("orderId", order_id.to_string()),
+        ];
+        let url = self.url("/api/v3/myTrades", &params);
+        let response = self.client.get(&url)
+            .header(API_KEY_HEADER, self.credentials.key())
+            .send().await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await
+            .map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(Self::exchange_error(status, &body));
+        }
+        Ok(body.as_array().cloned().unwrap_or_default())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// Symbol metadata from exchangeInfo.
+pub struct SymbolMeta {
+    /// Symbol.
+    pub symbol: String,
+    /// Base asset.
+    pub base_asset: String,
+    /// Quote asset.
+    pub quote_asset: String,
+    /// Trading constraints.
+    pub constraints: SymbolConstraints,
+}
+
+impl BinanceRest {
+    /// Fetch symbol metadata (base/quote + constraints).
+    pub async fn symbol_meta(&self) -> Result<SymbolMeta, ExecutionError> {
+        let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.base_url, self.symbol);
+        let response = self.client.get(&url).send().await.map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() { return Err(Self::exchange_error(status, &body)); }
+        let sym = body.get("symbols").and_then(|v| v.as_array()).and_then(|a| a.first())
+            .ok_or_else(|| ExecutionError::Transport("exchangeInfo missing symbol".to_string()))?;
+        let base_asset = sym.get("baseAsset").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let quote_asset = sym.get("quoteAsset").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let filters = sym.get("filters").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut step_size = 0.0; let mut min_qty = 0.0; let mut max_qty = 0.0; let mut min_notional = 0.0;
+        for f in &filters {
+            match f.get("filterType").and_then(|v| v.as_str()).unwrap_or("") {
+                "LOT_SIZE" => { step_size = f.get("stepSize").and_then(as_f64).unwrap_or(step_size); min_qty = f.get("minQty").and_then(as_f64).unwrap_or(min_qty); max_qty = f.get("maxQty").and_then(as_f64).unwrap_or(max_qty); }
+                "MIN_NOTIONAL" | "NOTIONAL" => { if let Some(v) = f.get("minNotional").and_then(as_f64).or_else(|| f.get("notional").and_then(as_f64)) { if v > 0.0 { min_notional = v; } } }
+                _ => {}
+            }
+        }
+        Ok(SymbolMeta { symbol: self.symbol.clone(), base_asset, quote_asset, constraints: SymbolConstraints { symbol: self.symbol.clone(), step_size, min_qty, max_qty, min_notional } })
+    }
+
+    /// Fetch account balances (asset -> free+locked total).
+    pub async fn account_balances(&self) -> Result<std::collections::BTreeMap<String, f64>, ExecutionError> {
+        let url = self.url("/api/v3/account", &[]);
+        let response = self.client.get(&url).header(API_KEY_HEADER, self.credentials.key()).send().await.map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.map_err(|e| ExecutionError::Transport(e.to_string()))?;
+        if !status.is_success() { return Err(Self::exchange_error(status, &body)); }
+        let mut out = std::collections::BTreeMap::new();
+        for b in body.get("balances").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let asset = b.get("asset").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let free = b.get("free").and_then(as_f64).unwrap_or(0.0);
+            let locked = b.get("locked").and_then(as_f64).unwrap_or(0.0);
+            if !asset.is_empty() && (free > 0.0 || locked > 0.0) { out.insert(asset, free + locked); }
+        }
+        Ok(out)
+    }
+}

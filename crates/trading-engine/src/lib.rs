@@ -101,7 +101,7 @@ pub fn populate_registry_concepts(
     Ok(())
 }
 
-pub use binance::{base_url_from_env as binance_base_url, AccountCheck, BinanceRest};
+pub use binance::{base_url_from_env as binance_base_url, AccountCheck, BinanceRest, SymbolConstraints, SymbolMeta};
 pub use credentials::ExchangeCredentials;
 pub use decisions::{DecisionPath, Decisions};
 pub use error::ExecutionError;
