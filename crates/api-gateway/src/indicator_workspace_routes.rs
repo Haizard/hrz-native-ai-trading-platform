@@ -1698,6 +1698,9 @@ pub async fn approve_bot_draft(
         )
     })?;
 
+    // Discipline Guard: hard block when the user's daily limits are breached.
+    crate::discipline_guard::assert_allowed(&state, user.user_id, "approve bot draft").await?;
+
     // Build the bot through the same risk-gated path as POST /bots.
     let strategy = db::strategies::get_strategy(database.pool(), user.user_id, draft.strategy_id)
         .await
