@@ -199,6 +199,11 @@ pub struct Features {
     ///
     /// Every paid plan carries it; Free does not.
     pub symbol_rooms: bool,
+    /// Discipline Guard: user-configurable, hard-enforced daily loss and
+    /// overtrading protection across the user's paper and live bots.
+    ///
+    /// Every paid plan carries it; Free does not.
+    pub discipline_guard: bool,
     /// What the community indicator library allows.
     ///
     /// The library is open to every plan, the way a public script library is:
@@ -264,6 +269,7 @@ pub const PLANS: [Plan; 5] = [
             priority_support: false,
             dedicated_onboarding: false,
             symbol_rooms: false,
+            discipline_guard: false,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -295,6 +301,7 @@ pub const PLANS: [Plan; 5] = [
             priority_support: false,
             dedicated_onboarding: false,
             symbol_rooms: true,
+            discipline_guard: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -326,6 +333,7 @@ pub const PLANS: [Plan; 5] = [
             priority_support: true,
             dedicated_onboarding: false,
             symbol_rooms: true,
+            discipline_guard: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -357,6 +365,7 @@ pub const PLANS: [Plan; 5] = [
             priority_support: true,
             dedicated_onboarding: false,
             symbol_rooms: true,
+            discipline_guard: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -388,6 +397,7 @@ pub const PLANS: [Plan; 5] = [
             priority_support: true,
             dedicated_onboarding: true,
             symbol_rooms: true,
+            discipline_guard: true,
             community_indicators: CommunityIndicators::Priority,
         },
     },
@@ -424,6 +434,8 @@ pub enum Feature {
     LiveBots,
     /// Symbol chat rooms, carried by every paid plan.
     SymbolRooms,
+    /// Discipline Guard, carried by every paid plan.
+    DisciplineGuard,
 }
 
 impl Feature {
@@ -436,6 +448,7 @@ impl Feature {
             Self::ByoModelKey => "byo_model_key",
             Self::LiveBots => "live_bots",
             Self::SymbolRooms => "symbol_rooms",
+            Self::DisciplineGuard => "discipline_guard",
         }
     }
 
@@ -443,7 +456,7 @@ impl Feature {
     #[must_use]
     pub const fn minimum_plan(self) -> PlanId {
         match self {
-            Self::Orderflow | Self::SymbolRooms => PlanId::Core,
+            Self::Orderflow | Self::SymbolRooms | Self::DisciplineGuard => PlanId::Core,
             Self::AdvancedOrderflow | Self::ByoModelKey | Self::LiveBots => PlanId::Pro,
         }
     }
@@ -460,6 +473,7 @@ impl Feature {
             Self::ByoModelKey => features.byo_model_key,
             Self::LiveBots => false,
             Self::SymbolRooms => features.symbol_rooms,
+            Self::DisciplineGuard => features.discipline_guard,
         }
     }
 }
@@ -606,6 +620,14 @@ mod tests {
         assert!(!plan(PlanId::Free).features.symbol_rooms);
         for plan in catalog().iter().filter(|plan| plan.id.is_paid()) {
             assert!(plan.features.symbol_rooms, "{} lacks symbol rooms", plan.name);
+        }
+    }
+
+    #[test]
+    fn discipline_guard_is_on_every_paid_plan_and_off_free() {
+        assert!(!plan(PlanId::Free).features.discipline_guard);
+        for plan in catalog().iter().filter(|plan| plan.id.is_paid()) {
+            assert!(plan.features.discipline_guard, "{} lacks discipline guard", plan.name);
         }
     }
 

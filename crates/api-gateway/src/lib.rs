@@ -61,6 +61,7 @@ pub mod community_routes;
 pub mod composition_codegen;
 pub mod symbol_room_routes;
 pub mod concept_routes;
+pub mod discipline_guard;
 pub mod documents;
 pub mod dom;
 pub mod drawing_routes;
@@ -570,6 +571,8 @@ pub fn router(state: AppState) -> Router {
             "/indicator-workspaces/{id}/bot-drafts/{draft_id}/approve",
             post(indicator_workspace_routes::approve_bot_draft),
         )
+        .route("/discipline-guard", get(discipline_guard::get_status).put(discipline_guard::put_config))
+        .route("/discipline-guard/events", get(discipline_guard::get_events))
         .route("/bots", get(bot_routes::list).post(bot_routes::create))
         .route(
             "/bots/{id}",
@@ -737,6 +740,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(app_index))
         .route("/symbol-chat", get(symbol_chat_page))
         .route("/news", get(news_page))
+        .route("/discipline-guard", get(discipline_guard_page))
         .route("/app.js", get(app_js))
         .route("/builder.js", get(builder_js))
         .route("/assets/{*path}", get(asset))
@@ -864,6 +868,23 @@ pub async fn app_index() -> Result<axum::response::Response, StatusCode> {
 /// 404 when the page is not present beside the binary.
 pub async fn symbol_chat_page() -> Result<axum::response::Response, StatusCode> {
     let bytes = read_frontend("symbol-chat.html")?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// The Discipline Guard dashboard at `/discipline-guard`.
+///
+/// # Errors
+/// 404 when the page is not present beside the binary.
+pub async fn discipline_guard_page() -> Result<axum::response::Response, StatusCode> {
+    let bytes = read_frontend("discipline-guard.html")?;
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),

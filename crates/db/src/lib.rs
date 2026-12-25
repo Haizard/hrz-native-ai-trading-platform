@@ -29,6 +29,7 @@ pub mod chats;
 pub mod community;
 pub mod config;
 pub mod core_analytics;
+pub mod discipline_guard;
 pub mod drawings;
 pub mod error;
 pub mod indicator_workspaces;

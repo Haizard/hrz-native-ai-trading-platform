@@ -1417,17 +1417,50 @@ impl BotSupervisor {
                             // time -- so `continue` here would let it ignore a
                             // stop for as long as candles keep arriving.
                             if !task_paused.load(Ordering::Relaxed) {
-                                match kind.on_candle(bot_id, &candle).await {
-                                    Ok(Some(event)) => { events.send(event).ok(); }
-                                    Ok(None) => {}
+                                // Paid Discipline Guard: never place an order
+                                // while the user's daily limits are breached.
+                                // `enforce_breach` throws the kill switch on
+                                // every bot of this user, including this one,
+                                // so the task_kill check below liquidates us.
+                                let blocked = match crate::discipline_guard::evaluate_and_flatten(
+                                    &database,
+                                    &release,
+                                    user_id,
+                                )
+                                .await
+                                {
+                                    Ok(blocked) => blocked,
                                     Err(error) => {
-                                        // A live bot only fails here when it
-                                        // could not safely continue: an order
-                                        // whose fate is unknown. Continuing
-                                        // would be trading blind, so this ends
-                                        // the run.
-                                        warn!(%bot_id, "the bot could not continue: {error}");
-                                        fatal = Some(error.to_string());
+                                        warn!(%bot_id, "discipline guard check failed: {error}");
+                                        false
+                                    }
+                                };
+                                if !blocked {
+                                    match kind.on_candle(bot_id, &candle).await {
+                                        Ok(Some(event)) => { events.send(event).ok(); }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            // A live bot only fails here when it
+                                            // could not safely continue: an order
+                                            // whose fate is unknown. Continuing
+                                            // would be trading blind, so this ends
+                                            // the run.
+                                            warn!(%bot_id, "the bot could not continue: {error}");
+                                            fatal = Some(error.to_string());
+                                        }
+                                    }
+                                    // Re-evaluate after the candle so a breach
+                                    // caused by this bot's just-closed trade
+                                    // flattens every bot immediately.
+                                    if let Err(error) =
+                                        crate::discipline_guard::evaluate_and_flatten(
+                                            &database,
+                                            &release,
+                                            user_id,
+                                        )
+                                        .await
+                                    {
+                                        warn!(%bot_id, "discipline guard post-trade check failed: {error}");
                                     }
                                 }
                             }
@@ -1620,6 +1653,15 @@ impl BotSupervisor {
         self.kill_matching(|bot| {
             bot.broker_account_id == Some(account_id) && bot.user_id == user_id
         })
+    }
+
+    /// Throw the kill switch on every running bot owned by `user_id`.
+    ///
+    /// Used by the paid Discipline Guard when a user breaches a daily rule:
+    /// every paper and live bot is liquidated now, not at the next decision bar.
+    /// Returns the ids whose switches were thrown.
+    pub fn kill_user_bots(&self, user_id: Uuid) -> Vec<Uuid> {
+        self.kill_matching(|bot| bot.user_id == user_id)
     }
 
     /// Throw the kill switch on every running bot a predicate matches.

@@ -291,6 +291,7 @@ pub async fn create(
     ApiJson(request): ApiJson<CreateBotRequest>,
 ) -> Result<(StatusCode, Json<BotResponse>), ApiError> {
     let database = database(&state)?;
+    crate::discipline_guard::assert_allowed(&state, user.user_id, "create bot").await?;
 
     let mode = request.mode.as_str();
     if mode != "paper" && mode != "live" {
@@ -1066,6 +1067,7 @@ pub async fn resume(
     user: UserContext,
     Path(id): Path<String>,
 ) -> Result<Json<BotResponse>, ApiError> {
+    crate::discipline_guard::assert_allowed(&state, user.user_id, "resume bot").await?;
     transition(&state, &user, &id, "running", |supervisor, bot_id| {
         supervisor.resume(bot_id)
     })
