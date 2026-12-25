@@ -91,7 +91,7 @@
       return;
     }
     try {
-      const data = await call("/discipline-guard");
+      const data = await call("/discipline-guard/status");
       entitled = Boolean(data.entitled);
       renderState(data);
     } catch (err) {

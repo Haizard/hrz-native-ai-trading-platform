@@ -13,7 +13,7 @@ async fn guard_activates_breaches_and_blocks_bot_actions() {
     };
     let user = h.register_with_plan("core").await;
 
-    let (status, body) = h.get("/discipline-guard", Some(&user.token)).await;
+    let (status, body) = h.get("/discipline-guard/status", Some(&user.token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["entitled"], true);
     assert!(body["config"].is_null());
@@ -93,7 +93,7 @@ async fn guard_activates_breaches_and_blocks_bot_actions() {
         .expect("bot exists");
     assert_eq!(row.status, "killed");
 
-    let (status, body) = h.get("/discipline-guard", Some(&user.token)).await;
+    let (status, body) = h.get("/discipline-guard/status", Some(&user.token)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"]["breached"], true);
     assert_eq!(body["state"]["breach_code"], "DAILY_LOSS_LIMIT");

@@ -40,7 +40,7 @@ The user can change thresholds (including deactivating the guard) **only while n
 
 ## API
 
-- `GET /discipline-guard` — `{ entitled, config, state, events }`
+- `GET /discipline-guard/status` — `{ entitled, config, state, events }`
 - `PUT /discipline-guard/config` — upsert configuration (requires paid plan)
 - `GET /discipline-guard/events?limit=50` — audit events
 

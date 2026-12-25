@@ -1,16 +1,37 @@
 :root { color-scheme: dark; }
-body.dg { margin: 0; }
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: #0f1114;
+  color: #dfe7f0;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  background:
+    radial-gradient(900px 360px at 70% -6%, rgba(242, 179, 92, 0.07), transparent 60%),
+    #0f1114;
+}
 .dg-top {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   display: flex; align-items: center; gap: 10px;
   padding: 12px 22px; border-bottom: 1px solid #26303d;
-  background: #0d1219; font: 14px/1.4 system-ui, sans-serif; color: #dfe7f0;
+  background: rgba(13, 18, 25, 0.94);
+  backdrop-filter: blur(8px);
+  font: 14px/1.4 system-ui, sans-serif; color: #dfe7f0;
 }
 .dg-brand { font-weight: 800; letter-spacing: .06em; color: #f2b35c; text-decoration: none; }
 .dg-slash { color: #556475; }
 .dg-crumb { font-weight: 600; }
 .dg-grow { flex: 1; }
-.dg-link, .dg-badge { color: #9fb0c3; text-decoration: none; font-size: 12px; }
-.dg-badge { border: 1px solid #334155; border-radius: 999px; padding: 4px 10px; }
+.dg-link { color: #c8d3df; text-decoration: none; font-size: 12px; border: 1px solid #3a4656; padding: 5px 10px; border-radius: 6px; }
+.dg-link:hover { color: #f2f5f8; border-color: #f2b35c66; }
+.dg-badge { color: #9fb0c3; font-size: 12px; border: 1px solid #334155; border-radius: 999px; padding: 4px 10px; }
 .dg-badge.on { color: #5eead4; border-color: #134e4a; background: #042f2e; }
 .dg-badge.off { color: #fca5a5; border-color: #7f1d1d; background: #450a0a; }
 

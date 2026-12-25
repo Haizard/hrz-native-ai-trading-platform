@@ -571,7 +571,8 @@ pub fn router(state: AppState) -> Router {
             "/indicator-workspaces/{id}/bot-drafts/{draft_id}/approve",
             post(indicator_workspace_routes::approve_bot_draft),
         )
-        .route("/discipline-guard", get(discipline_guard::get_status).put(discipline_guard::put_config))
+        .route("/discipline-guard/status", get(discipline_guard::get_status))
+        .route("/discipline-guard/config", put(discipline_guard::put_config))
         .route("/discipline-guard/events", get(discipline_guard::get_events))
         .route("/bots", get(bot_routes::list).post(bot_routes::create))
         .route(
