@@ -18,7 +18,7 @@ Bot sessions can lose money quickly through panic trading, revenge entries, over
 | `max_consecutive_losses` | `3` | 1–20 | Consecutive losing trades that trip the guard |
 | `panic_window_sec` | `600` | 60–86400 | Rolling window for panic-trade detection |
 | `panic_max_trades` | `3` | 1–50 | Closed trades in the window that trip the guard |
-| `cooldown_sec` | `900` | 0–86400 | Recorded cool-down after a breach |
+| `cooldown_sec` | `900` | 0–86400 | Enforced cool-down lock after a breach (also carried across daily reset while active) |
 | `daily_reset_utc_hour` | `0` | 0–23 | UTC hour when the trading day resets and a breach unlocks |
 
 The user can change thresholds (including deactivating the guard) **only while not actively breached**. There is no "override breach" endpoint; a breach unlocks automatically at the next daily reset.

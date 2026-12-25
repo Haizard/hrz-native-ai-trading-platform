@@ -74,7 +74,8 @@ pub async fn evaluate(
             breach_reason: None,
             breached_at: None,
             flattened: false,
-            cooldown_until: None,
+            // Carry forward an active cool-down across the daily reset boundary.
+            cooldown_until: db::discipline_guard::latest_cooldown_until(pool, user_id).await?,
             updated_at: now,
         });
     state.realized_r = stats.realized_r;
@@ -88,6 +89,17 @@ pub async fn evaluate(
                 .breach_reason
                 .clone()
                 .unwrap_or_else(|| "discipline guard breach".to_string()),
+        ))
+    } else if state.cooldown_until.is_some_and(|until| now < until) {
+        Some((
+            "COOLDOWN_ACTIVE".to_string(),
+            format!(
+                "Discipline guard cool-down is active until {}. Trading is locked until the cool-down ends.",
+                state
+                    .cooldown_until
+                    .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+                    .unwrap_or_else(|| "the configured cool-down".to_string())
+            ),
         ))
     } else {
         None

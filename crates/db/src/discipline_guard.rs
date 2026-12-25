@@ -255,6 +255,22 @@ pub async fn get_daily_state(
     row.as_ref().map(row_to_state).transpose()
 }
 
+/// Most recent active cooldown across the user's guard states (if any).
+pub async fn latest_cooldown_until(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<chrono::DateTime<Utc>>, DbError> {
+    let row = sqlx::query(
+        "SELECT cooldown_until FROM discipline_guard_daily_state \
+         WHERE user_id = $1 AND cooldown_until IS NOT NULL AND cooldown_until > now() \
+         ORDER BY cooldown_until DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|r| r.try_get("cooldown_until").ok()))
+}
+
 /// Persist a user's daily state (insert or update).
 pub async fn upsert_daily_state(
     pool: &PgPool,
