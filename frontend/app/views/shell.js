@@ -45,9 +45,9 @@
   const PAGES = NAV.filter((entry) => entry.kind === "page").map((entry) => entry.id);
   const PANELS = NAV.filter((entry) => entry.kind === "panel").map((entry) => entry.id);
   const TITLES = Object.fromEntries(NAV.map((entry) => [entry.id, entry.label]));
-  const INSPECTOR_TABS = ["ai", "indicator", "heatmap", "book", "trade", "details"];
+  const INSPECTOR_TABS = ["ai", "room", "indicator", "heatmap", "book", "trade", "details"];
   const INSPECTOR_VIEWS = {
-    ai: "pane-chat", indicator: "inspectorIndicator", heatmap: "inspectorHeatmap",
+    ai: "pane-chat", room: "pane-room", indicator: "inspectorIndicator", heatmap: "inspectorHeatmap",
     book: "pane-book", trade: "pane-trade", details: "pane-thesis",
   };
   const TAB_FROM_LEGACY = { chat: "ai", thesis: "details", book: "book", trade: "trade" };
