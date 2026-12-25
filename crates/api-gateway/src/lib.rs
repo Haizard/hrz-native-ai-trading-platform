@@ -59,6 +59,7 @@ pub mod chart_routes;
 pub mod chat_routes;
 pub mod community_routes;
 pub mod composition_codegen;
+pub mod symbol_room_routes;
 pub mod concept_routes;
 pub mod documents;
 pub mod dom;
@@ -387,10 +388,21 @@ pub fn router(state: AppState) -> Router {
             "/community/indicators/{slug}/update",
             post(community_routes::update),
         )
-        .route(
-            "/community/indicators/{slug}/report",
+                .route("/community/indicators/{slug}/report",
             post(community_routes::report),
         )
+        .route("/symbol-rooms/{symbol}/join", post(symbol_room_routes::join))
+        .route("/symbol-rooms/{symbol}/leave", post(symbol_room_routes::leave))
+        .route("/symbol-rooms/{symbol}/advocates", get(symbol_room_routes::advocates))
+        .route(
+            "/symbol-rooms/{symbol}/broadcast",
+            // Room messages may carry a shared chart image (base64 data URL,
+            // max 2 MB decoded); the default 2 MB JSON body cap is too tight.
+            post(symbol_room_routes::broadcast)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/symbol-rooms/{symbol}/messages", get(symbol_room_routes::history))
+        .route("/ws/symbol-room/{symbol}", get(symbol_room_routes::stream))
         .route("/candles", get(market_routes::candles))
         .route("/script-candles", get(market_routes::script_pool_candles))
         .route(
@@ -723,6 +735,8 @@ pub fn router(state: AppState) -> Router {
         // JSON 404 from the API rather than an HTML one from a directory
         // listing.
         .route("/", get(app_index))
+        .route("/symbol-chat", get(symbol_chat_page))
+        .route("/news", get(news_page))
         .route("/app.js", get(app_js))
         .route("/builder.js", get(builder_js))
         .route("/assets/{*path}", get(asset))
@@ -840,6 +854,40 @@ pub async fn app_index() -> Result<axum::response::Response, StatusCode> {
             (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         html,
+    )
+        .into_response())
+}
+
+/// The symbol chat rooms at `/symbol-chat`.
+///
+/// # Errors
+/// 404 when the page is not present beside the binary.
+pub async fn symbol_chat_page() -> Result<axum::response::Response, StatusCode> {
+    let bytes = read_frontend("symbol-chat.html")?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// The news and events blog at `/news`.
+///
+/// # Errors
+/// 404 when the page is not present beside the binary.
+pub async fn news_page() -> Result<axum::response::Response, StatusCode> {
+    let bytes = read_frontend("news.html")?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
     )
         .into_response())
 }

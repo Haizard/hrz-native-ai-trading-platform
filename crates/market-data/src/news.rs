@@ -14,6 +14,9 @@ pub struct NewsItem {
     pub source: String,
     /// The headline's title.
     pub title: String,
+    /// A short plain-text description from the feed (empty when the feed has none).
+    #[serde(default)]
+    pub summary: String,
     /// The link.
     pub url: String,
     /// Published, unix nanos when the feed says (0 when it does not).
@@ -259,6 +262,7 @@ pub fn parse_feed(xml: &str, source: &str) -> Vec<NewsItem> {
                 score: score_headline(&clean),
                 tags: tag_headline(&clean),
                 title: clean,
+                summary: extract_summary(chunk),
                 url: link.unwrap_or_default(),
                 published_ns: published.map(|p| parse_date(&p)).unwrap_or(0),
             });
@@ -283,6 +287,47 @@ fn extract_link(chunk: &str) -> Option<String> {
     let href = chunk[open..].find("href=\"")? + open + 6;
     let end = chunk[href..].find('"')? + href;
     Some(chunk[href..end].to_string())
+}
+
+/// The longest summary kept for one headline, in characters. A blog card and a
+/// chat teaser both show a short read, never the whole article.
+const MAX_SUMMARY_CHARS: usize = 240;
+
+/// Read a feed item's short description: `description` (RSS), `summary` or
+/// `content` (Atom), stripped of HTML and collapsed to one plain-text line.
+fn extract_summary(chunk: &str) -> String {
+    let raw = extract_tag(chunk, "description")
+        .or_else(|| extract_tag(chunk, "summary"))
+        .or_else(|| extract_tag(chunk, "content"))
+        .unwrap_or_default();
+    // Unwrap CDATA first: its `<![CDATA[` opener looks like an HTML tag.
+    let raw = raw.replace("<![CDATA[", "").replace("]]>", "");
+    let plain = clean_text(&strip_html(&raw));
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_SUMMARY_CHARS {
+        return collapsed;
+    }
+    let mut cut: String = collapsed.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Drop HTML tags from a feed description, keeping the text between them.
+fn strip_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn clean_text(raw: &str) -> String {
@@ -392,6 +437,7 @@ mod tests {
         let rss = r#"<?xml version="1.0"?><rss><channel>
             <item><title><![CDATA[Bitcoin surges past $100k]]></title>
             <link>https://example.com/1</link>
+            <description><![CDATA[<p>Bitcoin <b>surges</b> past $100k as inflows rise.</p>]]></description>
             <pubDate>Fri, 23 Oct 2026 12:00:00 GMT</pubDate></item>
             <item><title>Fed holds rates steady</title>
             <link>https://example.com/2</link></item>
@@ -401,15 +447,27 @@ mod tests {
         assert!(items[0].title.contains("Bitcoin surges"));
         assert!(items[0].score > 0.0);
         assert!(items[0].published_ns > 0, "the RFC 822 date parsed");
+        assert_eq!(items[0].summary, "Bitcoin surges past $100k as inflows rise.");
+        assert_eq!(items[1].summary, "", "a feed without a description has none");
         let atom = r#"<?xml version="1.0"?><feed>
             <entry><title>Ethereum upgrade approved</title>
             <link href="https://example.com/3" />
+            <summary>Validators approve the next upgrade &amp; schedule it.</summary>
             <published>2026-10-23T12:00:00Z</published></entry>
         </feed>"#;
         let items = parse_feed(atom, "test");
         assert_eq!(items.len(), 1);
         assert!(items[0].score > 0.0);
         assert!(items[0].published_ns > 0, "the RFC 3339 date parsed");
+        assert_eq!(items[0].summary, "Validators approve the next upgrade & schedule it.");
+    }
+
+    #[test]
+    fn a_long_summary_is_cut_to_a_short_read() {
+        let long = "word ".repeat(200);
+        let cut = extract_summary(&format!("<description>{long}</description>"));
+        assert!(cut.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]
@@ -418,6 +476,7 @@ mod tests {
             NewsItem {
                 source: "a".into(),
                 title: "Bitcoin surges".into(),
+                summary: String::new(),
                 url: String::new(),
                 published_ns: 0,
                 score: 1.0,
@@ -426,6 +485,7 @@ mod tests {
             NewsItem {
                 source: "b".into(),
                 title: "Stocks plunge".into(),
+                summary: String::new(),
                 url: String::new(),
                 published_ns: 0,
                 score: -1.0,
@@ -434,6 +494,7 @@ mod tests {
             NewsItem {
                 source: "c".into(),
                 title: "Committee meets".into(),
+                summary: String::new(),
                 url: String::new(),
                 published_ns: 0,
                 score: 0.0,

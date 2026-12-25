@@ -98,6 +98,12 @@
             title="Indicators" aria-expanded="false" disabled>
       <span data-icon="activity" data-icon-size="18"></span>
     </button>
+    <a class="topNav__btn" href="/symbol-chat" aria-label="Symbol rooms" title="Symbol rooms" target="_blank" rel="noopener">
+      <span data-icon="community" data-icon-size="18"></span>
+    </a>
+    <a class="topNav__btn" href="/news" aria-label="News and events" title="News and events" target="_blank" rel="noopener">
+      <span data-icon="calendar-days" data-icon-size="18"></span>
+    </a>
   </nav>
 
   <!--
@@ -3692,6 +3698,7 @@
     <div class="inspectorHead">
       <div class="hrz-tabs" id="inspectorTabs" role="tablist" aria-label="Inspector">
         <button role="tab" type="button" class="hrz-tab" data-inspector="ai" aria-selected="true">AI</button>
+        <button role="tab" type="button" class="hrz-tab" data-inspector="room" aria-selected="false" title="Symbol room chat for the active chart"><span class="tabFull">Room</span><span class="tabShort">Chat</span></button>
         <button role="tab" type="button" class="hrz-tab" data-inspector="indicator" aria-selected="false"><span class="tabFull">Indicator</span><span class="tabShort">Ind</span></button>
         <button role="tab" type="button" class="hrz-tab" data-inspector="heatmap" aria-selected="false"><span class="tabFull">Heatmap</span><span class="tabShort">Heat</span></button>
         <button role="tab" type="button" class="hrz-tab" data-inspector="book" aria-selected="false">Book</button>
@@ -3739,6 +3746,67 @@
           <div class="heatmapFamilies" id="heatmapFamilies"></div>
         </div>
       </section>
+      <!-- Symbol room chat: one room per symbol, for the active chart's symbol
+           (docs/26). Paid plans only; the script hides the composer and shows
+           the upgrade card when the server refuses the free plan. -->
+      <div class="pane" id="pane-room" hidden>
+        <section class="roomPanel" aria-label="Symbol room chat">
+          <header class="roomHead">
+            <div class="roomTitle"><span class="roomHash" aria-hidden="true">#</span><span id="roomSymbol">—</span></div>
+            <span class="roomMeta" id="roomMeta"></span>
+          </header>
+          <!-- Market news and upcoming events for this symbol, with a live
+               countdown and a reminder per event. Backed by /news/latest and
+               /econ/next; the full blog view is at /news. -->
+          <div class="roomNews" id="roomNews" hidden>
+            <div class="roomNewsHead">
+              <span class="roomNewsTitle">News &amp; events</span>
+              <a class="roomNewsAll" href="/news" target="_blank" rel="noopener">All news →</a>
+              <button type="button" class="roomNewsToggle" id="roomNewsToggle" aria-expanded="true" title="Hide news and events">−</button>
+            </div>
+            <div class="roomNewsBody" id="roomNewsBody">
+              <p class="roomReminderAlert" id="roomReminderAlert" hidden></p>
+              <div class="roomNewsEvents" id="roomNewsEvents"></div>
+              <div class="roomNewsPosts" id="roomNewsPosts"></div>
+              <p class="roomNewsEmpty" id="roomNewsEmpty" hidden>No news yet.</p>
+            </div>
+          </div>
+          <div class="roomLocked" id="roomLocked" hidden>
+            <p class="roomLockedTitle">Symbol chat is for paid subscribers</p>
+            <p class="roomLockedText">Upgrade to Core or a higher plan to join the room for this symbol.</p>
+            <button type="button" class="hrz-btn hrz-btn--primary hrz-btn--sm" id="roomUpgrade">See plans</button>
+          </div>
+          <div class="roomBody" id="roomBody">
+            <div class="roomMessages" id="roomMessages" role="log" aria-live="polite"></div>
+            <p class="roomEmpty" id="roomEmpty">No messages yet.</p>
+            <p class="roomError" id="roomError" hidden></p>
+            <p class="roomHint" id="roomHint"></p>
+            <form class="roomComposer" id="roomComposer">
+              <div class="roomAttach" id="roomAttach" hidden>
+                <img class="roomAttachPreview" id="roomAttachPreview" alt="Image to share" />
+                <span class="roomAttachLabel" id="roomAttachLabel">Chart image</span>
+                <button type="button" class="roomAttachRemove" id="roomAttachRemove" aria-label="Remove image" title="Remove image">×</button>
+              </div>
+              <div class="roomComposerRow">
+                <textarea id="roomInput" rows="2" placeholder="Share your read on this symbol…" aria-label="Room message"></textarea>
+                <button type="submit" class="hrz-btn hrz-btn--primary hrz-btn--sm" id="roomSend">Send</button>
+              </div>
+              <div class="roomComposerTools">
+                <input type="file" id="roomImageFile" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+                <button type="button" class="roomToolBtn" id="roomShareChart" title="Attach the chart you are looking at as an image">Share chart</button>
+                <button type="button" class="roomToolBtn" id="roomPickImage" title="Attach an image from your device">Image</button>
+                <span class="roomToolsHint">Image up to 2 MB</span>
+              </div>
+            </form>
+            <div class="roomActions">
+              <button type="button" class="hrz-btn hrz-btn--secondary hrz-btn--sm" id="roomJoin">Join room</button>
+              <button type="button" class="hrz-btn hrz-btn--ghost hrz-btn--sm" id="roomLeave" hidden>Leave</button>
+              <span class="roomSpacer"></span>
+              <span class="roomLive" id="roomLive"><span class="roomDot"></span><span id="roomLiveLabel">offline</span></span>
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
 
     <!--
@@ -4887,6 +4955,7 @@
 <script src="/assets/concept_shapes.js"></script>
 <script src="builder.js"></script>
 <script src="app.js"></script>
+<script src="/assets/chat/room_panel.js"></script>
 <script src="/assets/ui/workspace_polish.js"></script>
 </body>
 </html>

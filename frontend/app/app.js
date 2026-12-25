@@ -21310,6 +21310,18 @@ window.HRZApp = {
     return `Saved ${activePane.symbol()} ${activePane.timeframe()}.`;
   },
 
+  /// The active chart as an image data URL, for sharing in the symbol room.
+  ///
+  /// Same capture the screenshot and the agent use (opaque background,
+  /// downscaled to a readable edge); returns null when there is no chart or
+  /// the canvas refuses to encode.
+  captureActiveChart() {
+    if (!activePane) return null;
+    const shot = captureChart(activePane.canvas, activePane.timeframe());
+    if (!shot) return null;
+    return `data:${shot.media_type};base64,${shot.data}`;
+  },
+
   chartPalette: () => chartPalette(),
   // Both palettes, for whoever checks that a registry row is styled in each. The
   // engine's registry grows from a page, so the check has to read the palettes

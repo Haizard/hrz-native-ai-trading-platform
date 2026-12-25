@@ -147,6 +147,11 @@ pub use indicator_workspaces::{
     IndicatorAlertPreference, IndicatorBotDraftRow, IndicatorRevisionRow,
     IndicatorWorkspaceMessageRow, IndicatorWorkspaceRow,
 };
+pub use indicator_workspaces::{
+    broadcast_symbol_room_message, join_symbol_room, leave_symbol_room,
+    list_symbol_room_advocates, list_symbol_room_messages, symbol_room_advocate_exists,
+    SymbolRoomAdvocateRow, SymbolRoomMessageRow,
+};
 pub use live::{
     list_live_orders, open_live_orders, opted_in_venues, record_live_order, record_venue_opt_in,
     update_live_order, LiveOrderRow, TERMINAL_STATUSES,

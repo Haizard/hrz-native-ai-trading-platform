@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 use sqlx::{PgPool, Row};
+use tokio::sync::broadcast;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::error::DbError;
@@ -388,6 +390,271 @@ pub async fn list_indicator_workspace_messages(
     messages.reverse();
     Ok(messages)
 }
+
+/// List every advocate for a symbol room.
+///
+/// A symbol room is `indicator_workspaces` filtered by symbol, joined to the
+/// workspace and the advocates table. The list is ordered by join time so the
+/// oldest advocates surface first.
+pub async fn list_symbol_room_advocates(
+    pool: &PgPool,
+    symbol: &str,
+) -> Result<Vec<SymbolRoomAdvocateRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT a.user_id, a.workspace_id, a.joined_at \
+         FROM symbol_room_advocates a \
+         JOIN indicator_workspaces w ON w.id = a.workspace_id \
+         WHERE w.symbol = $1 \
+         ORDER BY a.joined_at ASC",
+    )
+    .bind(symbol)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok::<SymbolRoomAdvocateRow, DbError>(SymbolRoomAdvocateRow {
+                user_id: row.try_get("user_id")?,
+                workspace_id: row.try_get("workspace_id")?,
+                joined_at: dt_to_ns(row.try_get("joined_at")?),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// Whether a user is already advocating in a symbol room.
+///
+/// Used by the join route to refuse duplicate joins.
+pub async fn symbol_room_advocate_exists(
+    pool: &PgPool,
+    user_id: Uuid,
+    symbol: &str,
+) -> Result<bool, DbError> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM symbol_room_advocates a \
+         JOIN indicator_workspaces w ON w.id = a.workspace_id \
+         WHERE a.user_id = $1 AND w.symbol = $2",
+    )
+    .bind(user_id)
+    .bind(symbol)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+/// Join a symbol room as an advocate, creating the workspace and message in
+/// one transaction.
+///
+/// Returns the created advocate row so the caller can render the joined state.
+pub async fn join_symbol_room(
+    pool: &PgPool,
+    user_id: Uuid,
+    symbol: &str,
+    workspace_name: &str,
+    first_message: &str,
+) -> Result<Option<SymbolRoomAdvocateRow>, DbError> {
+    let mut tx = pool.begin().await?;
+    // The workspace is the room's anchor: one per symbol per advocate. Look
+    // first rather than ON CONFLICT: `indicator_workspaces` has no unique
+    // constraint on (user_id, symbol), and a reverting re-join must reuse the
+    // workspace the user already has for that symbol.
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM indicator_workspaces WHERE user_id = $1 AND symbol = $2 \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(symbol.to_uppercase())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let workspace_id: Uuid = match existing {
+        Some(id) => {
+            sqlx::query("UPDATE indicator_workspaces SET name = $2, updated_at = now() WHERE id = $1")
+                .bind(id)
+                .bind(workspace_name)
+                .execute(&mut *tx)
+                .await?;
+            id
+        }
+        None => sqlx::query_scalar(
+            "INSERT INTO indicator_workspaces (user_id, name, symbol, timeframe, memory) \
+             VALUES ($1, $2, $3, '1m', $4) RETURNING id",
+        )
+        .bind(user_id)
+        .bind(workspace_name)
+        .bind(symbol.to_uppercase())
+        .bind(serde_json::json!({}))
+        .fetch_one(&mut *tx)
+        .await?,
+    };
+    // The first message seeds the room transcript, once: a re-join is not a
+    // second introduction.
+    let already: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM symbol_room_advocates WHERE user_id = $1 AND symbol = $2",
+    )
+    .bind(user_id)
+    .bind(symbol.to_uppercase())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if already.is_none() && !first_message.trim().is_empty() {
+        // `kind = 'broadcast'` because the room transcript is the union of
+        // broadcast rows; the join message is the first one.
+        sqlx::query(
+            "INSERT INTO indicator_workspace_messages (workspace_id, role, kind, content, payload) \
+             VALUES ($1, 'user', 'broadcast', $2, $3)",
+        )
+        .bind(workspace_id)
+        .bind(first_message.trim())
+        .bind(serde_json::json!({}))
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Record the advocacy link.
+    let advocate = sqlx::query(
+        "INSERT INTO symbol_room_advocates (user_id, workspace_id, symbol, joined_at) \
+         VALUES ($1, $2, $3, now()) \
+         ON CONFLICT (user_id, symbol) DO UPDATE SET workspace_id = EXCLUDED.workspace_id, joined_at = now() \
+         RETURNING user_id, workspace_id, joined_at",
+    )
+    .bind(user_id)
+    .bind(workspace_id)
+    .bind(symbol.to_uppercase())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(SymbolRoomAdvocateRow {
+        user_id: advocate.try_get("user_id")?,
+        workspace_id: advocate.try_get("workspace_id")?,
+        joined_at: dt_to_ns(advocate.try_get("joined_at")?),
+    }))
+}
+
+/// A symbol room advocate.
+///
+/// One row per (user, symbol): a user joins a symbol's room once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolRoomAdvocateRow {
+    /// The advocating user.
+    pub user_id: Uuid,
+    /// The workspace that anchors the room.
+    pub workspace_id: Uuid,
+    /// When the user joined.
+    pub joined_at: i64,
+}
+
+/// Leave a symbol room.
+///
+/// Removes the advocacy link. The workspace and its messages remain owned by
+/// the user and are not deleted.
+pub async fn leave_symbol_room(
+    pool: &PgPool,
+    user_id: Uuid,
+    symbol: &str,
+) -> Result<bool, DbError> {
+    let removed = sqlx::query(
+        "DELETE FROM symbol_room_advocates a \
+         USING indicator_workspaces w \
+         WHERE a.user_id = $1 AND a.symbol = $2 AND w.id = a.workspace_id AND w.user_id = $1",
+    )
+    .bind(user_id)
+    .bind(symbol.to_uppercase())
+    .execute(pool)
+    .await?;
+    Ok(removed.rows_affected() > 0)
+}
+
+/// Broadcast a message into a symbol room.
+///
+/// The message is written to the advocate's workspace transcript so every
+/// advocate sees the same history. The broadcast sink is delivered by the
+/// gateway route.
+pub async fn broadcast_symbol_room_message(
+    pool: &PgPool,
+    user_id: Uuid,
+    symbol: &str,
+    content: &str,
+    payload: &Value,
+) -> Result<Option<IndicatorWorkspaceMessageRow>, DbError> {
+    let workspace_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT a.workspace_id FROM symbol_room_advocates a \
+         JOIN indicator_workspaces w ON w.id = a.workspace_id \
+         WHERE a.user_id = $1 AND w.symbol = $2",
+    )
+    .bind(user_id)
+    .bind(symbol.to_uppercase())
+    .fetch_optional(pool)
+    .await?;
+    let workspace_id = match workspace_id {
+        Some(id) => id,
+        None => return Ok(None),
+    };
+    create_indicator_workspace_message(
+        pool,
+        user_id,
+        workspace_id,
+        "user",
+        "broadcast",
+        content,
+        payload,
+    )
+    .await
+}
+
+/// One message in a symbol room's public transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolRoomMessageRow {
+    /// The author.
+    pub user_id: Uuid,
+    /// The message text.
+    pub content: String,
+    /// An attached image as a data URL (`payload.attachment`), when the sender
+    /// shared a chart or other picture with the message.
+    pub attachment: Option<String>,
+    /// When it was sent, unix nanos.
+    pub sent_at: i64,
+}
+
+/// The newest messages of a symbol room, oldest first.
+///
+/// Broadcasts are stored as `kind = 'broadcast'` rows in each advocate's
+/// workspace, so the room's transcript is the union of its advocates' rows for
+/// that symbol. Bounded by `limit`, newest last so a client can append them.
+pub async fn list_symbol_room_messages(
+    pool: &PgPool,
+    symbol: &str,
+    limit: i64,
+) -> Result<Vec<SymbolRoomMessageRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT a.user_id, m.content, m.payload, m.created_at \
+         FROM indicator_workspace_messages m \
+         JOIN indicator_workspaces w ON w.id = m.workspace_id \
+         JOIN symbol_room_advocates a ON a.user_id = w.user_id AND a.symbol = w.symbol \
+         WHERE w.symbol = $1 AND m.kind = 'broadcast' \
+         ORDER BY m.created_at DESC LIMIT $2",
+    )
+    .bind(symbol.to_uppercase())
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut messages = rows
+        .iter()
+        .map(|row| {
+            let payload: Value = row.try_get("payload")?;
+            Ok::<SymbolRoomMessageRow, DbError>(SymbolRoomMessageRow {
+                user_id: row.try_get("user_id")?,
+                content: row.try_get("content")?,
+                attachment: payload
+                    .get("attachment")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+                sent_at: dt_to_ns(row.try_get("created_at")?),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    messages.reverse();
+    Ok(messages)
+}
+
 
 /// Update compact workspace memory after a successful generation turn.
 pub async fn update_indicator_workspace_memory(

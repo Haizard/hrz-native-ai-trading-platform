@@ -195,6 +195,10 @@ pub struct Features {
     pub priority_support: bool,
     /// A dedicated onboarding session.
     pub dedicated_onboarding: bool,
+    /// Symbol chat rooms: one room per symbol, with Telegram signal forwarding.
+    ///
+    /// Every paid plan carries it; Free does not.
+    pub symbol_rooms: bool,
     /// What the community indicator library allows.
     ///
     /// The library is open to every plan, the way a public script library is:
@@ -259,6 +263,7 @@ pub const PLANS: [Plan; 5] = [
             byo_model_key: false,
             priority_support: false,
             dedicated_onboarding: false,
+            symbol_rooms: false,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -289,6 +294,7 @@ pub const PLANS: [Plan; 5] = [
             byo_model_key: false,
             priority_support: false,
             dedicated_onboarding: false,
+            symbol_rooms: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -319,6 +325,7 @@ pub const PLANS: [Plan; 5] = [
             byo_model_key: false,
             priority_support: true,
             dedicated_onboarding: false,
+            symbol_rooms: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -349,6 +356,7 @@ pub const PLANS: [Plan; 5] = [
             byo_model_key: true,
             priority_support: true,
             dedicated_onboarding: false,
+            symbol_rooms: true,
             community_indicators: CommunityIndicators::Included,
         },
     },
@@ -379,6 +387,7 @@ pub const PLANS: [Plan; 5] = [
             byo_model_key: true,
             priority_support: true,
             dedicated_onboarding: true,
+            symbol_rooms: true,
             community_indicators: CommunityIndicators::Priority,
         },
     },
@@ -413,6 +422,8 @@ pub enum Feature {
     ByoModelKey,
     /// Any live bot at all.
     LiveBots,
+    /// Symbol chat rooms, carried by every paid plan.
+    SymbolRooms,
 }
 
 impl Feature {
@@ -424,6 +435,7 @@ impl Feature {
             Self::AdvancedOrderflow => "orderflow_advanced",
             Self::ByoModelKey => "byo_model_key",
             Self::LiveBots => "live_bots",
+            Self::SymbolRooms => "symbol_rooms",
         }
     }
 
@@ -431,7 +443,7 @@ impl Feature {
     #[must_use]
     pub const fn minimum_plan(self) -> PlanId {
         match self {
-            Self::Orderflow => PlanId::Core,
+            Self::Orderflow | Self::SymbolRooms => PlanId::Core,
             Self::AdvancedOrderflow | Self::ByoModelKey | Self::LiveBots => PlanId::Pro,
         }
     }
@@ -447,6 +459,7 @@ impl Feature {
             Self::AdvancedOrderflow => features.orderflow_advanced,
             Self::ByoModelKey => features.byo_model_key,
             Self::LiveBots => false,
+            Self::SymbolRooms => features.symbol_rooms,
         }
     }
 }
@@ -586,6 +599,14 @@ mod tests {
         assert_eq!(free.limits.max_live_bots, 0);
         assert!(!free.features.orderflow);
         assert!(!free.features.orderflow_advanced);
+    }
+
+    #[test]
+    fn symbol_rooms_are_on_every_paid_plan_and_off_free() {
+        assert!(!plan(PlanId::Free).features.symbol_rooms);
+        for plan in catalog().iter().filter(|plan| plan.id.is_paid()) {
+            assert!(plan.features.symbol_rooms, "{} lacks symbol rooms", plan.name);
+        }
     }
 
     #[test]

@@ -756,6 +756,38 @@ fn next_in_table(dates: &[&str], now_ns: i64) -> Option<i64> {
         .find(|ns| *ns > now_ns)
 }
 
+/// A release kind's reader-facing name and one-line description, for the
+/// news page and the room's event rows.
+fn release_catalog(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "claims" => (
+            "US Initial Jobless Claims",
+            "Weekly count of new unemployment benefit claims. A lower number is stronger for the US dollar.",
+        ),
+        "nfp" => (
+            "US Non-Farm Payrolls",
+            "Monthly change in US jobs outside farming. It moves the dollar, gold and crypto.",
+        ),
+        "cpi" => (
+            "US Consumer Price Index",
+            "Monthly inflation report. Hotter inflation usually means higher rates and a weaker crypto market.",
+        ),
+        "fomc" => (
+            "Fed Rate Decision (FOMC)",
+            "The Federal Reserve's interest-rate decision. The main driver of the dollar and risk assets.",
+        ),
+        "pce" => (
+            "US Core PCE Inflation",
+            "The Fed's preferred inflation measure, released at the end of the month.",
+        ),
+        "gdp" => (
+            "US GDP Growth (advance)",
+            "Quarterly growth of the US economy, first estimate.",
+        ),
+        _ => ("Economic release", "A scheduled economic data release."),
+    }
+}
+
 /// `GET /econ/next`: every kind's next release, as the engine knows its
 /// schedule -- the countdown's data. NFP first-Friday; CPI ~mid-month;
 /// claims every Thursday; PCE end-of-month; FOMC the published table.
@@ -788,15 +820,25 @@ pub async fn next(State(_state): State<AppState>) -> Json<serde_json::Value> {
     let pce_next = econ::next_nfp_release(now_ns) + 21 * DAY_NS;
     let fomc_next = next_in_table(FOMC_2026_DATES, now_ns);
     let gdp_next = next_in_table(GDP_DATES, now_ns);
+    let row = |kind: &str, next_ns: Option<i64>, rule: &str| {
+        let (name, description) = release_catalog(kind);
+        serde_json::json!({
+            "kind": kind,
+            "next_ns": next_ns,
+            "rule": rule,
+            "name": name,
+            "description": description,
+        })
+    };
     Json(serde_json::json!({
         "now_ns": now_ns,
         "releases": [
-            { "kind": "claims", "next_ns": claims_next, "rule": "every Thursday, 08:30 ET" },
-            { "kind": "nfp", "next_ns": econ::next_nfp_release(now_ns), "rule": "first Friday, 08:30 ET" },
-            { "kind": "cpi", "next_ns": cpi_next, "rule": "mid-month, 08:30 ET (approximate, documented)" },
-            { "kind": "fomc", "next_ns": fomc_next, "rule": "the Fed's published table, 14:00 ET" },
-            { "kind": "pce", "next_ns": pce_next, "rule": "end of month, 08:30 ET (approximate, documented)" },
-            { "kind": "gdp", "next_ns": gdp_next, "rule": "quarter end + four weeks, 08:30 ET (published table)" },
+            row("claims", Some(claims_next), "every Thursday, 08:30 ET"),
+            row("nfp", Some(econ::next_nfp_release(now_ns)), "first Friday, 08:30 ET"),
+            row("cpi", Some(cpi_next), "mid-month, 08:30 ET (approximate, documented)"),
+            row("fomc", fomc_next, "the Fed's published table, 14:00 ET"),
+            row("pce", Some(pce_next), "end of month, 08:30 ET (approximate, documented)"),
+            row("gdp", gdp_next, "quarter end + four weeks, 08:30 ET (published table)"),
         ],
         "note": "the countdown arms you at T-0; the number itself lands when the source publishes it, and the engine reads it the moment the API has it. No API front-runs the wire.",
     }))
@@ -953,4 +995,20 @@ pub async fn reaction(
             "note": "the headline is information; this is the market's own answer. Confirmation is a state, not a candle count -- the quant layer reads this report and waits for its own rules.",
         },
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_scheduled_kind_has_a_name_and_description() {
+        for kind in ["claims", "nfp", "cpi", "fomc", "pce", "gdp"] {
+            let (name, description) = release_catalog(kind);
+            assert!(!name.is_empty(), "{kind} has no name");
+            assert!(description.len() > 20, "{kind} has no description");
+        }
+        let (fallback, _) = release_catalog("something-else");
+        assert_eq!(fallback, "Economic release");
+    }
 }
