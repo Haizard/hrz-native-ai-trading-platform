@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Symbol Rooms · HRZ</title>
+  <link rel="stylesheet" href="/assets/styles/tokens.css" />
+  <link rel="stylesheet" href="/assets/chat/symchat.css" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+</head>
+<body class="sc">
+  <header class="sc-top">
+    <a class="sc-brand" href="/">HRZ</a>
+    <span class="sc-slash">/</span>
+    <span class="sc-crumb">Symbol Rooms</span>
+    <span class="sc-tagline">One room per symbol · paid plans</span>
+    <span class="sc-grow"></span>
+    <span class="sc-pill" id="tgPill" title="Signals sent from a room are forwarded to the deployment's Telegram bot when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set.">
+      <span class="sc-dot" id="tgDot"></span>Telegram bridge
+    </span>
+    <a class="sc-link" href="/">Open terminal</a>
+  </header>
+
+  <main class="sc-main">
+    <aside class="sc-rail" aria-label="Symbols">
+      <div class="sc-rail-head">
+        <span>Symbols</span>
+        <span class="sc-count" id="symbolCount"></span>
+      </div>
+      <div class="sc-symbol-list" id="symbolList">
+        <p class="sc-empty">Loading symbols…</p>
+      </div>
+      <form class="sc-symbol-add" id="symbolAddForm">
+        <input id="symbolAddInput" placeholder="Add symbol" autocomplete="off" spellcheck="false" />
+        <button type="submit" aria-label="Open room for symbol">+</button>
+      </form>
+    </aside>
+
+    <section class="sc-room" aria-label="Room">
+      <header class="sc-room-head">
+        <div class="sc-room-id">
+          <span class="sc-room-hash">#</span>
+          <h1 id="roomSymbol">—</h1>
+          <span class="sc-room-meta" id="roomMeta"></span>
+        </div>
+        <div class="sc-room-actions">
+          <span class="sc-live" id="liveState"><span class="sc-dot"></span><span id="liveLabel">offline</span></span>
+          <button type="button" class="sc-btn sc-btn--primary" id="joinBtn">Join room</button>
+          <button type="button" class="sc-btn sc-btn--ghost" id="leaveBtn" hidden>Leave</button>
+        </div>
+      </header>
+
+      <div class="sc-messages" id="messages" role="log" aria-live="polite">
+        <div class="sc-welcome" id="welcome">
+          <div class="sc-welcome-mark">#</div>
+          <h2 id="welcomeTitle">Pick a symbol</h2>
+          <p id="welcomeText">Every symbol has one room for paid subscribers. Traders in the room discuss the setup for that symbol, and signal messages can be forwarded to the Telegram bot.</p>
+        </div>
+      </div>
+
+      <form class="sc-composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Share your read on this symbol…" disabled></textarea>
+        <button type="submit" class="sc-btn sc-btn--primary" id="sendBtn" disabled>Send</button>
+      </form>
+      <p class="sc-composer-hint" id="composerHint">Join the room to send messages.</p>
+    </section>
+
+    <aside class="sc-side" aria-label="Room details">
+      <section class="sc-card" id="authCard">
+        <h3>Session</h3>
+        <div id="authBody"><p class="sc-muted">Checking session…</p></div>
+      </section>
+
+      <section class="sc-card">
+        <h3>In this room</h3>
+        <div id="advocates" class="sc-advocates"><p class="sc-muted">No one yet.</p></div>
+      </section>
+
+      <section class="sc-card">
+        <h3>Telegram signals</h3>
+        <p class="sc-muted">
+          A message that starts with the signal prefix is forwarded to the
+          Telegram bot as <span class="sc-mono">[SYMBOL] signal</span>.
+          If the deployment sets no prefix, every room message is forwarded.
+        </p>
+        <div class="sc-tg-preview" id="tgPreview">
+          <span class="sc-mono" id="tgPreviewSymbol">[BTCUSDT]</span>
+          <span id="tgPreviewText">Set TELEGRAM_SIGNAL_PREFIX to filter.</span>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <div class="sc-modal" id="joinModal" hidden>
+    <form class="sc-modal-card" id="joinForm">
+      <h2 id="joinTitle">Join the room</h2>
+      <p class="sc-muted">Joining opens your own workspace for this symbol and adds you to the room.</p>
+      <label>Workspace name
+        <input id="joinWorkspace" placeholder="BTCUSDT room" autocomplete="off" />
+      </label>
+      <label>First message
+        <textarea id="joinFirst" rows="3" placeholder="What are you watching on this symbol?"></textarea>
+      </label>
+      <p class="sc-error" id="joinError"></p>
+      <div class="sc-modal-actions">
+        <button type="button" class="sc-btn sc-btn--ghost" id="joinCancel">Cancel</button>
+        <button type="submit" class="sc-btn sc-btn--primary">Join room</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="sc-toast" id="toast" hidden></div>
+
+  <script src="/assets/chat/symbol_chat.js"></script>
+</body>
+</html>
