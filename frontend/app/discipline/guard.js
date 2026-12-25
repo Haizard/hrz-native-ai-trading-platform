@@ -65,23 +65,28 @@
     const box = $("dgEvents");
     box.replaceChildren();
     if (!events.length) {
-      const p = document.createElement("p");
-      p.className = "dg-muted";
-      p.textContent = "No events yet.";
+      const p = document.createElement("div");
+      p.className = "dg-eventsEmpty";
+      p.textContent = "No guard events yet.";
       box.append(p);
       return;
     }
+    const table = document.createElement("table");
+    table.className = "dg-table";
+    table.innerHTML = "<thead><tr><th>Time</th><th>Event</th><th>Detail</th></tr></thead><tbody></tbody>";
+    const tbody = table.querySelector("tbody");
     for (const ev of events) {
-      const row = document.createElement("div");
-      row.className = "dg-event";
-      row.innerHTML = `<span class="t"></span><span class="k"></span><span class="m"></span>`;
-      row.querySelector(".t").textContent = (ev.created_at || "").replace("T", " ").slice(0, 19) + "Z";
-      const k = row.querySelector(".k");
-      k.textContent = ev.event_type || (ev.breach_code || "event");
-      k.classList.add(ev.event_type);
-      row.querySelector(".m").textContent = ev.reason || "";
-      box.append(row);
+      const tr = document.createElement("tr");
+      const kind = ev.event_type || ev.breach_code || "event";
+      tr.innerHTML = `<td class="t"></td><td><span class="dg-pill"></span></td><td class="m"></td>`;
+      tr.querySelector(".t").textContent = (ev.created_at || "").replace("T", " ").slice(0, 19) + "Z";
+      const pill = tr.querySelector(".dg-pill");
+      pill.textContent = kind;
+      pill.classList.add(kind);
+      tr.querySelector(".m").textContent = ev.reason || "";
+      tbody.append(tr);
     }
+    box.append(table);
   }
 
   async function refresh() {

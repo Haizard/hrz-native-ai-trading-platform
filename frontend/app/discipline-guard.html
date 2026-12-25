@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -10,7 +10,7 @@
 </head>
 <body class="dg">
   <header class="dg-top">
-    <a class="dg-brand" href="/">HRZ</a>
+    <a class="dg-brand" href="/">H<span>RZ</span></a>
     <span class="dg-slash">/</span>
     <span class="dg-crumb">Discipline Guard</span>
     <span class="dg-grow"></span>
@@ -19,23 +19,33 @@
   </header>
 
   <main class="dg-main">
-    <section class="dg-intro">
-      <h1>Discipline Guard</h1>
-      <p>
-        A paid capital-protection package for your paper and live bots. You set the limits;
-        once active they are <strong>enforced</strong>. On a breach the platform blocks new bots
-        and resumes, kills every active bot, and flattens open positions until the next daily reset.
-        There is no manual override of an active breach.
-      </p>
-      <p class="dg-upgrade" id="dgUpgrade" hidden>
-        Discipline Guard is included with paid plans (Core and above). Upgrade your subscription to activate it.
-      </p>
+    <section class="dg-hero">
+      <div>
+        <h1>Discipline Guard</h1>
+        <p>
+          Capital-protection rules for your paper and live bots. You define the limits &mdash;
+          when active, they are <strong>hard-enforced</strong>. On a breach the platform blocks new bots
+          and resumes, kills every active bot, and flattens open positions until the next daily reset.
+          No manual override during an active breach.
+        </p>
+      </div>
+      <div class="dg-heroMeta">
+        <span class="label">Scope</span>
+        <span class="value">All your bots · Paper + Live</span>
+      </div>
     </section>
+
+    <p class="dg-upgrade" id="dgUpgrade" hidden>
+      Discipline Guard is included with paid plans (Core and above). Upgrade your subscription to activate it.
+    </p>
 
     <div class="dg-grid">
       <section class="dg-card">
         <div class="dg-cardHead">
-          <h2>Today's guard status</h2>
+          <div>
+            <h2>Account protection status</h2>
+            <div class="dg-sub">Live daily metrics for the current trading day</div>
+          </div>
           <span class="dg-day" id="dgDay"></span>
         </div>
         <div class="dg-stats" id="dgStats">
@@ -44,52 +54,79 @@
           <div class="dg-stat"><span>Consecutive losses</span><strong id="dgConsec">—</strong></div>
           <div class="dg-stat"><span>Locked</span><strong id="dgLocked">—</strong></div>
         </div>
-        <p class="dg-reason" id="dgReason" hidden></p>
-        <p class="dg-muted" id="dgResetNote"></p>
+        <div class="dg-statusBlock">
+          <p class="dg-reason" id="dgReason" hidden></p>
+          <p class="dg-muted" id="dgResetNote">Daily reset at 00:00 UTC. Breaches unlock automatically at the next reset; there is no manual override.</p>
+        </div>
       </section>
 
       <section class="dg-card">
         <div class="dg-cardHead">
-          <h2>Your rules</h2>
-          <label class="dg-switch">
+          <div>
+            <h2>Risk rules</h2>
+            <div class="dg-sub">Applied to every bot you own when the guard is active</div>
+          </div>
+          <label class="dg-switch" title="Enable or disable the guard">
             <input type="checkbox" id="dgEnabled" />
+            <span class="dg-switchTrack" aria-hidden="true"></span>
             <span>Guard active</span>
           </label>
         </div>
         <form id="dgForm" class="dg-form">
-          <label>Daily max loss (R)
-            <input type="number" id="dgMaxLoss" min="0.5" max="20" step="0.5" value="3" />
-            <small>Maximum realized loss in R in one trading day before flatten.</small>
-          </label>
-          <label>Max trades per day
-            <input type="number" id="dgMaxTrades" min="1" max="100" step="1" value="8" />
-            <small>Overtrading cap across all your bots.</small>
-          </label>
-          <label>Max consecutive losses
-            <input type="number" id="dgConsecLoss" min="1" max="20" step="1" value="3" />
-            <small>Revenge-trade circuit breaker.</small>
-          </label>
-          <label>Panic window (seconds)
-            <input type="number" id="dgPanicWin" min="60" max="86400" step="60" value="600" />
-          </label>
-          <label>Trades in panic window
-            <input type="number" id="dgPanicMax" min="1" max="50" step="1" value="3" />
-          </label>
-          <label>Cool-down (seconds)
-            <input type="number" id="dgCooldown" min="0" max="86400" step="60" value="900" />
-          </label>
-          <label>Daily reset (UTC hour, 0–23)
-            <input type="number" id="dgResetHour" min="0" max="23" step="1" value="0" />
-          </label>
-          <p class="dg-error" id="dgError" hidden></p>
-          <button type="submit" class="dg-btn" id="dgSave">Save and apply</button>
+          <div class="dg-formGrid">
+            <div class="dg-field">
+              <label for="dgMaxLoss">Daily max loss (R)</label>
+              <input type="number" id="dgMaxLoss" min="0.5" max="20" step="0.5" value="3" />
+              <small>Maximum realized loss in R in one trading day before flatten.</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgMaxTrades">Max trades per day</label>
+              <input type="number" id="dgMaxTrades" min="1" max="100" step="1" value="8" />
+              <small>Overtrading cap across all your bots.</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgConsecLoss">Max consecutive losses</label>
+              <input type="number" id="dgConsecLoss" min="1" max="20" step="1" value="3" />
+              <small>Revenge-trade circuit breaker.</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgResetHour">Daily reset (UTC hour)</label>
+              <input type="number" id="dgResetHour" min="0" max="23" step="1" value="0" />
+              <small>Trading-day boundary (0–23 UTC).</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgPanicWin">Panic window (seconds)</label>
+              <input type="number" id="dgPanicWin" min="60" max="86400" step="60" value="600" />
+              <small>Rolling window for rapid-fire trade detection.</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgPanicMax">Trades in panic window</label>
+              <input type="number" id="dgPanicMax" min="1" max="50" step="1" value="3" />
+              <small>Max closed trades allowed inside the panic window.</small>
+            </div>
+            <div class="dg-field">
+              <label for="dgCooldown">Cool-down (seconds)</label>
+              <input type="number" id="dgCooldown" min="0" max="86400" step="60" value="900" />
+              <small>Recorded cool-down after a breach is triggered.</small>
+            </div>
+          </div>
+          <div class="dg-formFooter">
+            <button type="submit" class="dg-btn" id="dgSave">Save and apply</button>
+            <p class="dg-error" id="dgError" hidden></p>
+          </div>
         </form>
       </section>
     </div>
 
     <section class="dg-card">
-      <div class="dg-cardHead"><h2>Guard log</h2><button type="button" class="dg-ghost" id="dgRefresh">Refresh</button></div>
-      <div class="dg-events" id="dgEvents"><p class="dg-muted">No events yet.</p></div>
+      <div class="dg-cardHead">
+        <div>
+          <h2>Guard log</h2>
+          <div class="dg-sub">Breach, block, flatten, and configuration events</div>
+        </div>
+        <button type="button" class="dg-ghost" id="dgRefresh">Refresh</button>
+      </div>
+      <div class="dg-events" id="dgEvents"><div class="dg-eventsEmpty">No events yet.</div></div>
     </section>
   </main>
 
