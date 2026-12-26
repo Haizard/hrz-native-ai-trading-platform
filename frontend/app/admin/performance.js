@@ -978,7 +978,9 @@
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
-        out.textContent = 'Search failed: ' + (body.message || body.error || res.status);
+        const msg = (body && body.error && (body.error.message || body.error.code))
+          || body.message || body.code || JSON.stringify(body);
+        out.textContent = 'Search failed: ' + msg;
         return;
       }
       const best = body.best;

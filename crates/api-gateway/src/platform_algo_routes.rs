@@ -3083,7 +3083,7 @@ pub struct PlatformSearchRequest {
 }
 
 async fn load_backtest_series(
-    database: &db::Database,
+    state: &AppState,
     symbols: &[String],
     ladder: &[Timeframe],
     lookback_bars: usize,
@@ -3095,16 +3095,17 @@ async fn load_backtest_series(
         for tf in ladder {
             let tf_nanos = tf.nanos();
             let from_ns = now_ns.saturating_sub(tf_nanos.saturating_mul(lookback_bars as i64 + 10));
-            let candles = db::repositories::load_candles(
-                database.pool(),
-                symbol,
-                *tf,
-                from_ns,
-                now_ns,
-            )
-            .await
-            .map_err(|e| ApiError::internal(format!("load candles failed for {symbol} {}: {e}", timeframe_label(*tf))))?;
-            series.push((*tf, candles));
+            let window = state
+                .windows
+                .candles(symbol, *tf, from_ns, now_ns)
+                .await
+                .map_err(|e| {
+                    ApiError::internal(format!(
+                        "load candles failed for {symbol} {}: {e}",
+                        timeframe_label(*tf)
+                    ))
+                })?;
+            series.push((*tf, window.candles));
         }
         out.insert(symbol.clone(), series);
     }
@@ -3150,7 +3151,7 @@ pub async fn backtest(
     let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
     let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
     let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
-    let series = load_backtest_series(&database, &symbols, &ladder, lookback_bars).await?;
+    let series = load_backtest_series(&state, &symbols, &ladder, lookback_bars).await?;
     let candidate = req.candidate.unwrap_or_else(|| platform_algo::StrategyCandidate {
         name: "current_bot_config".to_string(),
         slave_ids: bot
@@ -3201,7 +3202,7 @@ pub async fn backtest_search(
     let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
     let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
     let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
-    let series = load_backtest_series(&database, &symbols, &ladder, lookback_bars).await?;
+    let series = load_backtest_series(&state, &symbols, &ladder, lookback_bars).await?;
     let request = platform_algo::SearchRequest {
         symbols: symbols.clone(),
         ladder: ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect(),
