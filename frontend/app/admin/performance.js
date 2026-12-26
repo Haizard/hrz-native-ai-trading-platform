@@ -1145,32 +1145,52 @@
     if (kind === 'ok') {
       renderResult(result || {});
     } else if (kind === 'cancelled') {
-      out.textContent = 'Search cancelled.';
+      out.replaceChildren(makeEl('div', 'pa-empty', 'Search cancelled.'));
     } else {
-      out.textContent = 'Search failed: ' + (message || 'Unknown error.');
+      out.replaceChildren(makeEl('div', 'pa-empty', 'Search failed: ' + (message || 'Unknown error.')));
     }
   }
 
-  function renderResult(body) {
-    const best = body.best;
-    if (stats) {
-      stats.replaceChildren();
-      const items = [
-        ['Evaluated', body.evaluated ?? 0],
-        ['Best', best ? best.name : '-'],
-        ['Net return', best ? (Number(best.net_return_pct).toFixed(2) + '%') : '-'],
-        ['Max DD', best ? (Number(best.max_drawdown_pct).toFixed(2) + '%') : '-'],
-        ['Trades', best ? best.trades : '-'],
-      ];
-      for (const [k, v] of items) {
-        const span = document.createElement('span');
-        span.className = 'pa-pill';
-        span.textContent = k + ': ' + v;
-        stats.append(span);
-      }
+  function makeEl(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function fmtSignedPct(value, digits) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '-';
+    return (n >= 0 ? '+' : '') + n.toFixed(digits == null ? 2 : digits) + '%';
+  }
+
+  function fmtPct(value, digits) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '-';
+    return n.toFixed(digits == null ? 2 : digits) + '%';
+  }
+
+  function fmtNum(value, digits) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n.toFixed(digits == null ? 2 : digits) : '-';
+  }
+
+  function topRows(body) {
+    if (Array.isArray(body.top) && body.top.length) {
+      return body.top.map((r) => ({
+        name: r.name || '-',
+        objective: r.objective,
+        net_return_pct: r.net_return_pct,
+        max_dd_pct: r.max_dd_pct,
+        win_rate_pct: r.win_rate_pct,
+        trades: r.trades,
+        train_obj: r.train_obj,
+        holdout_obj: r.holdout_obj,
+        slaves: r.slaves,
+      }));
     }
-    const ranked = (body.ranked || []).slice(0, 8).map((r) => ({
-      name: r.candidate?.name,
+    return (body.ranked || []).map((r) => ({
+      name: r.candidate?.name || '-',
       objective: r.combined?.objective_score,
       net_return_pct: r.combined?.net_return_pct,
       max_dd_pct: r.combined?.max_drawdown_pct,
@@ -1180,14 +1200,165 @@
       holdout_obj: r.holdout?.objective_score,
       slaves: r.candidate?.slave_ids?.length,
     }));
-    out.textContent = JSON.stringify({
-      ok: body.ok,
-      bot_id: body.bot_id,
-      evaluated: body.evaluated,
-      best,
-      top: ranked,
-      warnings: body.warnings || [],
-    }, null, 2);
+  }
+
+  function renderResult(body) {
+    const best = body.best || null;
+    const rows = topRows(body);
+    const warnings = Array.isArray(body.warnings) ? body.warnings : [];
+    if (stats) {
+      stats.replaceChildren();
+      const items = [
+        ['Evaluated', body.evaluated ?? 0],
+        ['Best', best ? best.name : (rows[0] ? rows[0].name : '-')],
+      ];
+      for (const [k, v] of items) stats.append(makeEl('span', 'pa-pill', k + ': ' + v));
+    }
+    out.replaceChildren();
+
+    if (!best && rows.length === 0) {
+      out.append(makeEl('div', 'pa-empty', 'The search finished without candidates.'));
+      return;
+    }
+
+    const bestName = best ? best.name : rows[0].name;
+    const net = best ? Number(best.net_return_pct) : NaN;
+    const hero = makeEl('div', 'pa-searchHero');
+    const heroHead = makeEl('div', 'pa-searchHero__head');
+    const heroTitle = makeEl('div');
+    heroTitle.append(makeEl('div', 'pa-searchHero__eyebrow', 'Best candidate'));
+    heroTitle.append(makeEl('div', 'pa-searchHero__name', bestName));
+    heroHead.append(heroTitle);
+    if (Number.isFinite(net)) {
+      heroHead.append(makeEl(
+        'span',
+        'pa-pill ' + (net >= 0 ? 'ok' : 'failed'),
+        net >= 0 ? 'positive net return' : 'negative net return'
+      ));
+    }
+    hero.append(heroHead);
+
+    if (Number.isFinite(net) && net < 0) {
+      hero.append(makeEl(
+        'div',
+        'pa-searchCaveat',
+        'No candidate showed a positive net return. The best row is the least bad result over this sample; it is not a winning edge.'
+      ));
+    }
+
+    if (best) {
+      const kpis = makeEl('div', 'pa-searchKpis');
+      const addKpi = (label, value, sub, tone) => {
+        const card = makeEl('div', 'pa-searchKpi');
+        card.append(makeEl('div', 'pa-searchKpi__label', label));
+        card.append(makeEl('div', 'pa-searchKpi__value' + (tone ? ' ' + tone : ''), value));
+        if (sub) card.append(makeEl('div', 'pa-searchKpi__sub', sub));
+        kpis.append(card);
+      };
+      addKpi('Net return', fmtSignedPct(best.net_return_pct), 'after fees and slippage', Number(best.net_return_pct) >= 0 ? 'up' : 'down');
+      addKpi('Max drawdown', fmtPct(best.max_drawdown_pct), 'peak to trough');
+      addKpi('Win rate', fmtPct(best.win_rate_pct, 1), (best.trades ?? '-') + ' closed trades');
+      addKpi('Objective', fmtNum(best.objective_score), 'combined score');
+      addKpi('Train / holdout', fmtNum(best.train_objective_score) + ' / ' + fmtNum(best.holdout_objective_score), 'split scores');
+      hero.append(kpis);
+    }
+    out.append(hero);
+
+    if (best && (best.fusion || best.execution || Array.isArray(best.slave_ids))) {
+      const panel = makeEl('div', 'pa-searchPanel');
+      panel.append(makeEl('div', 'pa-searchPanel__title', 'Best candidate settings'));
+      const settings = makeEl('div', 'pa-searchSettings');
+      const addGroup = (title, pairs) => {
+        const group = makeEl('div', 'pa-searchGroup');
+        group.append(makeEl('div', 'pa-searchGroup__title', title));
+        const dl = makeEl('dl', 'pa-searchDl');
+        for (const [k, v] of pairs) {
+          if (v === undefined || v === null) continue;
+          dl.append(makeEl('dt', null, k));
+          dl.append(makeEl('dd', null, v));
+        }
+        group.append(dl);
+        settings.append(group);
+      };
+      const f = best.fusion || {};
+      if (best.fusion) {
+        addGroup('Fusion', [
+          ['Threshold', fmtNum(f.threshold)],
+          ['Min voting sources', f.min_voting_sources],
+          ['Quorum model / concept / orderflow', [f.quorum?.model ?? 0, f.quorum?.concept ?? 0, f.quorum?.orderflow ?? 0].join(' / ')],
+          ['Weights model / concept / setup / orderflow', [fmtNum(f.weights?.model), fmtNum(f.weights?.concept), fmtNum(f.weights?.setup), fmtNum(f.weights?.orderflow)].join(' / ')],
+          ['Lower-timeframe trigger', f.require_ltf_trigger ? 'required (min ' + fmtNum(f.min_ltf_trigger_strength) + ')' : 'not required'],
+        ]);
+      }
+      const e = best.execution || {};
+      const ex = e.execution || {};
+      const risk = e.risk || {};
+      if (best.execution) {
+        addGroup('Execution', [
+          ['Stop / target', fmtNum(ex.default_stop_pct) + '% / ' + fmtNum(ex.default_target_pct) + '%'],
+          ['Fee / slippage', fmtNum(ex.fee_bps) + ' / ' + fmtNum(ex.slippage_bps) + ' bps'],
+          ['Capital', e.capital != null ? Number(e.capital).toLocaleString() : undefined],
+        ]);
+        addGroup('Risk', [
+          ['Max position', fmtNum(risk.max_position_pct) + '%'],
+          ['Max open positions', risk.max_open_positions],
+          ['Max daily loss', fmtNum(risk.max_daily_loss_pct) + '%'],
+          ['Symbol cooldown', risk.symbol_cooldown_sec != null ? risk.symbol_cooldown_sec + 's' : undefined],
+          ['Require data quality', risk.require_data_quality ? 'yes' : 'no'],
+        ]);
+      }
+      panel.append(settings);
+      if (Array.isArray(best.slave_ids) && best.slave_ids.length) {
+        const details = makeEl('details', 'pa-searchSlaves');
+        details.append(makeEl('summary', null, best.slave_ids.length + ' slaves in this candidate'));
+        const chips = makeEl('div', 'pa-searchChips');
+        for (const id of best.slave_ids) chips.append(makeEl('span', 'pa-searchChip', id));
+        details.append(chips);
+        panel.append(details);
+      }
+      out.append(panel);
+    }
+
+    if (rows.length) {
+      const panel = makeEl('div', 'pa-searchPanel');
+      panel.append(makeEl('div', 'pa-searchPanel__title', 'Ranked candidates (' + rows.length + ')'));
+      const wrap = makeEl('div', 'pa-scroll');
+      const table = makeEl('table', 'pa-table pa-searchTable');
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      for (const label of ['#', 'Candidate', 'Objective', 'Net return', 'Max DD', 'Win rate', 'Trades', 'Train obj', 'Holdout obj', 'Slaves']) {
+        headRow.append(makeEl('th', label === '#' || ["Objective","Net return","Max DD","Win rate","Trades","Train obj","Holdout obj","Slaves"].includes(label) ? 'num' : null, label));
+      }
+      thead.append(headRow);
+      table.append(thead);
+      const tbody = document.createElement('tbody');
+      rows.forEach((r, idx) => {
+        const tr = document.createElement('tr');
+        if (r.name === bestName) tr.className = 'pa-searchBestRow';
+        tr.append(makeEl('td', 'num', idx + 1));
+        tr.append(makeEl('td', 'mono', r.name));
+        tr.append(makeEl('td', 'num', fmtNum(r.objective)));
+        tr.append(makeEl('td', 'num ' + (Number(r.net_return_pct) >= 0 ? 'up' : 'down'), fmtSignedPct(r.net_return_pct)));
+        tr.append(makeEl('td', 'num', fmtPct(r.max_dd_pct)));
+        tr.append(makeEl('td', 'num', fmtPct(r.win_rate_pct, 1)));
+        tr.append(makeEl('td', 'num', r.trades ?? '-'));
+        tr.append(makeEl('td', 'num', fmtNum(r.train_obj)));
+        tr.append(makeEl('td', 'num', fmtNum(r.holdout_obj)));
+        tr.append(makeEl('td', 'num', r.slaves ?? '-'));
+        tbody.append(tr);
+      });
+      table.append(tbody);
+      wrap.append(table);
+      panel.append(wrap);
+      out.append(panel);
+    }
+
+    if (warnings.length) {
+      const box = makeEl('div', 'pa-searchWarnings');
+      box.append(makeEl('div', 'pa-searchWarnings__title', 'Warnings'));
+      for (const w of warnings) box.append(makeEl('div', 'pa-searchWarnings__item', w));
+      out.append(box);
+    }
   }
 
   async function poll(job) {
@@ -1263,7 +1434,7 @@
     btn.disabled = true;
     btn.textContent = 'Starting\u2026';
     if (stats) stats.replaceChildren();
-    out.textContent = 'Starting deterministic backtest search over stored candles\u2026';
+    out.replaceChildren(makeEl('div', 'pa-empty', 'Starting deterministic backtest search over stored candles\u2026'));
     setProgress(true, job.phase, 0, 0, job.startedAt);
     job.ticker = setInterval(() => {
       if (active === job) setProgress(true, job.phase, job.done, job.total, job.startedAt);
@@ -1285,7 +1456,7 @@
         job.jobId = body.job_id;
         btn.disabled = false;
         btn.textContent = 'Cancel search';
-        out.textContent = 'Search is running in the background. You can close this tab; the result is kept for 30 minutes.';
+        out.replaceChildren(makeEl('div', 'pa-empty', 'Search is running in the background. You can close this tab; the result is kept for 30 minutes.'));
         poll(job);
         return;
       }

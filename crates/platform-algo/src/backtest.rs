@@ -797,7 +797,7 @@ pub fn generate_candidates(base: &SearchRequest) -> Vec<StrategyCandidate> {
             .cloned()
             .collect()
     };
-    let models = by_cat(&["structure", "hidden_state", "bayesian", "volatility", "information", "change_point", "statistical", "markov_hierarchy", "scanner_setup"]);
+    let models = by_cat(&["structure", "hidden_state", "bayesian", "volatility", "information", "change_point", "statistical", "markov_hierarchy", "heatmap_confluence", "scanner_setup"]);
     let concepts = by_cat(&["concept_"]);
     let orderflow = by_cat(&["orderflow_", "liquidity_"]);
     let model_concept: Vec<String> = models.iter().cloned().chain(concepts.iter().cloned()).collect();

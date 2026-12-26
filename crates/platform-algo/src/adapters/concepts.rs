@@ -1,15 +1,25 @@
 //! Concept-family top-down slaves (all families).
 //!
-//! Nine families are detected deterministically from closed candles through
+//! Ten families are detected deterministically from closed candles through
 //! `analytics_core::events::detect_events` + `market_data::concepts`:
 //! `smc`, `pa`, `chart`, `candles`, `volume`, `session`, `harmonics`, `fib`,
-//! `sd`. Two families need non-candle inputs and are handled explicitly:
+//! `sd`, `indicators`. Two large families are split into sub-slaves:
+//! `smc` -> structure / zones / ICT models, `candles` -> reversal /
+//! continuation / indecision. Two families need non-candle inputs and are
+//! handled explicitly:
 //!
 //! * `order_flow` runs on real executed trade ticks only; a frame without
 //!   ticks (or a symbol with no ticks at all) is unavailable and non-voting.
 //! * `econ` runs on economic release concept events injected through
 //!   [`SlaveContext::econ_events`]; no releases in the analysis window means
 //!   unavailable, never a fabricated neutral vote.
+//!
+//! Scoring inside a candle family is two-level: each active child is scored
+//! in `[-1, 1]` (status weight times the fixed importance table), then the
+//! family score is the importance-weighted mean of its active children. A
+//! family therefore cannot gain power just by having more members.
+
+use std::collections::BTreeMap;
 
 use analytics_core::events::{detect_events, EventConfig};
 use analytics_core::types::{Candle, Timeframe, Trade};
@@ -28,14 +38,126 @@ const ECON_MAX_AGE_NS: i64 = 45 * 24 * 3_600_000_000_000;
 /// Exponential half-life (ns) applied to a release's macro bias weight.
 const ECON_HALF_LIFE_NS: f64 = 7.0 * 24.0 * 3_600_000_000_000.0;
 
+const MAX_LINES_PER_FRAME: usize = 3;
+const MAX_EVIDENCE_PER_FRAME: usize = 3;
+
 struct ConceptFamilySlave {
     id: &'static str,
     family: &'static str, // concept id prefix, e.g. "smc"
+    children: Option<&'static [&'static str]>, // explicit members for split families
 }
 
 impl ConceptFamilySlave {
     fn matches(&self, concept_id: &str) -> bool {
-        concept_id == self.family || concept_id.starts_with(&format!("{}.", self.family))
+        match self.children {
+            Some(members) => members.contains(&concept_id),
+            None => concept_id == self.family || concept_id.starts_with(&format!("{}.", self.family)),
+        }
+    }
+}
+
+// SMC has 32 members; it is split into three sub-families so structure, zone
+// and model evidence each cast their own vote.
+const SMC_STRUCTURE: &[&str] = &[
+    "smc.bos",
+    "smc.choch",
+    "smc.mss",
+    "smc.liquidity_sweep",
+    "smc.liquidity_grab",
+    "smc.equal_levels",
+    "smc.inducement",
+    "smc.turtle_soup",
+    "smc.trendline_sweep",
+    "smc.premium_discount",
+    "smc.equilibrium",
+];
+const SMC_ZONES: &[&str] = &[
+    "smc.fvg",
+    "smc.ifvg",
+    "smc.bpr",
+    "smc.order_block",
+    "smc.breaker_block",
+    "smc.rejection_block",
+    "smc.mitigation_block",
+    "smc.consequent_encroachment",
+    "smc.liquidity_void_fill",
+    "smc.unicorn",
+];
+const SMC_ICT_MODELS: &[&str] = &[
+    "smc.displacement",
+    "smc.internal_range_liquidity",
+    "smc.external_range_liquidity",
+    "smc.judas_swing",
+    "smc.power_of_three",
+    "smc.silver_bullet",
+    "smc.model2022",
+    "smc.market_maker_model",
+    "smc.mtf_alignment",
+    "smc.mtf_zone_alignment",
+    "smc.smt_divergence",
+];
+// Candles has 35 members; split into reversal, continuation and indecision.
+const CANDLES_REVERSAL: &[&str] = &[
+    "candles.hammer",
+    "candles.hanging_man",
+    "candles.shooting_star",
+    "candles.inverted_hammer",
+    "candles.engulfing",
+    "candles.harami",
+    "candles.morning_star",
+    "candles.evening_star",
+    "candles.piercing_line",
+    "candles.dark_cloud_cover",
+    "candles.three_white_soldiers",
+    "candles.three_black_crows",
+    "candles.three_inside",
+    "candles.three_outside",
+    "candles.abandoned_baby",
+    "candles.tri_star",
+    "candles.stick_sandwich",
+    "candles.upside_gap_two_crows",
+    "candles.matching_low",
+];
+const CANDLES_CONTINUATION: &[&str] = &[
+    "candles.marubozu",
+    "candles.three_methods",
+    "candles.mat_hold",
+    "candles.tasuki_gap",
+    "candles.ladder_bottom",
+    "candles.on_neck",
+    "candles.belt_hold",
+    "candles.hikkake",
+];
+const CANDLES_INDECISION: &[&str] = &[
+    "candles.doji",
+    "candles.dragonfly_doji",
+    "candles.gravestone_doji",
+    "candles.long_legged_doji",
+    "candles.spinning_top",
+    "candles.tweezer",
+    "candles.kicker",
+    "candles.crt",
+];
+
+/// Small explicit weight table for the key members of a family. Everything
+/// else stays at 1.0. This is a fixed table, not a learned weight.
+fn child_importance(concept_id: &str) -> f64 {
+    match concept_id {
+        "smc.bos" | "smc.choch" => 1.2,
+        "smc.liquidity_sweep" | "smc.order_block" => 1.1,
+        "smc.fvg" => 1.05,
+        _ => 1.0,
+    }
+}
+
+/// Direction from a family or child score in [-1, 1].
+fn direction_from_score(score: f64) -> SlaveDirection {
+    if score >= 0.10 {
+        SlaveDirection::Bullish
+    } else if score <= -0.10 {
+        SlaveDirection::Bearish
+    } else {
+        SlaveDirection::Neutral
     }
 }
 
@@ -104,10 +226,13 @@ impl Slave for ConceptFamilySlave {
     fn analyze(&self, ctx: &SlaveContext<'_>) -> SlaveReport {
         let mut per_frame = Vec::new();
         let mut evidence = Vec::new();
-        let mut bull = 0.0f64;
-        let mut bear = 0.0f64;
         let mut total_events = 0usize;
         let mut frames_evaluated = 0usize;
+        let mut total_bull = 0.0f64;
+        let mut total_bear = 0.0f64;
+        let mut score_num = 0.0f64;
+        let mut score_den = 0.0f64;
+        let mut child_tallies: BTreeMap<String, (f64, f64, usize)> = BTreeMap::new();
 
         for frame in &ctx.observation.frames {
             if frame.candles.is_empty() {
@@ -122,11 +247,14 @@ impl Slave for ConceptFamilySlave {
             }
             frames_evaluated += 1;
             let events = detect_events(&frame.candles, ctx.symbol, &EventConfig::default());
-            let mut notes = Vec::new();
-            let mut fb = 0.0f64;
-            let mut fr_bear = 0.0f64;
             let mut frame_events = 0usize;
             let frame_close = frame.candles.last().map(|c| c.close);
+            // Per child: (bullish weight, bearish weight). Each child is capped
+            // to a score in [-1, 1] below so one child cannot dominate.
+            let mut children: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+            let mut lines: Vec<(f64, String, ConceptDirection)> = Vec::new();
+            let mut frame_bull = 0.0f64;
+            let mut frame_bear = 0.0f64;
             for ev in &events {
                 let Some(ce) = as_concept_event(ev) else {
                     continue;
@@ -137,6 +265,7 @@ impl Slave for ConceptFamilySlave {
                 frame_events += 1;
                 total_events += 1;
                 let w = status_weight(ce.status);
+                let importance = child_importance(&ce.concept_id);
                 let direction = sd_direction(
                     &ce.concept_id,
                     ce.direction,
@@ -144,53 +273,101 @@ impl Slave for ConceptFamilySlave {
                     ce.zone_high,
                     frame_close,
                 );
+                let entry = children.entry(ce.concept_id.clone()).or_insert((0.0, 0.0));
                 match direction {
-                    ConceptDirection::Bullish => fb += w,
-                    ConceptDirection::Bearish => fr_bear += w,
+                    ConceptDirection::Bullish => {
+                        entry.0 += w * importance;
+                        frame_bull += w * importance;
+                    }
+                    ConceptDirection::Bearish => {
+                        entry.1 += w * importance;
+                        frame_bear += w * importance;
+                    }
+                    ConceptDirection::Neutral => {}
+                }
+                let tally = child_tallies.entry(ce.concept_id.clone()).or_insert((0.0, 0.0, 0));
+                tally.2 += 1;
+                match direction {
+                    ConceptDirection::Bullish => tally.0 += w,
+                    ConceptDirection::Bearish => tally.1 += w,
                     ConceptDirection::Neutral => {}
                 }
                 let mut line = concept_event_line(&ce);
                 if direction != ce.direction {
                     line = format!("{line} [zone relative to close: {direction:?}]");
                 }
-                if notes.len() < 6 {
-                    notes.push(line.clone());
-                }
-                if evidence.len() < 40 {
-                    evidence.push(Evidence {
-                        source: format!("{}:{}", self.id, frame.timeframe),
-                        category: EvidenceCategory::MarketStructure,
-                        direction: map_dir(direction).to_ensemble(),
-                        strength: (w * 0.5).clamp(0.0, 1.0),
-                        reliability: 0.45,
-                        valid: true,
-                        observed_at: ctx.as_of_ns,
-                        note: line,
-                    });
-                }
+                lines.push((w, line, direction));
             }
-            bull += fb;
-            bear += fr_bear;
-            let bias = direction_from_weights(fb, fr_bear);
-            let strength = strength_from_weights(fb, fr_bear);
+
+            // Strongest directional events first; neutral events last.
+            lines.sort_by(|a, b| {
+                let a_neutral = a.2 == ConceptDirection::Neutral;
+                let b_neutral = b.2 == ConceptDirection::Neutral;
+                a_neutral
+                    .cmp(&b_neutral)
+                    .then(b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+            });
+
+            // Level 1: one score per child in [-1, 1] (capped per child).
+            // Level 2: the family score is the importance-weighted mean of its
+            // active children, so family size does not set family power.
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            let mut active_children = 0usize;
+            for (concept_id, (c_bull, c_bear)) in &children {
+                let total = c_bull + c_bear;
+                if total <= 0.0 {
+                    continue;
+                }
+                active_children += 1;
+                let child_score = ((c_bull - c_bear) / total).clamp(-1.0, 1.0);
+                let importance = child_importance(concept_id);
+                num += importance * child_score;
+                den += importance;
+            }
+            let frame_score = if den > 0.0 { (num / den).clamp(-1.0, 1.0) } else { 0.0 };
+            score_num += num;
+            score_den += den;
+            total_bull += frame_bull;
+            total_bear += frame_bear;
+
+            let notes: Vec<String> = lines
+                .iter()
+                .take(MAX_LINES_PER_FRAME)
+                .map(|(_, line, _)| line.clone())
+                .collect();
+            for (w, line, direction) in lines.iter().take(MAX_EVIDENCE_PER_FRAME) {
+                evidence.push(Evidence {
+                    source: format!("{}:{}", self.id, frame.timeframe),
+                    category: EvidenceCategory::MarketStructure,
+                    direction: map_dir(*direction).to_ensemble(),
+                    strength: (w * 0.5).clamp(0.0, 1.0),
+                    reliability: 0.45,
+                    valid: true,
+                    observed_at: ctx.as_of_ns,
+                    note: line.clone(),
+                });
+            }
             per_frame.push(FrameFinding {
                 timeframe: frame.timeframe.to_string(),
-                bias,
-                strength,
+                bias: direction_from_score(frame_score),
+                strength: frame_score.abs().clamp(0.0, 1.0),
                 notes,
                 metrics: serde_json::json!({
                     "available": true,
                     "source": "concept_events",
                     "events_detected": frame_events,
-                    "bullish_weight": fb,
-                    "bearish_weight": fr_bear,
+                    "active_children": active_children,
+                    "score": frame_score,
+                    "bullish_weight": frame_bull,
+                    "bearish_weight": frame_bear,
                 }),
             });
         }
 
         if frames_evaluated == 0 {
             return SlaveReport::unavailable(
-                self.id,
+                self.id(),
                 ctx.symbol,
                 ctx.as_of_ns,
                 ctx.ladder.clone(),
@@ -198,8 +375,33 @@ impl Slave for ConceptFamilySlave {
             );
         }
 
-        let direction = direction_from_weights(bull, bear);
-        let strength = strength_from_weights(bull, bear);
+        let overall_score = if score_den > 0.0 {
+            (score_num / score_den).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let direction = direction_from_score(overall_score);
+        let strength = overall_score.abs().clamp(0.0, 1.0);
+
+        // Which children fired, with their own capped score and direction.
+        let child_reports: Vec<serde_json::Value> = child_tallies
+            .iter()
+            .map(|(concept_id, (c_bull, c_bear, seen))| {
+                let total = c_bull + c_bear;
+                let net = if total > 0.0 {
+                    ((c_bull - c_bear) / total).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                serde_json::json!({
+                    "id": concept_id,
+                    "direction": format!("{:?}", direction_from_score(net)),
+                    "score": net,
+                    "events": seen,
+                    "importance": child_importance(concept_id),
+                })
+            })
+            .collect();
 
         SlaveReport {
             slave_id: self.id.to_string(),
@@ -216,11 +418,14 @@ impl Slave for ConceptFamilySlave {
             veto: false,
             per_frame,
             cross_frame: serde_json::json!({
-                "bullish_weight": bull,
-                "bearish_weight": bear,
                 "family": self.family,
+                "source": "concept_events",
                 "events_detected": total_events,
                 "frames_evaluated": frames_evaluated,
+                "score": overall_score,
+                "bullish_weight": total_bull,
+                "bearish_weight": total_bear,
+                "children": child_reports,
             }),
             setup: None,
             data_quality: serde_json::json!({
@@ -228,9 +433,11 @@ impl Slave for ConceptFamilySlave {
                 "source": "concept_events",
                 "events_detected": total_events,
                 "frames_evaluated": frames_evaluated,
+                "score": overall_score,
             }),
             limitations: vec![
                 "Concept evidence is deterministic detection on the newest closed bar of each frame, not calibrated probability".to_string(),
+                "Each active child is capped to a score in [-1, 1]; the family score is the importance-weighted mean of its active children".to_string(),
             ],
             evidence,
         }
@@ -646,16 +853,17 @@ impl Slave for EconConceptSlave {
             || symbol.ends_with("BUSD")
             || symbol.ends_with("USD");
         let usd_base = symbol.starts_with("USD");
-        let asset_bias = if usd_quoted {
+        let asset_bias = (if usd_quoted {
             -composite_macro_bias
         } else if usd_base {
             composite_macro_bias
         } else {
             0.0
-        };
+        })
+        .clamp(-1.0, 1.0);
 
         let has_signal = asset_bias.abs() >= 0.1;
-        let bias_strength = (asset_bias.abs() / 2.0).clamp(0.0, 1.0);
+        let bias_strength = asset_bias.abs().clamp(0.0, 1.0);
         let (direction, bull, bear) = if has_signal {
             let dir = if asset_bias > 0.0 {
                 SlaveDirection::Bullish
@@ -761,22 +969,37 @@ impl Slave for EconConceptSlave {
     }
 }
 
-/// All concept-family slaves (one per family).
+/// Candle-detected concept family slaves. Every detector concept belongs to
+/// exactly one of these.
+fn family_slaves() -> Vec<ConceptFamilySlave> {
+    vec![
+        ConceptFamilySlave { id: "concept_smc_structure", family: "smc", children: Some(SMC_STRUCTURE) },
+        ConceptFamilySlave { id: "concept_smc_zones", family: "smc", children: Some(SMC_ZONES) },
+        ConceptFamilySlave { id: "concept_smc_ict_models", family: "smc", children: Some(SMC_ICT_MODELS) },
+        ConceptFamilySlave { id: "concept_price_action", family: "pa", children: None },
+        ConceptFamilySlave { id: "concept_chart_patterns", family: "chart", children: None },
+        ConceptFamilySlave { id: "concept_candles_reversal", family: "candles", children: Some(CANDLES_REVERSAL) },
+        ConceptFamilySlave { id: "concept_candles_continuation", family: "candles", children: Some(CANDLES_CONTINUATION) },
+        ConceptFamilySlave { id: "concept_candles_indecision", family: "candles", children: Some(CANDLES_INDECISION) },
+        ConceptFamilySlave { id: "concept_volume", family: "volume", children: None },
+        ConceptFamilySlave { id: "concept_session", family: "session", children: None },
+        ConceptFamilySlave { id: "concept_harmonics", family: "harmonics", children: None },
+        ConceptFamilySlave { id: "concept_fib", family: "fib", children: None },
+        ConceptFamilySlave { id: "concept_supply_demand", family: "sd", children: None },
+        ConceptFamilySlave { id: "concept_indicators", family: "indicators", children: None },
+    ]
+}
+
+/// All concept-family slaves (split families plus order flow and econ).
 #[must_use]
 pub fn all() -> Vec<Box<dyn Slave>> {
-    vec![
-        Box::new(ConceptFamilySlave { id: "concept_smc", family: "smc" }),
-        Box::new(ConceptFamilySlave { id: "concept_price_action", family: "pa" }),
-        Box::new(ConceptFamilySlave { id: "concept_chart_patterns", family: "chart" }),
-        Box::new(ConceptFamilySlave { id: "concept_candles", family: "candles" }),
-        Box::new(ConceptFamilySlave { id: "concept_volume", family: "volume" }),
-        Box::new(ConceptFamilySlave { id: "concept_session", family: "session" }),
-        Box::new(ConceptFamilySlave { id: "concept_harmonics", family: "harmonics" }),
-        Box::new(ConceptFamilySlave { id: "concept_fib", family: "fib" }),
-        Box::new(ConceptFamilySlave { id: "concept_supply_demand", family: "sd" }),
-        Box::new(OrderFlowConceptSlave),
-        Box::new(EconConceptSlave),
-    ]
+    let mut out: Vec<Box<dyn Slave>> = family_slaves()
+        .into_iter()
+        .map(|s| Box::new(s) as Box<dyn Slave>)
+        .collect();
+    out.push(Box::new(OrderFlowConceptSlave));
+    out.push(Box::new(EconConceptSlave));
+    out
 }
 
 #[cfg(test)]
@@ -872,6 +1095,27 @@ mod tests {
     }
 
     #[test]
+    fn every_detector_concept_belongs_to_exactly_one_family_slave() {
+        let families = family_slaves();
+        for concept in concept_registry() {
+            if concept.event_kinds.is_empty() || concept.id.starts_with("order_flow.") {
+                continue;
+            }
+            let owners: Vec<&str> = families
+                .iter()
+                .filter(|s| s.matches(&concept.id))
+                .map(|s| s.id)
+                .collect();
+            assert_eq!(
+                owners.len(),
+                1,
+                "concept {} must belong to exactly one family slave, owners: {owners:?}",
+                concept.id
+            );
+        }
+    }
+
+    #[test]
     fn candle_concept_family_emits_evidence_from_detected_events() {
         let tf = Timeframe::M5;
         let mut candles = flat_candles(tf, 10);
@@ -893,7 +1137,7 @@ mod tests {
             candle.sell_volume = 2.0;
         }
 
-        let report = run_slave(all_slave("concept_smc"), vec![(tf, candles)], vec![], vec![]);
+        let report = run_slave(all_slave("concept_smc_zones"), vec![(tf, candles)], vec![], vec![]);
         assert!(!report.evidence.is_empty(), "smc evidence expected: {report:#?}");
         assert!(
             report.evidence.iter().any(|e| e.note.contains("smc.")),
@@ -1073,7 +1317,7 @@ mod tests {
             100.6, 101.2, 101.8, 102.2,
         ];
         let mut cases: Vec<(&str, &str, Timeframe, Vec<f64>)> = vec![
-            ("smc.", "concept_smc", m5, {
+            ("smc.", "concept_smc_zones", m5, {
                 let mut c: Vec<f64> = vec![100.0; 10];
                 // Bearish FVG: third bar's high stays below the first bar's low.
                 c[7] = 100.0;
@@ -1087,9 +1331,10 @@ mod tests {
                 c
             }),
             ("chart.", "concept_chart_patterns", h1, double_top.to_vec()),
-            ("candles.", "concept_candles", m5, {
+            ("candles.", "concept_candles_indecision", m5, {
                 // Six down bars into a hammer: long lower wick, tiny body at
-                // the top of the range.
+                // the top of the range. The detector reads this bar as
+                // spinning-top indecision, which belongs to this sub-family.
                 (0..10).map(|i| 100.0 - i as f64 * 0.4).collect()
             }),
             ("volume.", "concept_volume", m5, {
@@ -1118,7 +1363,7 @@ mod tests {
                 candles.last_mut().expect("non-empty").buy_volume = 60.0;
                 candles.last_mut().expect("non-empty").sell_volume = 40.0;
             }
-            if slave_id == "concept_candles" {
+            if slave_id == "concept_candles_indecision" {
                 let last = candles.last_mut().expect("non-empty");
                 // Hammer after the prior decline: open 96.35, close 96.4,
                 // high 96.42, low 96.25 (lower wick 2x body, tiny upper wick).
