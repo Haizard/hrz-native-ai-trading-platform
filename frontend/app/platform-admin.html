@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Platform Bot Performance - HRZ Admin</title>
+  <link rel="stylesheet" href="/assets/styles/tokens.css" />
+  <link rel="stylesheet" href="/assets/admin/performance.css" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+</head>
+<body class="pa">
+  <header class="pa-top">
+    <a class="pa-brand" href="/">HRZ</a>
+    <span class="pa-slash">/</span>
+    <span class="pa-crumb">Platform Bot</span>
+    <span class="pa-adminTag">ADMIN</span>
+    <span class="pa-grow"></span>
+    <span class="pa-badge" id="paBadge">Loading.</span>
+    <button type="button" class="pa-ghost" id="paRefresh" hidden>Refresh</button>
+    <a class="pa-link" href="/">Open terminal</a>
+  </header>
+
+  <main class="pa-main">
+    <!-- Access gate: operator sign-in. Data routes stay fail-closed on the
+         server; this form only acquires the session token the shell uses. -->
+    <section class="pa-gate" id="paGate" hidden>
+      <div class="pa-gateCard">
+        <p class="pa-kicker">Platform operator access</p>
+        <h1 id="paGateTitle">Operator sign-in</h1>
+        <p id="paGateNote">
+          This dashboard is restricted to platform operators. Sign in with an operator account
+          to view the platform bot's performance.
+        </p>
+        <form id="paLoginForm" class="pa-loginForm">
+          <label for="paEmail">Email
+            <input type="email" id="paEmail" autocomplete="username" required />
+          </label>
+          <label for="paPassword">Password
+            <input type="password" id="paPassword" autocomplete="current-password" required />
+          </label>
+          <button type="submit" class="pa-btn" id="paLoginBtn">Sign in</button>
+          <p class="pa-error" id="paLoginError" hidden></p>
+        </form>
+        <button type="button" class="pa-ghost" id="paSwitch" hidden>Sign out / switch account</button>
+      </div>
+    </section>
+
+    <div id="paContent" hidden>
+      <section class="pa-hero">
+        <div>
+          <p class="pa-kicker">Operator performance</p>
+          <h1>Platform bot performance</h1>
+          <p class="pa-sub">
+            Platform-owned paper-first algo bot. All metrics below come from the isolated
+            <code>platform_algo_*</code> ledger and are visible only to platform administrators.
+            <span id="paUpdated"></span>
+          </p>
+        </div>
+        <div class="pa-heroTools">
+          <label class="pa-selectLabel" for="paBot">Bot
+            <select id="paBot"></select>
+          </label>
+          <span class="pa-auto" id="paAuto">Auto-refresh 30s</span>
+        </div>
+      </section>
+
+      <section class="pa-metaStrip" id="paMeta"></section>
+
+      <section class="pa-card pa-noBot" id="paNoBot" hidden>
+        <h2>No platform bot has run yet</h2>
+        <p>
+          The platform bot is created on its first scheduled or manual cycle. Once a run is
+          persisted, its equity curve, trades, decisions, and bot health will appear here.
+        </p>
+      </section>
+
+      <div id="paDashboard">
+        <section class="pa-kpis" id="paKpis"></section>
+
+        <div class="pa-two">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Equity curve</h2>
+                <div class="pa-sub">Capital plus cumulative realized PnL on closed positions</div>
+              </div>
+            </div>
+            <div class="pa-chart" id="paEquity"></div>
+          </section>
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Daily PnL</h2>
+                <div class="pa-sub">Realized PnL by UTC day</div>
+              </div>
+            </div>
+            <div id="paDaily"></div>
+          </section>
+        </div>
+
+        <div class="pa-stack">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Open positions</h2>
+                <div class="pa-sub">Current platform paper exposure</div>
+              </div>
+            </div>
+            <div class="pa-scroll" id="paOpen"></div>
+          </section>
+        </div>
+
+        <div class="pa-two pa-two--even">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Symbol performance</h2>
+                <div class="pa-sub">Closed trades grouped by symbol</div>
+              </div>
+            </div>
+            <div class="pa-scroll" id="paSymbols"></div>
+          </section>
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Exit reasons</h2>
+                <div class="pa-sub">How closed trades exited</div>
+              </div>
+            </div>
+            <div class="pa-scroll" id="paExits"></div>
+          </section>
+        </div>
+
+        <div class="pa-stack">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Closed trades</h2>
+                <div class="pa-sub">Most recent realized positions</div>
+              </div>
+            </div>
+            <div class="pa-scroll" id="paClosed"></div>
+          </section>
+        </div>
+
+        <div class="pa-stack">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Decisions</h2>
+                <div class="pa-sub">Master decision mix and recent top-down analyses</div>
+              </div>
+            </div>
+            <div class="pa-mix" id="paDecisionMix"></div>
+            <div class="pa-scroll" id="paReasons"></div>
+            <div class="pa-scroll" id="paDecisions"></div>
+          </section>
+        </div>
+
+        <div class="pa-two pa-two--even">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Slave health</h2>
+                <div class="pa-sub">Persisted slave reports, voting, vetoes and availability</div>
+              </div>
+            </div>
+            <div class="pa-scroll" id="paSlaves"></div>
+          </section>
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Run history</h2>
+                <div class="pa-sub">Scheduler and manual analysis cycles</div>
+              </div>
+            </div>
+            <div class="pa-miniStats" id="paRunStats"></div>
+            <div class="pa-scroll" id="paRuns"></div>
+          </section>
+        </div>
+
+        <div class="pa-stack">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Orders</h2>
+                <div class="pa-sub">Recent paper and gated live orders</div>
+              </div>
+            </div>
+            <div class="pa-miniStats" id="paOrderStats"></div>
+            <div class="pa-scroll" id="paOrders"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="/assets/admin/performance.js"></script>
+</body>
+</html>

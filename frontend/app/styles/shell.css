@@ -50,6 +50,7 @@
   border: 0; border-radius: var(--radius-1); background: transparent; color: var(--text-2);
 }
 .topNav__btn:hover { background: var(--bg-raised); color: var(--text-1); }
+.topNav__btn[hidden] { display: none; }
 .topNav__btn[disabled] { opacity: 0.45; cursor: default; }
 .topNav__btn[aria-current="page"] { background: var(--bg-raised); color: var(--accent); }
 /* An open panel is a state of its own button, so the icon says the door is open

@@ -73,11 +73,34 @@ function setToken(value) {
   paintSession();
 }
 
+let platformAdminProbe = 0;
+
+/// The platform performance dashboard is operator-only. The link stays hidden
+/// unless the server's fail-closed `/platform/algo/whoami` accepts this session.
+async function paintPlatformAdminLink() {
+  const link = el("platformAdminLink");
+  if (!link) return;
+  const value = token();
+  const probe = ++platformAdminProbe;
+  link.hidden = true;
+  if (!value) return;
+  try {
+    const response = await fetch("/platform/algo/whoami", {
+      headers: { authorization: `Bearer ${value}` },
+    });
+    if (probe !== platformAdminProbe || token() !== value) return;
+    link.hidden = !response.ok;
+  } catch {
+    /* Keep hidden when the probe cannot be answered. */
+  }
+}
+
 function paintSession() {
   const value = token();
   el("session").textContent = value ? "signed in" : "not signed in";
   el("signinToggle").textContent = value ? "Sign out" : "Sign in";
   applyAuthGate();
+  paintPlatformAdminLink();
   if (!value) {
     // Entitlements belong to the account. A shell that kept the last user's
     // plan would hold their pane cap and feature gates after they left.

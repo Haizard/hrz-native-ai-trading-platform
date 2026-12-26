@@ -55,6 +55,36 @@ curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platf
 curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" "https://<host>/platform/algo/slaves/health?venue=binance"
 ```
 
+## Admin performance dashboard (operator-only)
+
+A standalone admin page is served at `/platform-admin` (linked from the
+workstation top nav only when `/platform/algo/whoami` accepts the session):
+
+- Shows bot status/mode/venue/kill switch, equity and realized PnL KPIs, equity
+  curve, daily PnL bars, open/closed positions, symbol performance, exit
+  reasons, decision mix (`reason_breakdown`), slave health, run history, and
+  recent orders.
+- Signs in through `POST /auth/login` and stores the same `atp.token` the
+  workstation shell uses.
+- Every data route it calls is guarded server-side by `PlatformAdmin`
+  (401 missing/invalid bearer, 403 non-operator, 503 unconfigured). The static
+  shell itself contains no platform data, so a non-operator only sees an
+  access-denied prompt.
+- The platform owner account `haithammisape@gmail.com` is always on the
+  operator allowlist (`DEFAULT_PLATFORM_OWNER_EMAIL` in
+  `platform_algo_routes.rs`), alongside any `PLATFORM_ALGO_ADMIN_TOKEN` /
+  `PLATFORM_ALGO_ADMIN_EMAILS` entries.
+
+Underlying aggregate endpoint (same fail-closed auth as every other operator
+route):
+
+```bash
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  "https://<host>/platform/algo/performance?bot_id=<bot-uuid>"
+curl -H "Authorization: Bearer $PLATFORM_ALGO_ADMIN_TOKEN" \
+  "https://<host>/platform/algo/whoami"
+```
+
 ## Pause / kill / recover
 
 Pause (stops new entries; exits/risk management still run on future bars):

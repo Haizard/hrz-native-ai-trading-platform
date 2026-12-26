@@ -160,14 +160,24 @@ async fn platform_algo_routes_require_platform_admin() {
     // No credentials at all => 401.
     let (status, _) = h.get("/platform/algo/status", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = h.get("/platform/algo/performance", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // A bogus bearer token => 401.
     let (status, _) = h.get("/platform/algo/status", Some("not-a-real-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = h.get("/platform/algo/whoami", Some("not-a-real-token")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // A normal authenticated user is not a platform operator => 403.
     let user = h.register().await;
     let (status, body) = h.get("/platform/algo/status", Some(&user.token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = h
+        .get("/platform/algo/performance", Some(&user.token))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = h.get("/platform/algo/whoami", Some(&user.token)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     user.cleanup(&h.database).await;
 
@@ -176,6 +186,15 @@ async fn platform_algo_routes_require_platform_admin() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true, "{body}");
     assert!(body["bots"].is_array(), "{body}");
+    let (status, body) = h.get("/platform/algo/whoami", admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["operator"], true, "{body}");
+
+    // The static admin page loads; its data is only served to operators.
+    let (status, html) = h.get_text("/platform-admin", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Platform bot performance"), "{html}");
+    assert!(html.contains("/assets/admin/performance.js"), "{html}");
 
     // The same gate covers the execution/analysis endpoints.
     let (status, _) = h
@@ -387,6 +406,26 @@ async fn platform_algo_ops_routes_controls_and_scheduler_cycle() {
     assert!(summary["slaves"].is_array(), "{summary}");
     assert!(summary["decision_breakdown"].is_object(), "{summary}");
     assert!(summary["reason_breakdown"].is_object(), "{summary}");
+
+    // Operator performance dashboard payload is complete and shaped.
+    let perf = h
+        .ok(&format!("/platform/algo/performance?bot_id={bot_id}"), admin)
+        .await;
+    assert_eq!(perf["ok"], true, "{perf}");
+    assert_eq!(perf["bot"]["id"], bot_id, "{perf}");
+    assert_eq!(perf["kpis"]["capital"], 12000.0, "{perf}");
+    assert!(perf["kpis"]["realized_pnl"].is_number(), "{perf}");
+    assert!(perf["kpis"]["win_rate_pct"].is_number(), "{perf}");
+    assert!(perf["kpis"]["max_drawdown_pct"].is_number(), "{perf}");
+    assert!(perf["equity_curve"].is_array(), "{perf}");
+    assert!(perf["daily_pnl"].is_array(), "{perf}");
+    assert!(perf["symbol_performance"].is_array(), "{perf}");
+    assert!(perf["open_positions"].is_array(), "{perf}");
+    assert!(perf["closed_positions"].is_array(), "{perf}");
+    assert!(perf["decisions"]["recent"].is_array(), "{perf}");
+    assert!(perf["slaves"].is_array(), "{perf}");
+    assert!(perf["orders"]["recent"].is_array(), "{perf}");
+    assert!(perf["runs"]["sampled"].as_u64().unwrap_or(0) >= 1, "{perf}");
 
     // Replay re-fuses stored slave reports and must match the stored decision.
     let replay_run_id = cycle["run_id"].as_str().expect("run id");

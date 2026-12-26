@@ -40,6 +40,11 @@ use platform_algo::metrics::{
     record_run_timestamp, reason_code,
 };
 
+/// The platform owner always keeps operator access, so the performance
+/// dashboard works for the owner account even when `PLATFORM_ALGO_ADMIN_EMAILS`
+/// is not set. Additional operators can be added through the environment.
+pub const DEFAULT_PLATFORM_OWNER_EMAIL: &str = "haithammisape@gmail.com";
+
 /// Operator credentials for `/platform/algo/*` (fail-closed).
 #[derive(Clone, Default)]
 pub struct PlatformAdminConfig {
@@ -75,17 +80,20 @@ impl PlatformAdminConfig {
         Self { token, emails }
     }
 
-    /// Read operator credentials from the environment. Returns `None` when
-    /// neither `PLATFORM_ALGO_ADMIN_TOKEN` nor `PLATFORM_ALGO_ADMIN_EMAILS` is
-    /// configured, which makes every platform route answer 503.
+    /// Read operator credentials from the environment. The platform owner
+    /// account ([`DEFAULT_PLATFORM_OWNER_EMAIL`]) is always included; any
+    /// `PLATFORM_ALGO_ADMIN_TOKEN` and `PLATFORM_ALGO_ADMIN_EMAILS` entries
+    /// extend that allowlist. Explicit construction through [`Self::new`] is
+    /// unaffected (tests can still build an unconfigured runtime).
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let token = std::env::var("PLATFORM_ALGO_ADMIN_TOKEN").ok();
-        let emails = std::env::var("PLATFORM_ALGO_ADMIN_EMAILS")
+        let mut emails = std::env::var("PLATFORM_ALGO_ADMIN_EMAILS")
             .unwrap_or_default()
             .split(',')
             .map(str::to_string)
             .collect::<Vec<_>>();
+        emails.push(DEFAULT_PLATFORM_OWNER_EMAIL.to_string());
         let config = Self::new(token, emails);
         config.is_configured().then_some(config)
     }
@@ -1342,6 +1350,379 @@ pub async fn status(
         "run_active": state.platform_algo.run_active(),
         "max_symbols_per_run": max_symbols_per_run(),
         "bots": summaries,
+    })))
+}
+
+/// `GET /platform/algo/whoami` -- lightweight operator-access probe used by the
+/// workstation shell to reveal the admin-only navigation entry.
+pub async fn whoami(_admin: PlatformAdmin) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true, "operator": true }))
+}
+
+/// `GET /platform/algo/performance` -- operator-only performance dashboard
+/// payload: bot state, PnL/risk KPIs, equity curve, daily/symbol breakdowns,
+/// positions, decision mix, slave health and recent runs/orders.
+pub async fn performance(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<SummaryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let pool = database.pool();
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let decision_limit = clamp_limit(q.limit, 200);
+
+    let latest_run = db::platform_algo::list_runs(pool, bot.id, 1)
+        .await
+        .map_err(|e| ApiError::internal(format!("list runs failed: {e}")))?
+        .into_iter()
+        .next();
+    let runs = db::platform_algo::list_runs(pool, bot.id, 500)
+        .await
+        .map_err(|e| ApiError::internal(format!("list runs failed: {e}")))?;
+    let decisions = db::platform_algo::list_decisions(pool, bot.id, None, decision_limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("list decisions failed: {e}")))?;
+    let slaves = db::platform_algo::slave_health(pool, bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("slave health failed: {e}")))?;
+    let open_positions = db::platform_algo::list_open_positions(pool, bot.id)
+        .await
+        .map_err(|e| ApiError::internal(format!("list open positions failed: {e}")))?;
+    let closed_positions = db::platform_algo::list_closed_positions(pool, bot.id, 5000)
+        .await
+        .map_err(|e| ApiError::internal(format!("list closed positions failed: {e}")))?;
+    let orders = db::platform_algo::list_orders(pool, bot.id, 1000)
+        .await
+        .map_err(|e| ApiError::internal(format!("list orders failed: {e}")))?;
+
+    let realized_pnl = db::platform_algo::realized_pnl_total(pool, bot.id)
+        .await
+        .unwrap_or(0.0);
+    let realized_today =
+        db::platform_algo::realized_pnl_since(pool, bot.id, utc_day_start_ns(now_ns))
+            .await
+            .unwrap_or(0.0);
+    let realized_7d =
+        db::platform_algo::realized_pnl_since(pool, bot.id, now_ns - 7 * 86_400_000_000_000_i64)
+            .await
+            .unwrap_or(0.0);
+    let realized_30d =
+        db::platform_algo::realized_pnl_since(pool, bot.id, now_ns - 30 * 86_400_000_000_000_i64)
+            .await
+            .unwrap_or(0.0);
+
+    let mut equity_curve = Vec::with_capacity(closed_positions.len());
+    let mut daily: std::collections::BTreeMap<String, (f64, usize, usize)> =
+        std::collections::BTreeMap::new();
+    // symbol -> (trades, wins, pnl, gross_profit, gross_loss)
+    let mut symbols: std::collections::BTreeMap<String, (usize, usize, f64, f64, f64)> =
+        std::collections::BTreeMap::new();
+    // reason -> (count, pnl)
+    let mut exit_reasons: std::collections::BTreeMap<String, (usize, f64)> =
+        std::collections::BTreeMap::new();
+
+    let mut cumulative = 0.0_f64;
+    let mut peak_cumulative = 0.0_f64;
+    let mut max_drawdown = 0.0_f64;
+    let mut gross_profit = 0.0_f64;
+    let mut gross_loss = 0.0_f64;
+    let mut wins = 0usize;
+    let mut losses = 0usize;
+    let mut fees_paid = 0.0_f64;
+    let mut best_trade = f64::NEG_INFINITY;
+    let mut worst_trade = f64::INFINITY;
+    let mut win_run = 0i64;
+    let mut loss_run = 0i64;
+    let mut max_win_streak = 0i64;
+    let mut max_loss_streak = 0i64;
+
+    for row in &closed_positions {
+        let pnl = row.realized_pnl.unwrap_or(0.0);
+        let closed_at = row.closed_at.unwrap_or(row.opened_at);
+        fees_paid += row.entry_fee + row.exit_fee;
+        if pnl > 0.0 {
+            wins += 1;
+            gross_profit += pnl;
+            win_run += 1;
+            loss_run = 0;
+            max_win_streak = max_win_streak.max(win_run);
+        } else if pnl < 0.0 {
+            losses += 1;
+            gross_loss += pnl.abs();
+            loss_run += 1;
+            win_run = 0;
+            max_loss_streak = max_loss_streak.max(loss_run);
+        } else {
+            win_run = 0;
+            loss_run = 0;
+        }
+        best_trade = best_trade.max(pnl);
+        worst_trade = worst_trade.min(pnl);
+        cumulative += pnl;
+        peak_cumulative = peak_cumulative.max(cumulative);
+        max_drawdown = max_drawdown.max(peak_cumulative - cumulative);
+
+        equity_curve.push(serde_json::json!({
+            "closed_at": closed_at,
+            "symbol": row.symbol,
+            "side": row.side,
+            "pnl": pnl,
+            "cumulative_pnl": cumulative,
+            "equity": bot.capital + cumulative,
+        }));
+
+        let secs = closed_at.div_euclid(1_000_000_000);
+        let day = chrono::DateTime::from_timestamp(secs, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let day_entry = daily.entry(day).or_insert((0.0, 0, 0));
+        day_entry.0 += pnl;
+        day_entry.1 += 1;
+        if pnl > 0.0 {
+            day_entry.2 += 1;
+        }
+
+        let sym_entry = symbols
+            .entry(row.symbol.clone())
+            .or_insert((0, 0, 0.0, 0.0, 0.0));
+        sym_entry.0 += 1;
+        if pnl > 0.0 {
+            sym_entry.1 += 1;
+            sym_entry.3 += pnl;
+        } else if pnl < 0.0 {
+            sym_entry.4 += pnl.abs();
+        }
+        sym_entry.2 += pnl;
+
+        let reason = row
+            .exit_reason
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let reason_entry = exit_reasons.entry(reason).or_insert((0, 0.0));
+        reason_entry.0 += 1;
+        reason_entry.1 += pnl;
+    }
+
+    let closed_count = closed_positions.len();
+    let win_rate_pct = if closed_count > 0 {
+        wins as f64 / closed_count as f64 * 100.0
+    } else {
+        0.0
+    };
+    let avg_win = if wins > 0 {
+        gross_profit / wins as f64
+    } else {
+        0.0
+    };
+    let avg_loss = if losses > 0 {
+        gross_loss / losses as f64
+    } else {
+        0.0
+    };
+    let profit_factor = if gross_loss > 0.0 {
+        Some(gross_profit / gross_loss)
+    } else if gross_profit > 0.0 {
+        None
+    } else {
+        Some(0.0)
+    };
+    let peak_equity = bot.capital + peak_cumulative;
+    let max_drawdown_pct = if peak_equity > 0.0 {
+        max_drawdown / peak_equity * 100.0
+    } else {
+        0.0
+    };
+    let current_streak = if win_run > 0 {
+        win_run
+    } else if loss_run > 0 {
+        -loss_run
+    } else {
+        0
+    };
+    let return_pct = if bot.capital > 0.0 {
+        realized_pnl / bot.capital * 100.0
+    } else {
+        0.0
+    };
+    let open_exposure: f64 = open_positions
+        .iter()
+        .map(|p| p.quantity * p.entry_price)
+        .sum();
+
+    let daily_pnl: Vec<serde_json::Value> = daily
+        .into_iter()
+        .map(|(day, (pnl, trades, day_wins))| {
+            serde_json::json!({
+                "day": day,
+                "pnl": pnl,
+                "trades": trades,
+                "wins": day_wins,
+            })
+        })
+        .collect();
+
+    let mut symbol_rows: Vec<serde_json::Value> = symbols
+        .into_iter()
+        .map(|(symbol, (trades, symbol_wins, pnl, gp, gl))| {
+            let win_rate = if trades > 0 {
+                symbol_wins as f64 / trades as f64 * 100.0
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "symbol": symbol,
+                "trades": trades,
+                "wins": symbol_wins,
+                "losses": trades.saturating_sub(symbol_wins),
+                "win_rate_pct": win_rate,
+                "pnl": pnl,
+                "gross_profit": gp,
+                "gross_loss": gl,
+            })
+        })
+        .collect();
+    symbol_rows.sort_by(|a, b| {
+        b["pnl"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["pnl"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut exit_reason_rows: Vec<serde_json::Value> = exit_reasons
+        .into_iter()
+        .map(|(reason, (count, pnl))| {
+            serde_json::json!({
+                "reason": reason,
+                "count": count,
+                "pnl": pnl,
+            })
+        })
+        .collect();
+    exit_reason_rows.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+    });
+
+    let mut decision_breakdown: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    let mut reason_breakdown: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    for row in &decisions {
+        *decision_breakdown.entry(row.decision.clone()).or_insert(0) += 1;
+        let reason = reason_code(&row.decision, &row.explanation, &row.disagreements);
+        *reason_breakdown
+            .entry(format!("{}:{reason}", row.decision))
+            .or_insert(0) += 1;
+    }
+
+    let mut run_ok = 0usize;
+    let mut run_error = 0usize;
+    let mut run_running = 0usize;
+    let mut duration_sum_ms = 0.0_f64;
+    let mut duration_count = 0usize;
+    for run in &runs {
+        match run.status.as_str() {
+            "ok" => run_ok += 1,
+            "error" => run_error += 1,
+            "running" => run_running += 1,
+            _ => {}
+        }
+        if let Some(finished) = run.finished_at {
+            if finished >= run.started_at {
+                duration_sum_ms += (finished - run.started_at) as f64 / 1_000_000.0;
+                duration_count += 1;
+            }
+        }
+    }
+    let avg_run_duration_ms = if duration_count > 0 {
+        Some(duration_sum_ms / duration_count as f64)
+    } else {
+        None
+    };
+
+    let mut order_status: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut order_mode: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for order in &orders {
+        *order_status.entry(order.status.clone()).or_insert(0) += 1;
+        *order_mode.entry(order.execution_mode.clone()).or_insert(0) += 1;
+    }
+
+    let scheduler_enabled =
+        std::env::var("PLATFORM_ALGO_ENABLED").ok().as_deref() == Some("true");
+    let live_dry_run = std::env::var("PLATFORM_ALGO_LIVE_DRY_RUN")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "generated_at_ns": now_ns,
+        "scheduler_enabled": scheduler_enabled,
+        "run_active": state.platform_algo.run_active(),
+        "live_dry_run": live_dry_run,
+        "bot": bot,
+        "latest_run": latest_run,
+        "kpis": {
+            "capital": bot.capital,
+            "realized_pnl": realized_pnl,
+            "realized_pnl_today": realized_today,
+            "realized_pnl_7d": realized_7d,
+            "realized_pnl_30d": realized_30d,
+            "return_pct": return_pct,
+            "closed_trades": closed_count,
+            "open_positions": open_positions.len(),
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "win_rate_pct": win_rate_pct,
+            "gross_profit": gross_profit,
+            "gross_loss": gross_loss,
+            "profit_factor": profit_factor,
+            "avg_win": avg_win,
+            "avg_loss": avg_loss,
+            "expectancy": if closed_count > 0 { realized_pnl / closed_count as f64 } else { 0.0 },
+            "best_trade": if closed_count > 0 { best_trade } else { 0.0 },
+            "worst_trade": if closed_count > 0 { worst_trade } else { 0.0 },
+            "max_drawdown": max_drawdown,
+            "max_drawdown_pct": max_drawdown_pct,
+            "current_streak": current_streak,
+            "max_win_streak": max_win_streak,
+            "max_loss_streak": max_loss_streak,
+            "fees_paid": fees_paid,
+            "open_exposure": open_exposure,
+        },
+        "equity_curve": equity_curve,
+        "daily_pnl": daily_pnl,
+        "symbol_performance": symbol_rows,
+        "exit_reasons": exit_reason_rows,
+        "open_positions": open_positions,
+        "closed_positions": closed_positions.iter().rev().take(100).collect::<Vec<_>>(),
+        "decisions": {
+            "sampled": decisions.len(),
+            "decision_breakdown": decision_breakdown,
+            "reason_breakdown": reason_breakdown,
+            "recent": decisions,
+        },
+        "slaves": slaves,
+        "orders": {
+            "sampled": orders.len(),
+            "by_status": order_status,
+            "by_mode": order_mode,
+            "recent": orders.iter().take(100).collect::<Vec<_>>(),
+        },
+        "runs": {
+            "sampled": runs.len(),
+            "ok": run_ok,
+            "error": run_error,
+            "running": run_running,
+            "avg_duration_ms": avg_run_duration_ms,
+            "recent": runs.iter().take(30).collect::<Vec<_>>(),
+        },
     })))
 }
 

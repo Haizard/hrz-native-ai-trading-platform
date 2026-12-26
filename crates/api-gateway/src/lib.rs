@@ -425,6 +425,11 @@ pub fn router(state: AppState) -> Router {
         .route("/platform/algo/analyze", get(platform_algo_routes::analyze))
         .route("/platform/algo/run-once", post(platform_algo_routes::run_once))
         .route("/platform/algo/status", get(platform_algo_routes::status))
+        .route("/platform/algo/whoami", get(platform_algo_routes::whoami))
+        .route(
+            "/platform/algo/performance",
+            get(platform_algo_routes::performance),
+        )
         .route("/platform/algo/summary", get(platform_algo_routes::summary))
         .route("/platform/algo/replay", post(platform_algo_routes::replay))
         .route("/platform/algo/live/status", get(platform_algo_routes::live_status))
@@ -742,6 +747,7 @@ pub fn router(state: AppState) -> Router {
         .route("/symbol-chat", get(symbol_chat_page))
         .route("/news", get(news_page))
         .route("/discipline-guard", get(discipline_guard_page))
+        .route("/platform-admin", get(platform_admin_page))
         .route("/app.js", get(app_js))
         .route("/builder.js", get(builder_js))
         .route("/assets/{*path}", get(asset))
@@ -886,6 +892,27 @@ pub async fn symbol_chat_page() -> Result<axum::response::Response, StatusCode> 
 /// 404 when the page is not present beside the binary.
 pub async fn discipline_guard_page() -> Result<axum::response::Response, StatusCode> {
     let bytes = read_frontend("discipline-guard.html")?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// The operator-only platform bot performance dashboard at `/platform-admin`.
+///
+/// The page itself is static; every data route it calls is guarded by
+/// [`platform_algo_routes::PlatformAdmin`], so non-operators can load the shell
+/// but never see platform data.
+///
+/// # Errors
+/// 404 when the page is not present beside the binary.
+pub async fn platform_admin_page() -> Result<axum::response::Response, StatusCode> {
+    let bytes = read_frontend("platform-admin.html")?;
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),

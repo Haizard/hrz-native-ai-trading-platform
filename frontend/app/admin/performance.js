@@ -1,0 +1,959 @@
+/* Platform bot performance dashboard (operator-only).
+   Every number on this page is read from /platform/algo/* which enforces
+   PlatformAdmin on the server (fail-closed: 401/403/503). */
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const TOKEN_KEY = "atp.token";
+  const BOT_KEY = "pa.botId";
+  const token = () => localStorage.getItem(TOKEN_KEY) || "";
+  const state = { bots: [], data: null, loading: false };
+
+  const DEFAULT_GATE_NOTE =
+    "This dashboard is restricted to platform operators. Sign in with an operator account to view the platform bot's performance.";
+
+  // --- DOM helpers ---------------------------------------------------------
+
+  function make(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const key of Object.keys(attrs || {})) node.setAttribute(key, String(attrs[key]));
+    return node;
+  }
+
+  function cell(text, className) {
+    return make("td", className || "", text === undefined || text === null ? "" : text);
+  }
+
+  function pill(text, className) {
+    const node = make("span", "pa-pill " + (className || ""));
+    node.textContent = String(text);
+    node.classList.add(pillClass(text));
+    return node;
+  }
+
+  function pillClass(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+  }
+
+  function empty(text) {
+    return make("div", "pa-empty", text);
+  }
+
+  function renderTable(container, columns, rows, emptyText, rowFn, limit) {
+    container.replaceChildren();
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) {
+      container.append(empty(emptyText));
+      return;
+    }
+    const table = make("table", "pa-table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const col of columns) {
+      const label = typeof col === "string" ? col : col.label;
+      const th = make("th", typeof col === "string" ? "" : col.cls || "", label);
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    const sliced = limit ? list.slice(0, limit) : list;
+    for (const row of sliced) {
+      const tr = document.createElement("tr");
+      rowFn(row, tr);
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    container.append(table);
+  }
+
+  // --- Formatting ----------------------------------------------------------
+
+  function num(v, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (fallback || 0);
+  }
+
+  function money(v, signed) {
+    const n = num(v, 0);
+    const abs = Math.abs(n).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const sign = n < 0 ? "-" : signed && n > 0 ? "+" : "";
+    return `${sign}$${abs}`;
+  }
+
+  function plainMoney(v) {
+    return money(v, false);
+  }
+
+  function compactMoney(v) {
+    const n = num(v, 0);
+    const abs = Math.abs(n);
+    const sign = n < 0 ? "-" : "";
+    if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+    if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(2)}k`;
+    return `${sign}$${abs.toFixed(2)}`;
+  }
+
+  function pct(v, signed) {
+    const n = num(v, 0);
+    const sign = signed && n > 0 ? "+" : "";
+    return `${sign}${n.toFixed(2)}%`;
+  }
+
+  function price(v) {
+    if (v === null || v === undefined || v === "") return "-";
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "-";
+    const abs = Math.abs(n);
+    const digits = abs >= 1000 ? 2 : abs >= 1 ? 4 : 6;
+    return n.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: digits,
+    });
+  }
+
+  function qty(v) {
+    if (v === null || v === undefined || v === "") return "-";
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "-";
+    return n.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 6 });
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function fmtTime(ns) {
+    if (!ns) return "-";
+    const d = new Date(num(ns, 0) / 1e6);
+    if (Number.isNaN(d.getTime())) return "-";
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(
+      d.getUTCHours()
+    )}:${pad2(d.getUTCMinutes())} UTC`;
+  }
+
+  function fmtShortTime(ns) {
+    if (!ns) return "-";
+    const d = new Date(num(ns, 0) / 1e6);
+    if (Number.isNaN(d.getTime())) return "-";
+    return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(
+      d.getUTCMinutes()
+    )}`;
+  }
+
+  function pnlClass(v) {
+    const n = num(v, 0);
+    return n > 0 ? "up" : n < 0 ? "down" : "";
+  }
+
+  // --- API -----------------------------------------------------------------
+
+  async function call(path, options = {}) {
+    const headers = Object.assign({ "content-type": "application/json" }, options.headers || {});
+    if (token() && !options.skipAuth) headers.authorization = "Bearer " + token();
+    const init = Object.assign({}, options, { headers });
+    delete init.skipAuth;
+    const response = await fetch(path, init);
+    const text = await response.text();
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch (_) {
+      body = null;
+    }
+    if (!response.ok) {
+      const error = body && body.error;
+      const message =
+        (error && (error.message || error.code)) ||
+        (typeof error === "string" ? error : null) ||
+        `Request failed (${response.status})`;
+      const err = new Error(message);
+      err.status = response.status;
+      err.code = error && error.code;
+      throw err;
+    }
+    return body;
+  }
+
+  // --- Gate -----------------------------------------------------------------
+
+  function setBadge(text, cls) {
+    const b = $("paBadge");
+    b.textContent = text;
+    b.className = "pa-badge" + (cls ? " " + cls : "");
+  }
+
+  function showGate(title, note, withSwitch) {
+    $("paGate").hidden = false;
+    $("paContent").hidden = true;
+    $("paRefresh").hidden = true;
+    $("paGateTitle").textContent = title;
+    $("paGateNote").textContent = note;
+    $("paSwitch").hidden = !withSwitch;
+    $("paLoginForm").hidden = false;
+    $("paLoginError").hidden = true;
+  }
+
+  function showContent() {
+    $("paGate").hidden = true;
+    $("paContent").hidden = false;
+    $("paRefresh").hidden = false;
+  }
+
+  function handleAccessError(err) {
+    if (err.status === 401) {
+      setBadge("Sign in required", "off");
+      showGate(
+        "Session expired or sign in required",
+        "Your session is missing, expired or invalid. Sign in with your platform operator account.",
+        Boolean(token())
+      );
+    } else if (err.status === 403) {
+      setBadge("Admin only", "off");
+      showGate(
+        "Admin access required",
+        "This dashboard is restricted to platform operators. The signed-in account is not on the operator allowlist.",
+        Boolean(token())
+      );
+    } else if (err.status === 503) {
+      setBadge("Not configured", "off");
+      showGate(
+        "Operator access not configured",
+        "The server has not configured platform operator access.",
+        Boolean(token())
+      );
+    } else {
+      setBadge("Unavailable", "off");
+      showGate("Dashboard unavailable", err.message || "Request failed.", Boolean(token()));
+    }
+  }
+
+  // --- Boot / loading -------------------------------------------------------
+
+  function renderBotOptions(bots) {
+    const select = $("paBot");
+    select.replaceChildren();
+    if (!bots.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No bots yet";
+      select.append(opt);
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    for (const summary of bots) {
+      const bot = summary.bot || {};
+      const opt = document.createElement("option");
+      opt.value = bot.id || "";
+      opt.textContent = `${bot.name || "platform-master"} · ${bot.venue || "-"} · ${
+        bot.mode || "paper"
+      } · ${bot.status || "-"}`;
+      select.append(opt);
+    }
+  }
+
+  function pickBot(bots) {
+    const saved = localStorage.getItem(BOT_KEY) || "";
+    let chosen = bots.find((b) => b.bot && b.bot.id === saved);
+    if (!chosen) chosen = bots.find((b) => b.bot && b.bot.name === "platform-master");
+    if (!chosen) chosen = bots[0];
+    const id = chosen.bot.id;
+    localStorage.setItem(BOT_KEY, id);
+    $("paBot").value = id;
+    return id;
+  }
+
+  async function boot() {
+    if (!token()) {
+      setBadge("Sign in required", "off");
+      showGate("Operator sign-in", DEFAULT_GATE_NOTE, false);
+      return;
+    }
+    setBadge("Checking access...", "");
+    try {
+      const status = await call("/platform/algo/status");
+      const bots = Array.isArray(status.bots) ? status.bots : [];
+      state.bots = bots;
+      renderBotOptions(bots);
+      showContent();
+      if (!bots.length) {
+        state.data = null;
+        renderNoBotMeta(status);
+        $("paNoBot").hidden = false;
+        $("paDashboard").hidden = true;
+        setBadge("No bot yet", "off");
+        return;
+      }
+      $("paNoBot").hidden = true;
+      $("paDashboard").hidden = false;
+      const id = pickBot(bots);
+      await loadPerformance(id);
+    } catch (err) {
+      handleAccessError(err);
+    }
+  }
+
+  async function loadPerformance(botId) {
+    if (state.loading) return;
+    state.loading = true;
+    $("paRefresh").disabled = true;
+    $("paContent").classList.add("pa-loading");
+    try {
+      const data = await call(`/platform/algo/performance?bot_id=${encodeURIComponent(botId)}`);
+      state.data = data;
+      if (data.bot && data.bot.id) localStorage.setItem(BOT_KEY, data.bot.id);
+      render(data);
+      $("paUpdated").textContent = ` Last updated ${fmtTime(data.generated_at_ns)}.`;
+    } catch (err) {
+      if (err.status === 401 || err.status === 403 || err.status === 503) {
+        handleAccessError(err);
+        return;
+      }
+      setBadge("Unavailable", "off");
+      $("paUpdated").textContent = ` Could not refresh: ${err.message}`;
+    } finally {
+      state.loading = false;
+      $("paRefresh").disabled = false;
+      $("paContent").classList.remove("pa-loading");
+    }
+  }
+
+  // --- Rendering -----------------------------------------------------------
+
+  function render(data) {
+    const bot = data.bot || {};
+    const killed = Boolean(bot.kill_switch) || bot.status === "killed";
+    const active = bot.status === "active" && data.scheduler_enabled;
+    const label = `${String(bot.status || "unknown").toUpperCase()} · ${String(
+      bot.mode || "paper"
+    ).toUpperCase()}${data.scheduler_enabled ? " · SCHEDULER ON" : " · SCHEDULER OFF"}`;
+    setBadge(label, killed ? "off" : active ? "on" : "");
+
+    renderMeta(data);
+    renderKpis(data.kpis || {});
+    renderEquity(data.equity_curve || [], num(data.kpis && data.kpis.capital, 0));
+    renderDaily(data.daily_pnl || []);
+    renderOpen(data.open_positions || []);
+    renderSymbols(data.symbol_performance || []);
+    renderExits(data.exit_reasons || []);
+    renderClosed(data.closed_positions || []);
+    renderDecisions(data.decisions || {});
+    renderSlaves(data.slaves || []);
+    renderRuns(data.runs || {}, data.latest_run);
+    renderOrders(data.orders || {});
+  }
+
+  function renderNoBotMeta(status) {
+    const wrap = $("paMeta");
+    wrap.replaceChildren();
+    const add = (label, value, cls) => {
+      const chip = make("span", "pa-chip" + (cls ? " " + cls : ""));
+      chip.append(make("span", "", label), document.createTextNode(String(value)));
+      wrap.append(chip);
+    };
+    add("Scheduler", status.scheduler_enabled ? "on" : "off", status.scheduler_enabled ? "good" : "");
+    add("Run", status.run_active ? "in progress" : "idle");
+    add("Bot", "none persisted yet");
+  }
+
+  function renderMeta(data) {
+    const wrap = $("paMeta");
+    wrap.replaceChildren();
+    const bot = data.bot || {};
+    const add = (label, value, cls) => {
+      const chip = make("span", "pa-chip" + (cls ? " " + cls : ""));
+      chip.append(make("span", "", label), document.createTextNode(String(value)));
+      wrap.append(chip);
+    };
+    add(
+      "Status",
+      bot.status || "unknown",
+      bot.status === "active" ? "good" : bot.status === "killed" ? "bad" : ""
+    );
+    add(
+      "Mode",
+      bot.mode === "live" ? `live${data.live_dry_run ? " (dry-run)" : ""}` : bot.mode || "paper"
+    );
+    add("Venue", bot.venue || "-");
+    add("Scheduler", data.scheduler_enabled ? "on" : "off", data.scheduler_enabled ? "good" : "");
+    add("Run", data.run_active ? "in progress" : "idle");
+    add(
+      "Kill switch",
+      bot.kill_switch ? "ENGAGED" : "clear",
+      bot.kill_switch ? "bad" : "good"
+    );
+    add("Cadence", `${num(bot.cadence_sec, 0)}s`);
+    const universe = Array.isArray(bot.symbol_universe) ? bot.symbol_universe : [];
+    add("Universe", universe.length ? universe.join(", ") : "-");
+    const ladder = Array.isArray(bot.ladder) ? bot.ladder : [];
+    add("Ladder", ladder.length ? ladder.join(" / ") : "-");
+    add("Capital", plainMoney(bot.capital));
+    const latest = data.latest_run;
+    add(
+      "Latest run",
+      latest ? `${latest.status} · ${fmtTime(latest.started_at)}` : "never",
+      latest && latest.status === "error" ? "bad" : ""
+    );
+  }
+
+  function renderKpis(k) {
+    const wrap = $("paKpis");
+    wrap.replaceChildren();
+    const add = (label, value, sub, cls) => {
+      const card = make("div", "pa-kpi");
+      card.append(make("div", "pa-kpi__label", label));
+      card.append(make("div", "pa-kpi__value" + (cls ? " " + cls : ""), value));
+      card.append(make("div", "pa-kpi__sub", sub));
+      wrap.append(card);
+    };
+    const equity = num(k.capital, 0) + num(k.realized_pnl, 0);
+    add(
+      "Equity",
+      plainMoney(equity),
+      `Capital ${plainMoney(k.capital)} · Fees ${plainMoney(k.fees_paid)}`,
+      pnlClass(k.realized_pnl)
+    );
+    add(
+      "Realized PnL",
+      money(k.realized_pnl, true),
+      `Today ${money(k.realized_pnl_today, true)} · 7d ${money(k.realized_pnl_7d, true)} · 30d ${money(
+        k.realized_pnl_30d,
+        true
+      )}`,
+      pnlClass(k.realized_pnl)
+    );
+    add(
+      "Return",
+      pct(k.return_pct, true),
+      "Realized PnL on capital since inception",
+      pnlClass(k.return_pct)
+    );
+    add(
+      "Win rate",
+      `${num(k.win_rate_pct, 0).toFixed(1)}%`,
+      `${num(k.winning_trades, 0)}W / ${num(k.losing_trades, 0)}L of ${num(k.closed_trades, 0)} closed`,
+      ""
+    );
+    const pf =
+      k.profit_factor === null || k.profit_factor === undefined
+        ? num(k.gross_profit, 0) > 0
+          ? "∞"
+          : "-"
+        : num(k.profit_factor, 0).toFixed(2);
+    add(
+      "Profit factor",
+      pf,
+      `Gross +${plainMoney(k.gross_profit)} / -${plainMoney(k.gross_loss)}`,
+      ""
+    );
+    add(
+      "Max drawdown",
+      money(-num(k.max_drawdown, 0), false),
+      `${num(k.max_drawdown_pct, 0).toFixed(2)}% from peak equity`,
+      num(k.max_drawdown, 0) > 0 ? "down" : ""
+    );
+    const streak = num(k.current_streak, 0);
+    const streakText = streak > 0 ? `${streak}W` : streak < 0 ? `${-streak}L` : "-";
+    add(
+      "Trades",
+      String(num(k.closed_trades, 0)),
+      `Expectancy ${money(k.expectancy, true)} · Streak ${streakText} · Max ${num(
+        k.max_win_streak,
+        0
+      )}W/${num(k.max_loss_streak, 0)}L`,
+      ""
+    );
+    add(
+      "Open positions",
+      String(num(k.open_positions, 0)),
+      `Exposure ${plainMoney(k.open_exposure)} · Best ${money(k.best_trade, true)} · Worst ${money(
+        k.worst_trade,
+        true
+      )}`,
+      ""
+    );
+  }
+
+  function renderEquity(curve, capital) {
+    const box = $("paEquity");
+    box.replaceChildren();
+    if (!curve.length) {
+      box.append(empty("No closed trades yet. The equity curve appears after the first closed position."));
+      return;
+    }
+    const W = 860;
+    const H = 260;
+    const padL = 68;
+    const padR = 16;
+    const padT = 14;
+    const padB = 26;
+    let min = capital;
+    let max = capital;
+    for (const point of curve) {
+      const v = num(point.equity, capital);
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (max === min) {
+      max += 1;
+      min -= 1;
+    }
+    const padding = (max - min) * 0.08;
+    min -= padding;
+    max += padding;
+    const x = (i) =>
+      padL + (curve.length === 1 ? (W - padL - padR) / 2 : (i * (W - padL - padR)) / (curve.length - 1));
+    const y = (v) => padT + ((max - v) * (H - padT - padB)) / (max - min);
+
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Equity curve" });
+
+    for (let g = 0; g <= 4; g++) {
+      const value = min + ((max - min) * g) / 4;
+      const yy = y(value);
+      svg.append(svgEl("line", { x1: padL, x2: W - padR, y1: yy, y2: yy, class: "pa-eq-grid" }));
+      const label = svgEl("text", {
+        x: padL - 8,
+        y: yy + 3,
+        "text-anchor": "end",
+        class: "pa-eq-axis",
+      });
+      label.textContent = compactMoney(value);
+      svg.append(label);
+    }
+
+    if (capital >= min && capital <= max) {
+      const cy = y(capital);
+      svg.append(
+        svgEl("line", { x1: padL, x2: W - padR, y1: cy, y2: cy, class: "pa-eq-baseline" })
+      );
+      const capLabel = svgEl("text", {
+        x: W - padR,
+        y: cy - 5,
+        "text-anchor": "end",
+        class: "pa-eq-axis",
+      });
+      capLabel.textContent = `capital ${compactMoney(capital)}`;
+      svg.append(capLabel);
+    }
+
+    const points = curve.map((point, i) => [x(i), y(num(point.equity, capital))]);
+    let d = "";
+    for (let i = 0; i < points.length; i++) {
+      d += `${i === 0 ? "M" : "L"}${points[i][0].toFixed(1)} ${points[i][1].toFixed(1)} `;
+    }
+    if (points.length > 1) {
+      const area =
+        `${d}L${points[points.length - 1][0].toFixed(1)} ${(H - padB).toFixed(1)} ` +
+        `L${points[0][0].toFixed(1)} ${(H - padB).toFixed(1)} Z`;
+      svg.append(svgEl("path", { d: area, class: "pa-eq-area" }));
+    }
+    svg.append(svgEl("path", { d, class: "pa-eq-line" }));
+    const last = points[points.length - 1];
+    svg.append(svgEl("circle", { cx: last[0], cy: last[1], r: 3.5, class: "pa-eq-dot" }));
+
+    const first = curve[0];
+    const tail = curve[curve.length - 1];
+    const firstLabel = svgEl("text", {
+      x: padL,
+      y: H - 8,
+      "text-anchor": "start",
+      class: "pa-eq-axis",
+    });
+    firstLabel.textContent = fmtShortTime(first.closed_at);
+    svg.append(firstLabel);
+    if (curve.length > 1) {
+      const lastLabel = svgEl("text", {
+        x: W - padR,
+        y: H - 8,
+        "text-anchor": "end",
+        class: "pa-eq-axis",
+      });
+      lastLabel.textContent = fmtShortTime(tail.closed_at);
+      svg.append(lastLabel);
+    }
+    box.append(svg);
+  }
+
+  function renderDaily(daily) {
+    const box = $("paDaily");
+    box.replaceChildren();
+    if (!daily.length) {
+      box.append(empty("No closed trades yet."));
+      return;
+    }
+    const rows = daily.slice(-30);
+    const maxAbs = rows.reduce((m, r) => Math.max(m, Math.abs(num(r.pnl, 0))), 0) || 1;
+    const total = rows.reduce((sum, r) => sum + num(r.pnl, 0), 0);
+
+    const summary = make("div", "pa-barSummary");
+    summary.append(
+      make("span", "", `Last ${rows.length} day${rows.length === 1 ? "" : "s"}: ${money(total, true)}`),
+      make("span", "", `${rows[0].day} -> ${rows[rows.length - 1].day}`)
+    );
+    box.append(summary);
+
+    const wrap = make("div", "pa-bars");
+    const labelEvery = Math.max(1, Math.ceil(rows.length / 6));
+    rows.forEach((r, i) => {
+      const pnl = num(r.pnl, 0);
+      const col = make("div", "pa-barCol");
+      const track = make("div", "pa-barTrack");
+      track.title = `${r.day}: ${money(pnl, true)} · ${r.trades} trades · ${r.wins}W`;
+      const bar = make("div", "pa-bar " + (pnl >= 0 ? "pos" : "neg"));
+      bar.style.height = `${Math.max(2, (Math.abs(pnl) / maxAbs) * 48).toFixed(1)}%`;
+      track.append(bar);
+      const showLabel = i === 0 || i === rows.length - 1 || i % labelEvery === 0;
+      const label = make("div", "pa-barLabel", showLabel ? String(r.day || "").slice(5) : "");
+      col.append(track, label);
+      wrap.append(col);
+    });
+    box.append(wrap);
+  }
+
+  function renderOpen(rows) {
+    renderTable(
+      $("paOpen"),
+      ["Symbol", "Side", "Qty", "Entry", { label: "Stop", cls: "num" }, { label: "Target", cls: "num" }, { label: "Value", cls: "num" }, "Opened"],
+      rows,
+      "No open positions.",
+      (row, tr) => {
+        tr.append(cell(row.symbol, "mono"));
+        const side = cell("");
+        side.append(pill(row.side || "-", row.side === "long" ? "long" : "short"));
+        tr.append(side);
+        tr.append(cell(qty(row.quantity), "num"));
+        tr.append(cell(price(row.entry_price), "num"));
+        tr.append(cell(price(row.stop_loss), "num"));
+        tr.append(cell(price(row.take_profit), "num"));
+        tr.append(cell(plainMoney(num(row.quantity, 0) * num(row.entry_price, 0)), "num"));
+        tr.append(cell(fmtTime(row.opened_at), "mono dim"));
+      }
+    );
+  }
+
+  function renderSymbols(rows) {
+    renderTable(
+      $("paSymbols"),
+      ["Symbol", { label: "Trades", cls: "num" }, { label: "Win rate", cls: "num" }, { label: "PnL", cls: "num" }, { label: "Gross + / -", cls: "num" }],
+      rows,
+      "No closed trades yet.",
+      (row, tr) => {
+        tr.append(cell(row.symbol, "mono"));
+        tr.append(cell(String(num(row.trades, 0)), "num"));
+        tr.append(cell(`${num(row.win_rate_pct, 0).toFixed(1)}%`, "num"));
+        tr.append(cell(money(row.pnl, true), "num " + pnlClass(row.pnl)));
+        tr.append(
+          cell(`+${plainMoney(row.gross_profit)} / -${plainMoney(row.gross_loss)}`, "num dim")
+        );
+      }
+    );
+  }
+
+  function renderExits(rows) {
+    renderTable(
+      $("paExits"),
+      ["Exit reason", { label: "Trades", cls: "num" }, { label: "PnL", cls: "num" }],
+      rows,
+      "No closed trades yet.",
+      (row, tr) => {
+        tr.append(cell(row.reason || "unknown", "mono"));
+        tr.append(cell(String(num(row.count, 0)), "num"));
+        tr.append(cell(money(row.pnl, true), "num " + pnlClass(row.pnl)));
+      }
+    );
+  }
+
+  function renderClosed(rows) {
+    renderTable(
+      $("paClosed"),
+      ["Closed", "Symbol", "Side", { label: "Entry", cls: "num" }, { label: "Exit", cls: "num" }, { label: "PnL", cls: "num" }, "Reason"],
+      rows,
+      "No closed trades yet.",
+      (row, tr) => {
+        tr.append(cell(fmtTime(row.closed_at), "mono dim"));
+        tr.append(cell(row.symbol, "mono"));
+        const side = cell("");
+        side.append(pill(row.side || "-", row.side === "long" ? "long" : "short"));
+        tr.append(side);
+        tr.append(cell(price(row.entry_price), "num"));
+        tr.append(cell(price(row.exit_price), "num"));
+        tr.append(cell(money(row.realized_pnl, true), "num " + pnlClass(row.realized_pnl)));
+        tr.append(cell(row.exit_reason || "unknown", "mono dim"));
+      },
+      100
+    );
+  }
+
+  function renderDecisions(data) {
+    const mixBox = $("paDecisionMix");
+    mixBox.replaceChildren();
+    const breakdown = data.decision_breakdown || {};
+    const order = ["BUY", "SELL", "WAIT", "NO_TRADE"];
+    const keys = order.filter((key) => breakdown[key] !== undefined);
+    for (const key of Object.keys(breakdown)) {
+      if (!keys.includes(key)) keys.push(key);
+    }
+    if (!keys.length) {
+      mixBox.append(make("span", "pa-empty", "No decisions recorded yet."));
+    } else {
+      for (const key of keys) {
+        const item = make("span", "pa-mixPill");
+        item.append(pill(key, ""), make("strong", "", String(num(breakdown[key], 0))));
+        mixBox.append(item);
+      }
+      mixBox.append(make("span", "pa-mixPill", `Sampled: ${num(data.sampled, 0)}`));
+    }
+
+    const reasonsBox = $("paReasons");
+    reasonsBox.replaceChildren();
+    const reasons = Object.entries(data.reason_breakdown || {}).sort(
+      (a, b) => num(b[1], 0) - num(a[1], 0)
+    );
+    if (!reasons.length) {
+      reasonsBox.append(empty("No decision reasons recorded yet."));
+    } else {
+      const list = make("div", "pa-barsList");
+      const max = num(reasons[0][1], 1) || 1;
+      for (const [key, count] of reasons) {
+        const row = make("div", "pa-barRow");
+        row.append(make("div", "pa-barRow__label", key));
+        const track = make("div", "pa-barRow__track");
+        const fill = make("div", "pa-barRow__fill");
+        fill.style.width = `${Math.max(3, (num(count, 0) / max) * 100).toFixed(1)}%`;
+        track.append(fill);
+        row.append(track, make("div", "pa-barRow__count", String(num(count, 0))));
+        list.append(row);
+      }
+      reasonsBox.append(list);
+    }
+
+    renderTable(
+      $("paDecisions"),
+      ["Time", "Symbol", "Decision", { label: "Score", cls: "num" }, { label: "Conf", cls: "num" }, "Used sources", "Explanation"],
+      data.recent || [],
+      "No decisions recorded yet.",
+      (row, tr) => {
+        tr.append(cell(fmtTime(row.created_at), "mono dim"));
+        tr.append(cell(row.symbol, "mono"));
+        const decision = cell("");
+        decision.append(pill(row.decision || "-", ""));
+        tr.append(decision);
+        tr.append(cell(num(row.score, 0).toFixed(3), "num"));
+        tr.append(cell(num(row.confidence, 0).toFixed(2), "num"));
+        const sources = Array.isArray(row.used_sources) ? row.used_sources.join(", ") : "";
+        const sourcesCell = cell(sources || "-", "grow mono dim");
+        sourcesCell.title = sources;
+        tr.append(sourcesCell);
+        let snippet = "";
+        const exp = row.explanation;
+        if (exp && Array.isArray(exp.ensemble)) snippet = exp.ensemble.join(" · ");
+        else if (typeof exp === "string") snippet = exp;
+        else if (exp !== null && exp !== undefined) snippet = JSON.stringify(exp);
+        const expCell = cell(
+          snippet.length > 130 ? `${snippet.slice(0, 127)}...` : snippet || "-",
+          "grow dim"
+        );
+        expCell.title = snippet;
+        tr.append(expCell);
+      },
+      100
+    );
+  }
+
+  function renderSlaves(rows) {
+    renderTable(
+      $("paSlaves"),
+      ["Slave", { label: "Reports", cls: "num" }, { label: "Voting", cls: "num" }, { label: "Vetoes", cls: "num" }, { label: "Unavailable", cls: "num" }, { label: "Avg conf", cls: "num" }, "Last seen"],
+      rows,
+      "No persisted slave reports yet.",
+      (row, tr) => {
+        tr.append(cell(row.slave_id, "mono"));
+        const reports = num(row.reports, 0) || 1;
+        tr.append(cell(String(num(row.reports, 0)), "num"));
+        tr.append(cell(`${((num(row.vote_eligible_reports, 0) / reports) * 100).toFixed(0)}%`, "num"));
+        tr.append(cell(String(num(row.vetoes, 0)), "num"));
+        tr.append(cell(`${((num(row.unavailable_reports, 0) / reports) * 100).toFixed(0)}%`, "num"));
+        tr.append(cell(num(row.avg_confidence, 0).toFixed(2), "num"));
+        tr.append(cell(fmtTime(row.last_seen_ns), "mono dim"));
+      }
+    );
+  }
+
+  function renderRuns(runs, latest) {
+    const statsBox = $("paRunStats");
+    statsBox.replaceChildren();
+    const add = (label, value) => {
+      const chip = make("span", "pa-miniStat");
+      chip.append(document.createTextNode(label), make("strong", "", String(value)));
+      statsBox.append(chip);
+    };
+    add("Sampled", num(runs.sampled, 0));
+    add("OK", num(runs.ok, 0));
+    add("Errors", num(runs.error, 0));
+    add("Running", num(runs.running, 0));
+    add(
+      "Avg duration",
+      runs.avg_duration_ms === null || runs.avg_duration_ms === undefined
+        ? "-"
+        : `${num(runs.avg_duration_ms, 0).toFixed(0)} ms`
+    );
+    if (latest) {
+      add("Latest", `${latest.status} · ${fmtTime(latest.started_at)}`);
+    }
+
+    renderTable(
+      $("paRuns"),
+      ["Started", "Status", { label: "Symbols", cls: "num" }, { label: "Decisions", cls: "num" }, { label: "Duration", cls: "num" }, "Error"],
+      runs.recent || [],
+      "No runs recorded yet.",
+      (row, tr) => {
+        tr.append(cell(fmtTime(row.started_at), "mono dim"));
+        const status = cell("");
+        status.append(pill(row.status || "-", ""));
+        tr.append(status);
+        tr.append(cell(String(num(row.symbols_scanned, 0)), "num"));
+        tr.append(cell(String(num(row.decisions_count, 0)), "num"));
+        const duration =
+          row.finished_at && num(row.finished_at, 0) >= num(row.started_at, 0)
+            ? `${((num(row.finished_at, 0) - num(row.started_at, 0)) / 1e6).toFixed(0)} ms`
+            : "running";
+        tr.append(cell(duration, "num"));
+        const err = cell(row.error || "", "grow dim");
+        if (row.error) {
+          err.title = row.error;
+          err.textContent = row.error.length > 120 ? `${row.error.slice(0, 117)}...` : row.error;
+        } else {
+          err.textContent = "-";
+        }
+        tr.append(err);
+      },
+      30
+    );
+  }
+
+  function renderOrders(orders) {
+    const statsBox = $("paOrderStats");
+    statsBox.replaceChildren();
+    const add = (label, value) => {
+      const chip = make("span", "pa-miniStat");
+      chip.append(document.createTextNode(label), make("strong", "", String(value)));
+      statsBox.append(chip);
+    };
+    add("Sampled", num(orders.sampled, 0));
+    for (const [status, count] of Object.entries(orders.by_status || {})) {
+      add(status, num(count, 0));
+    }
+    for (const [mode, count] of Object.entries(orders.by_mode || {})) {
+      add(mode, num(count, 0));
+    }
+
+    renderTable(
+      $("paOrders"),
+      ["Time", "Symbol", "Action", "Side", { label: "Qty", cls: "num" }, { label: "Price", cls: "num" }, { label: "Notional", cls: "num" }, "Status", "Mode", "Reason"],
+      orders.recent || [],
+      "No orders recorded yet.",
+      (row, tr) => {
+        tr.append(cell(fmtTime(row.filled_at || row.created_at), "mono dim"));
+        tr.append(cell(row.symbol, "mono"));
+        tr.append(cell(row.action || "-", "mono dim"));
+        const side = cell("");
+        side.append(pill(row.side || "-", row.side === "buy" ? "buy" : "sell"));
+        tr.append(side);
+        tr.append(cell(qty(row.quantity), "num"));
+        tr.append(cell(price(row.price), "num"));
+        tr.append(cell(plainMoney(row.notional), "num"));
+        const status = cell("");
+        status.append(pill(row.status || "-", ""));
+        tr.append(status);
+        const mode = cell("");
+        mode.append(pill(row.execution_mode || "paper", ""));
+        tr.append(mode);
+        tr.append(cell(row.reason || "-", "grow dim"));
+      },
+      100
+    );
+  }
+
+  // --- Events --------------------------------------------------------------
+
+  $("paLoginForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const errorBox = $("paLoginError");
+    errorBox.hidden = true;
+    const email = $("paEmail").value.trim();
+    const password = $("paPassword").value;
+    if (!email || !password) {
+      errorBox.textContent = "Email and password are required.";
+      errorBox.hidden = false;
+      return;
+    }
+    const button = $("paLoginBtn");
+    button.disabled = true;
+    button.textContent = "Signing in...";
+    try {
+      const body = await call("/auth/login", {
+        method: "POST",
+        skipAuth: true,
+        body: JSON.stringify({ email, password }),
+      });
+      localStorage.setItem(TOKEN_KEY, body.token);
+      $("paPassword").value = "";
+      button.textContent = "Sign in";
+      await boot();
+    } catch (err) {
+      errorBox.textContent = err.message || "Sign in failed.";
+      errorBox.hidden = false;
+      button.textContent = "Sign in";
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  $("paSwitch").addEventListener("click", () => {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(BOT_KEY);
+    state.data = null;
+    state.bots = [];
+    $("paPassword").value = "";
+    setBadge("Sign in required", "off");
+    showGate("Operator sign-in", DEFAULT_GATE_NOTE, false);
+  });
+
+  $("paBot").addEventListener("change", () => {
+    const id = $("paBot").value;
+    if (!id) return;
+    localStorage.setItem(BOT_KEY, id);
+    loadPerformance(id);
+  });
+
+  $("paRefresh").addEventListener("click", () => {
+    if (state.data && state.data.bot && state.data.bot.id) {
+      loadPerformance(state.data.bot.id);
+    } else {
+      boot();
+    }
+  });
+
+  setInterval(() => {
+    if (document.hidden || !token() || !state.data || state.loading) return;
+    const id = state.data.bot && state.data.bot.id;
+    if (id) loadPerformance(id);
+  }, 30000);
+
+  boot();
+})();

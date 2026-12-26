@@ -1033,6 +1033,28 @@ pub async fn list_positions(
     rows.iter().map(position_from_row).collect()
 }
 
+/// Closed positions for a bot in chronological close order, newest `limit`
+/// included. Used for performance/equity-curve aggregation.
+pub async fn list_closed_positions(
+    pool: &PgPool,
+    bot_id: Uuid,
+    limit: i64,
+) -> Result<Vec<PlatformPositionRow>, DbError> {
+    let sql = format!(
+        "SELECT {POSITION_COLUMNS} FROM ( \
+             SELECT {POSITION_COLUMNS} FROM platform_algo_positions \
+             WHERE bot_id = $1 AND status = 'closed' \
+             ORDER BY closed_at DESC LIMIT $2 \
+         ) recent ORDER BY closed_at ASC"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(bot_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(position_from_row).collect()
+}
+
 /// Close an open position with exit details. Returns false if no open row.
 #[allow(clippy::too_many_arguments)]
 pub async fn close_position(

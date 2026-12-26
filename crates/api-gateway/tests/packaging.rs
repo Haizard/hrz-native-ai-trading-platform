@@ -214,6 +214,10 @@ fn every_file_the_shell_loads_is_served_by_a_route_and_present() {
         "/assets/styles/community.css",
         "/assets/styles/account.css",
         "/assets/styles/public.css",
+        "/assets/styles/luxalgo-theme.css",
+        "/assets/styles/production.css",
+        "/assets/styles/workspace.css",
+        "/assets/styles/chart.css",
         "/assets/styles/responsive.css",
     ];
     assert_eq!(styles, expected, "the stylesheet order changed");
@@ -228,7 +232,7 @@ fn every_file_the_shell_loads_is_served_by_a_route_and_present() {
                 .strip_prefix(root.join("frontend/app"))
                 .expect("a file under frontend/app")
                 .to_string_lossy()
-                .to_string();
+                .replace('\\', "/");
             let reference = format!("/assets/{relative}");
             assert!(
                 scripts.contains(&format!("/assets/{relative}"))
