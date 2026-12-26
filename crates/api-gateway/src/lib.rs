@@ -328,6 +328,7 @@ pub fn router(state: AppState) -> Router {
         .route("/concepts", get(concept_routes::concepts))
         .route("/concept-events", get(concept_routes::concept_events))
         .route("/concept-events/scan", get(concept_routes::scan))
+        .route("/alchemist/scan", get(concept_routes::alchemist_scan))
         .route("/econ/latest", get(econ_routes::latest))
         .route("/econ/next", get(econ_routes::next))
         .route(

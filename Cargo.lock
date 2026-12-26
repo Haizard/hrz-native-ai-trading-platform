@@ -124,6 +124,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 name = "analytics-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "proptest",
  "serde",
  "serde_json",

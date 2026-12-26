@@ -189,6 +189,7 @@ pub fn default_v1_slaves() -> Vec<SlaveSpec> {
         SlaveSpec::context("research_lab", SlaveKind::Context),
         SlaveSpec { vote_eligible: false, ..SlaveSpec::voting("kronos", SlaveKind::Model) },
         SlaveSpec::voting("specialized_strategy", SlaveKind::Setup),
+        SlaveSpec { vote_eligible: false, ..SlaveSpec::voting("alchemist_msnr", SlaveKind::Setup) },
         SlaveSpec::context("strategy_intelligence", SlaveKind::Context),
         SlaveSpec::context("state_space_coupling", SlaveKind::Context),
         SlaveSpec::context("research_complexity", SlaveKind::Context),

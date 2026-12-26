@@ -44,6 +44,7 @@
       "volume.poor_extreme", "volume.poc",
     ],
     lifecycle_box: [
+      "pa.alchemist_msnr",
       "pa.range_contraction", "pa.level_rejection", "pa.compression_breakout",
       "sd.zone_tested", "sd.zone_compression", "sd.proximal_distal",
       "session.opening_gap",
@@ -115,6 +116,79 @@
   function shapeOf(id) {
     if (id.startsWith("candles.")) return "bar_marker";
     return SHAPE_INDEX.get(id) || null;
+  }
+
+  /// Render the shared Alchemist analysis using native chart shapes.
+  function alchemist(analysis, now, chartTf) {
+    if (!analysis) return [];
+    const out = [];
+    const bull = 0xff26a69a, bear = 0xffef5350, neutral = 0xff90a4ae, gold = 0xffffb74d;
+    const line = (from, price, label, color, until = 0) =>
+      out.push({ type: "level_run", from_ns: from, until_ns: until, price, label, color });
+    const path = (points, label, color) => {
+      if (points && points.length >= 2) out.push({ type: "polyline", points, closed: false, label, color });
+    };
+    const box = (from, to, low, high, label, color, state = "confirmed") =>
+      out.push({ type: "lifecycle_box", from_ns: from, to_ns: to, low, high, label, color, state });
+    const mark = (at, price, label, color, below = false) =>
+      out.push({ type: "candle_mark", at_ns: at, price, label, color, below });
+    for (const f of analysis.frames || []) {
+      const tf = f.timeframe;
+      if ((tf === "1w" || tf === "1d") && f.levels && f.levels.length) {
+        const host = f.levels[f.levels.length-1];
+        out.push({ type: "readout", at_ns: host.confirmed_ns, price: (host.low+host.high)/2,
+          text: `${tf} storyline · ${f.bias}${tf === "1d" && analysis.monthly_bias ? " · 1M " + analysis.monthly_bias : ""}`, color: neutral });
+      }
+      if (tf !== chartTf && tf !== "4h" && tf !== "1h") continue;
+      const levels = (f.levels || []).filter(l => l.state !== "invalidated" && l.state !== "broken")
+        .sort((a,b) => b.confirmed_ns-a.confirmed_ns).slice(0, tf === chartTf ? 12 : 6);
+      for (const l of levels) {
+        const flipped = l.state === "flipped";
+        const support = (l.side === "support") !== flipped;
+        const color = support ? bull : bear;
+        const label = `Alchemist ${tf} ${flipped ? (support ? "RBS" : "SBR") : (support ? "V" : "A")} · ${l.state}`;
+        box(l.origin_ns, now, l.low, l.high, label, color, l.state === "fresh" ? "forming" : "confirmed");
+        line(l.origin_ns, (l.low+l.high)/2, label, color);
+      }
+      path([...(f.trend || []), ...(f.trend_end ? [f.trend_end] : [])], `${tf} close trend`, neutral);
+      if (f.trend_break) mark(f.trend_break.at_ns, f.trend_break.price, `${tf} trendline break`, gold);
+      path(f.qm, `${tf} Quasimodo`, gold);
+      if (f.qm && f.qm.length === 4) {
+        const shoulder = f.qm[0];
+        line(shoulder.at_ns, shoulder.price, `${tf} QM shoulder`, gold);
+      }
+      if (tf === chartTf || tf === "4h") {
+        const ratios = ["0", "23.6", "38.2", "50", "61.8", "78.6", "100", "127.2", "161.8"];
+        (f.fib || []).forEach((p,i) => line(p.at_ns, p.price, `${tf} Fib ${ratios[i]}%`, neutral));
+      }
+      if (levels.length) line(levels[0].confirmed_ns, (levels[0].low+levels[0].high)/2,
+        `${tf} ${f.bias}`, neutral, now);
+    }
+    for (const s of (analysis.sessions || []).slice(-2)) {
+      box(s.from_ns, s.to_ns, s.low, s.high, "Asian range · London clock", neutral);
+      line(s.from_ns, (s.low+s.high)/2, "Asian 50%", neutral, s.to_ns);
+    }
+    for (const s of (analysis.setups || []).slice(-12)) {
+      const bullish = s.direction === "bullish", color = bullish ? bull : bear;
+      const duration = ({ "15m": 900, "30m": 1800, "2h": 7200 }[s.timeframe] || 900) * 1e9;
+      const end = s.retest_ns + 6*duration;
+      if (s.parent_range && (s.model === "h4_m30_crt" || s.model === "ny_h1_m15")) {
+        const r = s.parent_range;
+        box(r.from_ns, r.to_ns, r.low, r.high, "Reference range", neutral);
+        line(r.from_ns, (r.low+r.high)/2, "Range 50%", neutral, end);
+        line(r.from_ns, r.low, "Range low", neutral, end);
+        line(r.from_ns, r.high, "Range high", neutral, end);
+      }
+      mark(s.sweep_ns, s.sweep_price ?? s.level, `${s.model} · sweep / reference`, gold, bullish);
+      mark(s.break_ns, s.break_price ?? s.entry, "Structure break", neutral, bullish);
+      box(s.zone_origin_ns || s.retest_ns, s.retest_ns, s.zone_low, s.zone_high, "Decision / order block", color);
+      box(s.retest_ns, end, s.zone_low, s.zone_high, "Entry / retest zone", color);
+      box(s.retest_ns, end, Math.min(s.entry,s.stop), Math.max(s.entry,s.stop), "SL", bear);
+      box(s.retest_ns, end, Math.min(s.entry,s.target), Math.max(s.entry,s.target), "TP · 2R", bull);
+      line(s.retest_ns, s.entry, "Entry", color, end);
+      mark(s.retest_ns, s.entry, s.confluence ? "Retest · Fib confluence" : "Retest", color, bullish);
+    }
+    return out;
   }
 
   /// A shape that claims no price may travel the price frame even when its
@@ -576,5 +650,5 @@
     }
   }
 
-  return { rgba, from, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
+  return { rgba, from, alchemist, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
 });

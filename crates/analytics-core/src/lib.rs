@@ -46,6 +46,7 @@
 #![deny(missing_docs)]
 
 pub mod absorption;
+pub mod alchemist;
 pub mod advanced_research;
 pub mod bar_delta;
 pub mod candlesticks;

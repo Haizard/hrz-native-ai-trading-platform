@@ -99,6 +99,69 @@ pub struct ConceptEventsResponse {
     pub events: Vec<market_data::concepts::ConceptEvent>,
 }
 
+/// Query for the multi-timeframe Alchemist chart study.
+#[derive(Debug, Deserialize)]
+pub struct AlchemistQuery {
+    pub symbol: String,
+    pub timeframe: Option<String>,
+}
+
+/// Shared closed-candle analysis, with unavailable sources reported explicitly.
+#[derive(Debug, Serialize)]
+pub struct AlchemistResponse {
+    pub analysis: analytics_core::alchemist::Analysis,
+    pub as_of_ns: i64,
+    pub unavailable: Vec<String>,
+}
+
+/// Scan the source timeframes used by the chart and strategy.
+pub async fn alchemist_scan(
+    State(state): State<AppState>,
+    Query(query): Query<AlchemistQuery>,
+) -> Result<Json<AlchemistResponse>, ApiError> {
+    use analytics_core::types::Timeframe;
+    let symbol = query.symbol.trim().to_uppercase();
+    if symbol.is_empty() {
+        return Err(ApiError::bad_request("SYMBOL_REQUIRED", "symbol is required"));
+    }
+    let mut tfs = vec![Timeframe::W1, Timeframe::D1, Timeframe::H4, Timeframe::H2,
+        Timeframe::H1, Timeframe::M30, Timeframe::M15];
+    if let Some(raw) = query.timeframe {
+        let tf: Timeframe = raw.parse().map_err(|_| ApiError::bad_request("TIMEFRAME_UNKNOWN", raw))?;
+        if !tfs.contains(&tf) { tfs.push(tf); }
+    }
+    let now = crate::now_ns();
+    let mut series = Vec::new();
+    let mut unavailable = Vec::new();
+    // Keep the number of concurrent upstream requests bounded.
+    for batch in tfs.chunks(4) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for &tf in batch {
+            let windows = state.windows.clone();
+            let symbol = symbol.clone();
+            tasks.spawn(async move {
+                let result = windows.candles_capped(&symbol, tf, now.saturating_sub(500 * tf.nanos()), now, 500).await;
+                (tf, result.map(|w| w.candles).ok())
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Ok((tf, Some(candles))) = result {
+                if !candles.is_empty() { series.push((tf, candles)); continue; }
+                unavailable.push(tf.to_string());
+            } else if let Ok((tf, None)) = result {
+                unavailable.push(tf.to_string());
+            }
+        }
+    }
+    if series.is_empty() {
+        return Err(ApiError::unavailable(format!("no Alchemist candle data for {symbol}")));
+    }
+    series.sort_by_key(|(tf, _)| std::cmp::Reverse(tf.nanos()));
+    let analysis = tokio::task::spawn_blocking(move || analytics_core::alchemist::analyze(&series, now))
+        .await.map_err(|e| ApiError::unavailable(format!("Alchemist analysis failed: {e}")))?;
+    Ok(Json(AlchemistResponse { analysis, as_of_ns: now, unavailable }))
+}
+
 /// `GET /concept-events`: the live stream in the contract shape.
 pub async fn concept_events(
     State(state): State<AppState>,

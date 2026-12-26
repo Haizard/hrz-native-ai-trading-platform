@@ -356,6 +356,17 @@ async fn load_series(
             })?;
         series.push((*tf, window.candles));
     }
+    // Alchemist's auxiliary resolutions do not change the configured bot ladder.
+    if ladder.contains(&Timeframe::H4) {
+        for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
+            if ladder.contains(&tf) { continue; }
+            let bars = match tf { Timeframe::D1 => lookback.max(500), Timeframe::W1 => lookback.max(120), _ => lookback };
+            let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 2));
+            if let Ok(window) = state.windows.candles(symbol, tf, from, now_ns).await {
+                series.push((tf, window.candles));
+            }
+        }
+    }
     Ok(series)
 }
 
@@ -434,6 +445,11 @@ fn config_from_row(
     symbols: Vec<String>,
 ) -> PlatformBotConfig {
     let mut cfg = PlatformBotConfig::paper_v1(row.name.clone(), row.venue.clone(), symbols);
+    if let Some(ladder) = ladder_from_json(&row.ladder) {
+        if let Ok(frames) = parse_ladder(&ladder) {
+            cfg.ladder = frames.iter().map(|tf| timeframe_label(*tf).to_string()).collect();
+        }
+    }
     cfg.mode = match row.mode.as_str() {
         "live" => platform_algo::BotMode::Live,
         _ => platform_algo::BotMode::Paper,
@@ -464,7 +480,7 @@ fn config_from_row(
         }
     }
     if row.mode != "paper" {
-        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos") {
+        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos" || s.id == "alchemist_msnr") {
             spec.vote_eligible = false;
         }
     }
@@ -656,7 +672,8 @@ pub async fn analyze(
     let series = load_series(&state, &symbol, &ladder, lookback, now_ns).await?;
     let trades = load_trades(&state, &symbol, &series);
     let econ_events = load_recent_econ_concepts(&state, now_ns);
-    let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
+    let mut cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
+    cfg.ladder = ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect();
     let research = load_research(&state, &symbol, &ladder, &series, now_ns).await;
     let decision = analyze_in_worker(
         &cfg,
@@ -745,7 +762,7 @@ pub async fn run_once_inner(
 
     let db = state.db.clone();
     let run_started = std::time::Instant::now();
-    let (bot_id, run_id, bot_cfg, bot_key, mut portfolio) = if persist {
+    let (bot_id, run_id, mut bot_cfg, bot_key, mut portfolio) = if persist {
         let Some(db) = db.as_ref() else {
             return Err(ApiError::bad_request(
                 "DB_UNAVAILABLE",
@@ -856,6 +873,7 @@ pub async fn run_once_inner(
         )
     };
 
+    bot_cfg.ladder = ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect();
     let live_gate_cfg = platform_algo::live::LiveGateConfig::from_env();
     let live_arm_state = if persist && matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
         if let (Some(database), Some(bot_id)) = (state.db.as_ref(), bot_id) {
@@ -901,6 +919,7 @@ pub async fn run_once_inner(
                 ).await;
                 if let Some(price) = series
                     .iter()
+                    .filter(|(tf, _)| ladder.contains(tf))
                     .min_by_key(|(tf, _)| tf.nanos())
                     .and_then(|(_, candles)| candles.last())
                     .map(|c| c.close)
@@ -987,7 +1006,7 @@ pub async fn run_once_inner(
                     None
                 };
 
-                let finest = series.iter().min_by_key(|(tf, _)| tf.nanos());
+                let finest = series.iter().filter(|(tf, _)| ladder.contains(tf)).min_by_key(|(tf, _)| tf.nanos());
                 let (outcome, execution_mode_label) = match finest.and_then(|(tf, candles)| {
                     candles.last().map(|candle| {
                         (
@@ -1758,6 +1777,8 @@ pub async fn get_config(
 /// Request body for `PUT /platform/algo/config`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
+    /// Opt in to Alchemist setup votes for paper bots.
+    pub alchemist_vote_enabled: Option<bool>,
     /// Enable pretrained Kronos votes for paper bots.
     pub kronos_vote_enabled: Option<bool>,
     /// Opt in to preliminary neural votes for paper bots only.
@@ -1884,7 +1905,10 @@ pub async fn update_config(
         None => None,
     };
 
-    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() {
+    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() || req.alchemist_vote_enabled.is_some() {
+        if req.alchemist_vote_enabled == Some(true) && bot.mode != "paper" {
+            return Err(ApiError::bad_request("ALCHEMIST_VOTE_DISABLED", "Alchemist voting requires a paper bot"));
+        }
         if req.neural_vote_enabled == Some(true) && (bot.mode != "paper" || !crate::platform_neural::configured()) {
             return Err(ApiError::bad_request("NEURAL_VOTE_DISABLED", "neural voting requires a configured worker and a paper bot"));
         }
@@ -1892,7 +1916,7 @@ pub async fn update_config(
             return Err(ApiError::bad_request("KRONOS_VOTE_DISABLED", "Kronos voting requires a paper bot"));
         }
         let mut specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
-        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled)] {
+        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled), ("alchemist_msnr", req.alchemist_vote_enabled)] {
             if let (Some(spec), Some(enabled)) = (specs.iter_mut().find(|s| s.id == id), enabled) {
                 spec.vote_eligible = enabled;
                 if enabled { spec.enabled = true; }
@@ -3151,6 +3175,16 @@ async fn load_backtest_series(
                 })?;
             series.push((*tf, window.candles));
         }
+        if ladder.contains(&Timeframe::H4) {
+            for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
+                if ladder.contains(&tf) { continue; }
+                let bars = match tf { Timeframe::D1 => lookback_bars.max(500), Timeframe::W1 => lookback_bars.max(120), _ => lookback_bars };
+                let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 10));
+                if let Ok(window) = state.windows.candles(symbol, tf, from, now_ns).await {
+                    series.push((tf, window.candles));
+                }
+            }
+        }
         out.insert(symbol.clone(), series);
     }
     Ok(out)
@@ -3608,10 +3642,11 @@ async fn load_research(
     };
     let source = state.bots.history_source();
     let neural_books = if state.bots.feed_history_source().as_ref() == Some(&source) { books.as_slice() } else { &[] };
+    let primary_series: Vec<_> = series.iter().filter(|(tf, _)| ladder.contains(tf)).cloned().collect();
     let (cross, options, neural) = tokio::join!(
         tokio::time::timeout(std::time::Duration::from_secs(3), cross),
         tokio::time::timeout(std::time::Duration::from_secs(3), options),
-        crate::platform_neural::predict(source.as_str(), symbol, series, neural_books, as_of_ns)
+        crate::platform_neural::predict(source.as_str(), symbol, &primary_series, neural_books, as_of_ns)
     );
     platform_algo::runner::ResearchInputs {
         books, cross_market: cross.unwrap_or_default(), options: options.unwrap_or_default(),

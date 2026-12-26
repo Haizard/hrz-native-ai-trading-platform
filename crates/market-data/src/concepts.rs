@@ -317,6 +317,18 @@ const CONVEXITY_PARAMS: &[ConceptParam] = &[ConceptParam {
 pub fn concept_registry() -> &'static [ConceptSpec] {
     &[
         ConceptSpec {
+            id: "pa.alchemist_msnr",
+            version: "1.0.0",
+            library: Library::PriceAction,
+            name: "Alchemist MSNR",
+            description: "Body levels, freshness, flips, swing structure, Fibonacci and multi-timeframe sweep and retest setups.",
+            parameters: &[],
+            required_channels: DataChannels::CANDLES,
+            pane: false,
+            overlay: false,
+            event_kinds: &[],
+        },
+        ConceptSpec {
             id: "smc.bos",
             version: "1.0.0",
             library: Library::Smc,

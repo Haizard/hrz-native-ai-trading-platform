@@ -497,6 +497,10 @@ fn setup_bracket(
         OrderSide::Sell => SlaveDirection::Bearish,
     };
     for report in &decision.slave_reports {
+        // A chart/research-only Alchemist report must not alter execution brackets.
+        if report.slave_id == "alchemist_msnr" && !report.vote_eligible {
+            continue;
+        }
         if let Some((stop, target)) = setup_from_report(report, wanted, fill_price) {
             return Some((stop, target));
         }

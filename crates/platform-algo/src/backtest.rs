@@ -219,6 +219,7 @@ pub struct SearchReport {
 struct SeriesBundle {
     symbol: String,
     series: Vec<(Timeframe, Vec<Candle>)>,
+    primary_count: usize,
     finest: Timeframe,
     decision_points: Vec<i64>,
 }
@@ -294,6 +295,14 @@ fn build_bundle(
         let candles = map.remove(tf).unwrap_or_default();
         ordered.push((*tf, candles));
     }
+    let primary_count = ordered.len();
+    if ladder.contains(&Timeframe::H4) {
+        for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
+            if !ladder.contains(&tf) {
+                if let Some(candles) = map.remove(&tf) { ordered.push((tf, candles)); }
+            }
+        }
+    }
     let finest = *ladder.last().ok_or_else(|| "ladder empty".to_string())?;
     let finest_series = ordered
         .iter()
@@ -319,6 +328,7 @@ fn build_bundle(
     Ok(SeriesBundle {
         symbol: symbol.to_string(),
         series: ordered,
+        primary_count,
         finest,
         decision_points: points,
     })
@@ -493,6 +503,10 @@ fn compute_reports_for_all_slaves_with_progress(
     let slaves = adapters::default_slaves();
     let mut all_specs: Vec<SlaveSpec> = crate::config::default_v1_slaves();
     for s in &mut all_specs {
+        if s.id == "alchemist_msnr" {
+            // Paper replay evaluates the setup before a bot opts into its vote.
+            s.vote_eligible = true;
+        }
         if s.kind == crate::config::SlaveKind::Context {
             s.enabled = false;
             s.vote_eligible = false;
@@ -532,7 +546,7 @@ fn compute_reports_for_all_slaves_with_progress(
             let observation = match analytics_core::multiscale::MultiTimeframeObservation::from_series(
                 &bundle.symbol,
                 as_of_ns,
-                series_at.clone(),
+                series_at[..bundle.primary_count].to_vec(),
                 "platform-algo-backtest",
                 min_completed.max(2),
             ) {

@@ -71,6 +71,7 @@ reports/*-soak.log
 .commandcode/
 
 # Local tooling/runtime artifacts (never commit)
+/docs/famouse strategic/
 __pycache__/
 *.py[cod]
 .chrome-profile/
