@@ -463,6 +463,16 @@ fn compute_reports_for_all_slaves(
     bundles: &[SeriesBundle],
     min_completed: usize,
 ) -> HashMap<(String, i64), Vec<SlaveReport>> {
+    // The no-op callback never cancels, so the error arm is unreachable here.
+    compute_reports_for_all_slaves_with_progress(bundles, min_completed, &mut |_, _| true)
+        .unwrap_or_else(|_| HashMap::new())
+}
+
+fn compute_reports_for_all_slaves_with_progress(
+    bundles: &[SeriesBundle],
+    min_completed: usize,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<HashMap<(String, i64), Vec<SlaveReport>>, String> {
     // Cache all slave reports for every symbol/decision point. This is the expensive step.
     // Context-only research slaves are excluded by default for backtest speed; they do not vote.
     let slaves = adapters::default_slaves();
@@ -474,8 +484,14 @@ fn compute_reports_for_all_slaves(
         }
     }
     let mut cache = HashMap::new();
+    let total_points: usize = bundles.iter().map(|b| b.decision_points.len()).sum();
+    let mut done_points = 0usize;
     for bundle in bundles {
         for &as_of_ns in &bundle.decision_points {
+            if !progress(done_points, total_points.max(1)) {
+                return Err("search cancelled".into());
+            }
+            done_points += 1;
             // Only pass candles that are not in the future relative to this decision point.
             // (from_series rejects future-opening candles.)
             let series_at: Vec<(Timeframe, Vec<Candle>)> = bundle
@@ -514,7 +530,7 @@ fn compute_reports_for_all_slaves(
             cache.insert((bundle.symbol.clone(), as_of_ns), reports);
         }
     }
-    cache
+    Ok(cache)
 }
 
 /// Run a deterministic backtest for one candidate over preloaded series.
@@ -865,7 +881,22 @@ pub fn run_search(
     request: &SearchRequest,
     series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
 ) -> Result<SearchReport, String> {
+    run_search_with_progress(request, series_by_symbol, &mut |_, _, _| true)
+}
+
+/// Run a deterministic search and report progress as `(phase, done, total)`.
+///
+/// `phase` is `"preparing_reports"` while the shared slave reports are built
+/// (one per symbol decision point -- the expensive step) and
+/// `"evaluating_candidates"` while candidate strategies are backtested.
+/// Returning `false` from the callback cancels the search.
+pub fn run_search_with_progress(
+    request: &SearchRequest,
+    series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
+    progress: &mut dyn FnMut(&'static str, usize, usize) -> bool,
+) -> Result<SearchReport, String> {
     let candidates = generate_candidates(request);
+    let total_candidates = candidates.len();
     let ladder = normalize_ladder(&request.ladder)?;
     let min_completed = request.min_completed_candles.clamp(5, 500);
     let mut bundles = Vec::new();
@@ -885,10 +916,19 @@ pub fn run_search(
     if bundles.is_empty() {
         return Err("no usable symbol series for backtest".into());
     }
-    let report_cache = compute_reports_for_all_slaves(&bundles, min_completed);
+    if !progress("preparing_reports", 0, 1) {
+        return Err("search cancelled".into());
+    }
+    let report_cache =
+        compute_reports_for_all_slaves_with_progress(&bundles, min_completed, &mut |done, total| {
+            progress("preparing_reports", done, total)
+        })?;
 
     let mut ranked = Vec::new();
-    for candidate in candidates {
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        if !progress("evaluating_candidates", idx, total_candidates.max(1)) {
+            return Err("search cancelled".into());
+        }
         let req = BacktestRequest {
             symbols: request.symbols.clone(),
             ladder: request.ladder.clone(),
@@ -901,6 +941,9 @@ pub fn run_search(
             Ok(report) => ranked.push(report),
             Err(e) => warnings.push(format!("{}: {}", candidate.name, e)),
         }
+    }
+    if !progress("evaluating_candidates", total_candidates, total_candidates.max(1)) {
+        return Err("search cancelled".into());
     }
     ranked.sort_by(|a, b| {
         b.combined

@@ -860,6 +860,36 @@ a { color: inherit; }
   color: var(--text-3);
 }
 
+/* ---- Search progress ------------------------------------------------------- */
+
+.pa-progress {
+  padding: 12px 16px 0;
+}
+
+.pa-progress__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font: 11px var(--font-mono);
+}
+
+.pa-progress__track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+
+.pa-progress__fill {
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--up);
+  transition: width 240ms ease;
+}
+
 /* ---- Loading shimmer ------------------------------------------------------ */
 
 .pa-loading { opacity: 0.6; pointer-events: none; }

@@ -1065,63 +1065,234 @@
 })();
 
 // --- Self-backtest / edge search --------------------------------------------
+//
+// The search now runs as a background job: POST starts it and returns a job_id,
+// then this block polls the job every ~700ms and shows the phase, a progress
+// bar, the elapsed time, and a Cancel button that asks the server to stop.
 (function () {
   const btn = document.getElementById('paRunSearch');
   const out = document.getElementById('paSearchResult');
   const stats = document.getElementById('paSearchStats');
+  const progress = document.getElementById('paSearchProgress');
+  const phaseEl = document.getElementById('paSearchPhase');
+  const countEl = document.getElementById('paSearchCount');
+  const barEl = document.getElementById('paSearchBar');
   if (!btn || !out) return;
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    btn.textContent = 'Searching...';
-    out.textContent = 'Running deterministic backtest search over stored candles...';
-    if (stats) stats.replaceChildren();
+
+  const PHASE_TEXT = {
+    loading_candles: 'Loading stored candles',
+    preparing_reports: 'Computing slave reports',
+    evaluating_candidates: 'Backtesting candidates',
+    done: 'Done',
+  };
+
+  // The active job, or null when idle.
+  let active = null;
+
+  function authHeaders() {
+    const t = localStorage.getItem('atp.token') || '';
+    return t ? { Authorization: 'Bearer ' + t } : {};
+  }
+
+  async function readBody(res) {
+    const text = await res.text();
     try {
-      const token = localStorage.getItem('atp.token') || '';
-      const res = await fetch('/platform/algo/backtest/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-        body: JSON.stringify({ lookback_bars: 400, max_candidates: 18, min_completed_candles: 30, train_fraction: 0.7 })
+      return text ? JSON.parse(text) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function errorText(body) {
+    return (body && body.error && (body.error.message || body.error.code))
+      || body.message || body.code || JSON.stringify(body);
+  }
+
+  function setProgress(shown, phase, done, total, startedAt) {
+    if (!progress) return;
+    progress.hidden = !shown;
+    if (!shown) return;
+    const elapsed = Math.max(0, Math.round((Date.now() - (startedAt || Date.now())) / 1000));
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    if (phaseEl) phaseEl.textContent = (PHASE_TEXT[phase] || phase || 'Working') + '\u2026';
+    if (barEl) barEl.style.width = pct + '%';
+    if (countEl) {
+      const parts = [];
+      if (total > 0) parts.push(done + ' / ' + total + ' (' + pct + '%)');
+      parts.push(elapsed + 's elapsed');
+      countEl.textContent = parts.join(' \u00b7 ');
+    }
+  }
+
+  function clearTimers(job) {
+    if (job.timer) clearTimeout(job.timer);
+    if (job.ticker) clearInterval(job.ticker);
+    job.timer = null;
+    job.ticker = null;
+  }
+
+  function resetButton() {
+    btn.disabled = false;
+    btn.textContent = 'Run edge search';
+  }
+
+  function finish(job, kind, message, result) {
+    if (active !== job) return;
+    clearTimers(job);
+    active = null;
+    resetButton();
+    setProgress(false, '', 0, 0, job.startedAt);
+    if (kind === 'ok') {
+      renderResult(result || {});
+    } else if (kind === 'cancelled') {
+      out.textContent = 'Search cancelled.';
+    } else {
+      out.textContent = 'Search failed: ' + (message || 'Unknown error.');
+    }
+  }
+
+  function renderResult(body) {
+    const best = body.best;
+    if (stats) {
+      stats.replaceChildren();
+      const items = [
+        ['Evaluated', body.evaluated ?? 0],
+        ['Best', best ? best.name : '-'],
+        ['Net return', best ? (Number(best.net_return_pct).toFixed(2) + '%') : '-'],
+        ['Max DD', best ? (Number(best.max_drawdown_pct).toFixed(2) + '%') : '-'],
+        ['Trades', best ? best.trades : '-'],
+      ];
+      for (const [k, v] of items) {
+        const span = document.createElement('span');
+        span.className = 'pa-pill';
+        span.textContent = k + ': ' + v;
+        stats.append(span);
+      }
+    }
+    const ranked = (body.ranked || []).slice(0, 8).map((r) => ({
+      name: r.candidate?.name,
+      objective: r.combined?.objective_score,
+      net_return_pct: r.combined?.net_return_pct,
+      max_dd_pct: r.combined?.max_drawdown_pct,
+      win_rate_pct: r.combined?.win_rate_pct,
+      trades: r.combined?.closed_trades,
+      train_obj: r.train?.objective_score,
+      holdout_obj: r.holdout?.objective_score,
+      slaves: r.candidate?.slave_ids?.length,
+    }));
+    out.textContent = JSON.stringify({
+      ok: body.ok,
+      bot_id: body.bot_id,
+      evaluated: body.evaluated,
+      best,
+      top: ranked,
+      warnings: body.warnings || [],
+    }, null, 2);
+  }
+
+  async function poll(job) {
+    if (active !== job) return;
+    try {
+      const res = await fetch('/platform/algo/backtest/search/' + encodeURIComponent(job.jobId), {
+        headers: authHeaders(),
       });
-      const body = await res.json().catch(() => ({}));
+      const body = await readBody(res);
+      if (active !== job) return;
       if (!res.ok) {
-        const msg = (body && body.error && (body.error.message || body.error.code))
-          || body.message || body.code || JSON.stringify(body);
-        out.textContent = 'Search failed: ' + msg;
+        finish(job, 'error', errorText(body));
         return;
       }
-      const best = body.best;
-      if (stats) {
-        const items = [
-          ['Evaluated', body.evaluated ?? 0],
-          ['Best', best ? best.name : '-'],
-          ['Net return', best ? (Number(best.net_return_pct).toFixed(2) + '%') : '-'],
-          ['Max DD', best ? (Number(best.max_drawdown_pct).toFixed(2) + '%') : '-'],
-          ['Trades', best ? best.trades : '-'],
-        ];
-        for (const [k,v] of items) {
-          const span = document.createElement('span');
-          span.className = 'pa-pill';
-          span.textContent = k + ': ' + v;
-          stats.append(span);
-        }
+      job.phase = body.phase;
+      job.done = body.done || 0;
+      job.total = body.total || 0;
+      setProgress(true, job.phase, job.done, job.total, job.startedAt);
+      if (body.status === 'ok') {
+        finish(job, 'ok', null, body.result || {});
+        return;
       }
-      const ranked = (body.ranked || []).slice(0, 8).map((r) => ({
-        name: r.candidate?.name,
-        objective: r.combined?.objective_score,
-        net_return_pct: r.combined?.net_return_pct,
-        max_dd_pct: r.combined?.max_drawdown_pct,
-        win_rate_pct: r.combined?.win_rate_pct,
-        trades: r.combined?.closed_trades,
-        train_obj: r.train?.objective_score,
-        holdout_obj: r.holdout?.objective_score,
-        slaves: r.candidate?.slave_ids?.length,
-      }));
-      out.textContent = JSON.stringify({ ok: body.ok, bot_id: body.bot_id, evaluated: body.evaluated, best, top: ranked, warnings: body.warnings || [] }, null, 2);
+      if (body.status === 'error') {
+        finish(job, 'error', body.error || 'Search failed.');
+        return;
+      }
+      if (body.status === 'cancelled') {
+        finish(job, 'cancelled');
+        return;
+      }
+      job.timer = setTimeout(() => poll(job), 700);
     } catch (e) {
-      out.textContent = 'Search error: ' + (e && e.message ? e.message : String(e));
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Run edge search';
+      finish(job, 'error', e && e.message ? e.message : String(e));
+    }
+  }
+
+  async function cancelActive() {
+    const job = active;
+    if (!job) return;
+    job.cancelling = true;
+    btn.disabled = true;
+    btn.textContent = 'Cancelling\u2026';
+    if (job.jobId) {
+      try {
+        await fetch('/platform/algo/backtest/search/' + encodeURIComponent(job.jobId) + '/cancel', {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+      } catch (_) {
+        // The poller will stop on its own if the job is gone.
+      }
+    }
+    // Stop polling now even if the server has not noticed the cancel yet.
+    finish(job, 'cancelled');
+  }
+
+  btn.addEventListener('click', async () => {
+    if (active) {
+      await cancelActive();
+      return;
+    }
+    const job = {
+      jobId: null,
+      phase: 'loading_candles',
+      done: 0,
+      total: 0,
+      startedAt: Date.now(),
+      timer: null,
+      ticker: null,
+      cancelling: false,
+    };
+    active = job;
+    btn.disabled = true;
+    btn.textContent = 'Starting\u2026';
+    if (stats) stats.replaceChildren();
+    out.textContent = 'Starting deterministic backtest search over stored candles\u2026';
+    setProgress(true, job.phase, 0, 0, job.startedAt);
+    job.ticker = setInterval(() => {
+      if (active === job) setProgress(true, job.phase, job.done, job.total, job.startedAt);
+    }, 500);
+
+    try {
+      const res = await fetch('/platform/algo/backtest/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ lookback_bars: 400, max_candidates: 18, min_completed_candles: 30, train_fraction: 0.7 }),
+      });
+      const body = await readBody(res);
+      if (active !== job) return;
+      if (!res.ok) {
+        finish(job, 'error', errorText(body));
+        return;
+      }
+      if (body.job_id) {
+        job.jobId = body.job_id;
+        btn.disabled = false;
+        btn.textContent = 'Cancel search';
+        out.textContent = 'Search is running in the background. You can close this tab; the result is kept for 30 minutes.';
+        poll(job);
+        return;
+      }
+      // Older server: the POST answered with the final result directly.
+      finish(job, 'ok', null, body);
+    } catch (e) {
+      finish(job, 'error', e && e.message ? e.message : String(e));
     }
   });
 })();

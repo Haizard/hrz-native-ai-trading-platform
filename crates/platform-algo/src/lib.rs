@@ -38,7 +38,8 @@ pub use service::{
 };
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};
 pub use backtest::{
-    generate_candidates, run_backtest, run_search, BacktestExecutionConfig, BacktestMetrics,
+    generate_candidates, run_backtest, run_search, run_search_with_progress,
+    BacktestExecutionConfig, BacktestMetrics,
     BacktestObjective, BacktestReport, BacktestRequest, SearchReport, SearchRequest,
     StrategyCandidate,
 };

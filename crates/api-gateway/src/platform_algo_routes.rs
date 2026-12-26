@@ -16,10 +16,10 @@
 //! is deny.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
 use analytics_core::types::{Candle, Timeframe};
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::Json;
@@ -3191,7 +3191,59 @@ pub async fn backtest(
     })))
 }
 
-/// `POST /platform/algo/backtest/search` - deterministic search over slave/setting candidates.
+/// In-memory state of one running or finished edge-search job.
+///
+/// No database row is needed: an operator search is short-lived and the job is
+/// discarded after 30 minutes.
+#[derive(Debug, Clone)]
+struct SearchJobState {
+    id: String,
+    status: &'static str,
+    phase: &'static str,
+    done: usize,
+    total: usize,
+    started_at_ns: i64,
+    finished_at_ns: Option<i64>,
+    error: Option<String>,
+    result: Option<serde_json::Value>,
+    cancel: bool,
+}
+
+type SearchJobHandle = Arc<StdMutex<SearchJobState>>;
+
+static SEARCH_JOBS: LazyLock<StdMutex<HashMap<String, SearchJobHandle>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn search_job_now_ns() -> i64 {
+    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+}
+
+fn lock_search_job(job: &SearchJobHandle) -> std::sync::MutexGuard<'_, SearchJobState> {
+    job.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn search_job_json(state: &SearchJobState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": state.status == "ok",
+        "job_id": state.id,
+        "status": state.status,
+        "phase": state.phase,
+        "done": state.done,
+        "total": state.total,
+        "started_at_ns": state.started_at_ns,
+        "finished_at_ns": state.finished_at_ns,
+        "error": state.error,
+        "result": state.result,
+    })
+}
+
+/// `POST /platform/algo/backtest/search` - start a deterministic search over
+/// slave/setting candidates in the background.
+///
+/// The search can take a while (slave reports are computed for every decision
+/// point first). It returns a `job_id` immediately; poll
+/// `GET /platform/algo/backtest/search/{job_id}` for progress and the result,
+/// or `POST /platform/algo/backtest/search/{job_id}/cancel` to stop it.
 pub async fn backtest_search(
     State(state): State<AppState>,
     _admin: PlatformAdmin,
@@ -3202,7 +3254,6 @@ pub async fn backtest_search(
     let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
     let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
     let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
-    let series = load_backtest_series(&state, &symbols, &ladder, lookback_bars).await?;
     let request = platform_algo::SearchRequest {
         symbols: symbols.clone(),
         ladder: ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect(),
@@ -3223,31 +3274,167 @@ pub async fn backtest_search(
         }),
         slave_universe: req.slave_universe,
     };
-    let report = platform_algo::run_search(&request, &series)
-        .map_err(|e| ApiError::bad_request("BACKTEST_SEARCH_FAILED", e))?;
-    let best = report.ranked.first().map(|r| serde_json::json!({
-        "name": r.candidate.name,
-        "objective_score": r.combined.objective_score,
-        "net_return_pct": r.combined.net_return_pct,
-        "max_drawdown_pct": r.combined.max_drawdown_pct,
-        "win_rate_pct": r.combined.win_rate_pct,
-        "trades": r.combined.closed_trades,
-        "train_objective_score": r.train.objective_score,
-        "holdout_objective_score": r.holdout.objective_score,
-        "slave_ids": r.candidate.slave_ids,
-        "fusion": r.candidate.fusion,
-        "execution": r.candidate.execution,
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let started_at_ns = search_job_now_ns();
+    let job: SearchJobHandle = Arc::new(StdMutex::new(SearchJobState {
+        id: job_id.clone(),
+        status: "running",
+        phase: "loading_candles",
+        done: 0,
+        total: 0,
+        started_at_ns,
+        finished_at_ns: None,
+        error: None,
+        result: None,
+        cancel: false,
     }));
+    {
+        let mut jobs = SEARCH_JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        let cutoff = started_at_ns - 30 * 60 * 1_000_000_000;
+        jobs.retain(|_, handle| {
+            let guard = lock_search_job(handle);
+            guard.status == "running" || guard.started_at_ns >= cutoff
+        });
+        jobs.insert(job_id.clone(), Arc::clone(&job));
+    }
+
+    let bot_id = bot.id;
+    let venue = bot.venue.clone();
+    let task_state = state.clone();
+    let task_job = Arc::clone(&job);
+    tokio::spawn(async move {
+        let loaded = load_backtest_series(&task_state, &symbols, &ladder, lookback_bars).await;
+        let series = match loaded {
+            Ok(series) => series,
+            Err(error) => {
+                let mut guard = lock_search_job(&task_job);
+                guard.status = "error";
+                guard.error = Some(error.message().to_string());
+                guard.finished_at_ns = Some(search_job_now_ns());
+                return;
+            }
+        };
+        {
+            let mut guard = lock_search_job(&task_job);
+            if guard.cancel {
+                guard.status = "cancelled";
+                guard.error = Some("Search cancelled.".to_string());
+                guard.finished_at_ns = Some(search_job_now_ns());
+                return;
+            }
+            guard.phase = "preparing_reports";
+            guard.done = 0;
+            guard.total = 0;
+        }
+        let progress_job = Arc::clone(&task_job);
+        let worker = tokio::task::spawn_blocking(move || {
+            platform_algo::run_search_with_progress(&request, &series, &mut |phase, done, total| {
+                let mut guard = lock_search_job(&progress_job);
+                if guard.cancel {
+                    return false;
+                }
+                guard.phase = phase;
+                guard.done = done;
+                guard.total = total;
+                true
+            })
+        })
+        .await;
+        let mut guard = lock_search_job(&task_job);
+        guard.finished_at_ns = Some(search_job_now_ns());
+        match worker {
+            Ok(Ok(report)) => {
+                let best = report.ranked.first().map(|r| serde_json::json!({
+                    "name": r.candidate.name,
+                    "objective_score": r.combined.objective_score,
+                    "net_return_pct": r.combined.net_return_pct,
+                    "max_drawdown_pct": r.combined.max_drawdown_pct,
+                    "win_rate_pct": r.combined.win_rate_pct,
+                    "trades": r.combined.closed_trades,
+                    "train_objective_score": r.train.objective_score,
+                    "holdout_objective_score": r.holdout.objective_score,
+                    "slave_ids": r.candidate.slave_ids,
+                    "fusion": r.candidate.fusion,
+                    "execution": r.candidate.execution,
+                }));
+                guard.status = "ok";
+                guard.phase = "done";
+                guard.result = Some(serde_json::json!({
+                    "ok": true,
+                    "bot_id": bot_id,
+                    "venue": venue,
+                    "lookback_bars": lookback_bars,
+                    "evaluated": report.evaluated,
+                    "warnings": report.warnings,
+                    "best": best,
+                    "ranked": report.ranked.into_iter().take(20).collect::<Vec<_>>(),
+                }));
+            }
+            Ok(Err(message)) => {
+                if message.contains("cancelled") {
+                    guard.status = "cancelled";
+                    guard.error = Some("Search cancelled.".to_string());
+                } else {
+                    guard.status = "error";
+                    guard.error = Some(message);
+                }
+            }
+            Err(join_error) => {
+                guard.status = "error";
+                guard.error = Some(format!("search worker failed: {join_error}"));
+            }
+        }
+    });
+
     Ok(Json(serde_json::json!({
         "ok": true,
-        "bot_id": bot.id,
-        "venue": bot.venue,
-        "lookback_bars": lookback_bars,
-        "evaluated": report.evaluated,
-        "warnings": report.warnings,
-        "best": best,
-        "ranked": report.ranked.into_iter().take(20).collect::<Vec<_>>(),
+        "job_id": job_id,
+        "status": "running",
+        "started_at_ns": started_at_ns,
     })))
+}
+
+/// `GET /platform/algo/backtest/search/{job_id}` - progress and result of a search job.
+pub async fn backtest_search_status(
+    State(_state): State<AppState>,
+    _admin: PlatformAdmin,
+    Path(job_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handle = {
+        let jobs = SEARCH_JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.get(&job_id).cloned()
+    };
+    let Some(handle) = handle else {
+        return Err(ApiError::not_found(format!(
+            "search job {job_id} was not found (it may have expired)"
+        )));
+    };
+    let guard = lock_search_job(&handle);
+    Ok(Json(search_job_json(&guard)))
+}
+
+/// `POST /platform/algo/backtest/search/{job_id}/cancel` - ask a running search to stop.
+pub async fn backtest_search_cancel(
+    State(_state): State<AppState>,
+    _admin: PlatformAdmin,
+    Path(job_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handle = {
+        let jobs = SEARCH_JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.get(&job_id).cloned()
+    };
+    let Some(handle) = handle else {
+        return Err(ApiError::not_found(format!("search job {job_id} was not found")));
+    };
+    {
+        let mut guard = lock_search_job(&handle);
+        if guard.status == "running" {
+            guard.cancel = true;
+        }
+    }
+    let guard = lock_search_job(&handle);
+    Ok(Json(search_job_json(&guard)))
 }
 
 #[derive(Debug, Deserialize)]

@@ -223,6 +223,13 @@
                 </div>
                 <button type="button" class="pa-ghost" id="paRunSearch">Run edge search</button>
               </div>
+              <div class="pa-progress" id="paSearchProgress" hidden>
+                <div class="pa-progress__head">
+                  <span id="paSearchPhase">Starting…</span>
+                  <span id="paSearchCount"></span>
+                </div>
+                <div class="pa-progress__track"><div class="pa-progress__fill" id="paSearchBar"></div></div>
+              </div>
               <div class="pa-miniStats" id="paSearchStats"></div>
               <pre class="pa-scroll pa-json" id="paSearchResult">No search run yet.</pre>
             </section>
