@@ -432,6 +432,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/platform/algo/summary", get(platform_algo_routes::summary))
         .route("/platform/algo/replay", post(platform_algo_routes::replay))
+        .route("/platform/algo/backtest/by-symbol", post(platform_algo_routes::jobs::backtest))
+        .route("/platform/algo/train", post(platform_algo_routes::jobs::train))
+        .route("/platform/algo/models", get(platform_algo_routes::jobs::models))
+        .route("/platform/algo/jobs/{id}", get(platform_algo_routes::jobs::status))
+        .route("/platform/algo/jobs/{id}/cancel", post(platform_algo_routes::jobs::cancel))
         .route("/platform/algo/backtest", post(platform_algo_routes::backtest))
         .route("/platform/algo/backtest/search", post(platform_algo_routes::backtest_search))
         .route(

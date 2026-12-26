@@ -4,11 +4,22 @@ use std::panic::AssertUnwindSafe;
 use std::time::Instant;
 
 use analytics_core::multiscale::MultiTimeframeObservation;
-use analytics_core::types::{Candle, Timeframe, Trade};
+use analytics_core::types::{Candle, Timeframe, Trade, OrderBookSnapshot};
 use market_data::concepts::ConceptEvent;
 
 use crate::config::SlaveSpec;
 use crate::slave::SlaveReport;
+
+/// Optional point-in-time research inputs. Empty collections mean unavailable data.
+#[derive(Debug, Clone, Default)]
+pub struct ResearchInputs {
+    /// Sequenced venue snapshots available at the decision time.
+    pub books: Vec<OrderBookSnapshot>,
+    /// Independently sourced synchronized market candles.
+    pub cross_market: Vec<(String, Vec<Candle>)>,
+    /// Options chains supplied by a provider, where available.
+    pub options: Vec<analytics_core::options_positioning::OptionsChain>,
+}
 
 /// Shared context passed to every slave.
 #[derive(Debug, Clone)]
@@ -27,6 +38,8 @@ pub struct SlaveContext<'a> {
     pub trades_by_timeframe: &'a [(Timeframe, Vec<Trade>)],
     /// Economic release concept events for the analysis window (for concept_econ).
     pub econ_events: &'a [ConceptEvent],
+    /// Optional point-in-time research inputs.
+    pub research: Option<&'a ResearchInputs>,
 }
 
 /// A deterministic slave.
@@ -89,7 +102,7 @@ pub fn run_slaves_observed(
                 continue;
             }
         };
-        if !spec.vote_eligible {
+        if !spec.vote_eligible || !slave.vote_eligible() {
             report.vote_eligible = false;
         }
         on_report(id, started.elapsed().as_secs_f64(), &report);

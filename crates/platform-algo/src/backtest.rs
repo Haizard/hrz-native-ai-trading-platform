@@ -478,7 +478,7 @@ fn compute_reports_for_all_slaves_with_progress(
     let slaves = adapters::default_slaves();
     let mut all_specs: Vec<SlaveSpec> = crate::config::default_v1_slaves();
     for s in &mut all_specs {
-        if s.id == "kronos" || s.id == "research_lab" {
+        if s.kind == crate::config::SlaveKind::Context {
             s.enabled = false;
             s.vote_eligible = false;
         }
@@ -525,6 +525,7 @@ fn compute_reports_for_all_slaves_with_progress(
                 series: &series_at,
                 trades_by_timeframe: &[],
                 econ_events: &[],
+                research: None,
             };
             let reports = run_slaves(&slaves, &all_specs, &ctx);
             cache.insert((bundle.symbol.clone(), as_of_ns), reports);
@@ -994,14 +995,15 @@ mod tests {
         let symbol = "BTCUSDT".to_string();
         let t0 = 1_700_000_000_000_000_000i64;
         let m5 = 300_000_000_000i64;
+        let end = t0 + 80 * m5;
         let mut map = HashMap::new();
         map.insert(
             symbol.clone(),
             vec![
-                (Timeframe::H4, series(&symbol, Timeframe::H4, 200, t0, 4 * 3600_000_000_000, 0.2)),
-                (Timeframe::H1, series(&symbol, Timeframe::H1, 400, t0, 3600_000_000_000, 0.05)),
-                (Timeframe::M15, series(&symbol, Timeframe::M15, 800, t0, 15 * 60_000_000_000, 0.01)),
-                (Timeframe::M5, series(&symbol, Timeframe::M5, 1200, t0, m5, 0.003)),
+                (Timeframe::H4, series(&symbol, Timeframe::H4, 40, end - 40 * 4 * 3600_000_000_000, 4 * 3600_000_000_000, 0.2)),
+                (Timeframe::H1, series(&symbol, Timeframe::H1, 50, end - 50 * 3600_000_000_000, 3600_000_000_000, 0.05)),
+                (Timeframe::M15, series(&symbol, Timeframe::M15, 60, end - 60 * 15 * 60_000_000_000, 15 * 60_000_000_000, 0.01)),
+                (Timeframe::M5, series(&symbol, Timeframe::M5, 80, t0, m5, 0.003)),
             ],
         );
         map

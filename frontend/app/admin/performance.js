@@ -1467,3 +1467,75 @@
     }
   });
 })();
+
+
+(function () {
+  "use strict";
+  const el = id => document.getElementById(id);
+  if (!el("paResearchSymbols")) return;
+  let active = null;
+  const headers = () => {
+    const token = localStorage.getItem("atp.token") || "";
+    return { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) };
+  };
+  const output = el("paResearchResult");
+  const controls = [el("paSymbolBacktest"), el("paSymbolTrain")];
+  const cancel = el("paResearchCancel");
+  function busy(value) {
+    controls.forEach(b => { b.disabled = value; });
+    cancel.disabled = !value;
+  }
+  async function request(path, body) {
+    const res = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: headers(),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || data.error || "Request failed (" + res.status + ")");
+    return data;
+  }
+  function render(job) {
+    output.textContent = job.status + " · " + job.done + "/" + job.total +
+      (job.current_symbol ? " · " + job.current_symbol : "") + "\n" +
+      JSON.stringify(job.results, null, 2);
+    output.style.whiteSpace = "pre-wrap";
+  }
+  async function poll(id) {
+    while (active === id) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (active !== id) return;
+      try {
+        const job = await request("/platform/algo/jobs/" + encodeURIComponent(id));
+        render(job);
+        if (job.finished_at_ns != null) { active = null; busy(false); return; }
+      } catch (error) {
+        output.textContent = error.message;
+        active = null; busy(false); return;
+      }
+    }
+  }
+  async function start(kind) {
+    if (active) return;
+    const symbols = el("paResearchSymbols").value.split(",").map(s => s.trim()).filter(Boolean);
+    const timeframe = el("paResearchTimeframe").value;
+    const bars = Number(el("paResearchBars").value);
+    if (!symbols.length || !Number.isInteger(bars) || bars < 80 || bars > 5000) {
+      output.textContent = "Enter symbols and a bar count between 80 and 5000."; return;
+    }
+    busy(true);
+    try {
+      const ladder = ["4h", "1h", "15m", "5m"];
+      const index = ladder.indexOf(timeframe);
+      const selectedLadder = index >= 0 ? ladder.slice(0, index + 1) : ["1w", "3d", "1d"];
+      const body = kind === "train" ? { symbols, timeframe, lookback_bars: bars } :
+        { symbols, ladder: selectedLadder.join(","), lookback_bars: bars };
+      const job = await request(kind === "train" ? "/platform/algo/train" : "/platform/algo/backtest/by-symbol", body);
+      active = job.id; render(job); poll(job.id);
+    } catch (error) { output.textContent = error.message; busy(false); }
+  }
+  controls[0].addEventListener("click", () => start("backtest"));
+  controls[1].addEventListener("click", () => start("train"));
+  cancel.addEventListener("click", async () => {
+    if (!active) return;
+    try { await request("/platform/algo/jobs/" + encodeURIComponent(active) + "/cancel", {}); }
+    catch (error) { output.textContent = error.message; }
+  });
+})();

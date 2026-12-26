@@ -218,6 +218,26 @@
             <section class="pa-card">
               <div class="pa-cardHead">
                 <div>
+                  <h2>Symbol research</h2>
+                  <div class="pa-sub">Run isolated paper backtests or train a per-symbol model in the background.</div>
+                </div>
+              </div>
+              <div class="pa-research-controls">
+                <label>Symbols <input id="paResearchSymbols" placeholder="BTCUSDT, ETHUSDT"></label>
+                <label>Timeframe <select id="paResearchTimeframe">
+                  <option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1d</option>
+                </select></label>
+                <label>Bars <input id="paResearchBars" type="number" min="80" max="5000" value="1000"></label>
+                <button type="button" class="pa-ghost" id="paSymbolBacktest">Backtest symbols</button>
+                <button type="button" class="pa-ghost" id="paSymbolTrain">Train symbols</button>
+                <button type="button" class="pa-ghost" id="paResearchCancel" disabled>Cancel job</button>
+              </div>
+              <div class="pa-scroll" id="paResearchResult" aria-live="polite">No research job started.</div>
+            </section>
+
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
                   <h2>Self-backtest / edge search</h2>
                   <div class="pa-sub">Deterministic paper replay over stored candles. Tests slave combinations and settings to find a winning backtest edge. No live orders.</div>
                 </div>

@@ -126,6 +126,7 @@ fn partial_slave_failure_and_panic_are_contained() {
         series: &series,
         trades_by_timeframe: &[],
         econ_events: &[],
+        research: None,
     };
     let slaves: Vec<Box<dyn Slave>> = vec![Box::new(PanicSlave), Box::new(TimeoutSlave)];
     let specs = vec![

@@ -43,6 +43,7 @@ pub mod opportunity_memory;
 pub mod paper;
 pub mod pattern_library;
 pub mod platform_algo;
+pub mod platform_algo_models;
 pub mod provider_configs;
 pub mod pump;
 pub mod repositories;

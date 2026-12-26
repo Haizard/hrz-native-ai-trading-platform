@@ -13,12 +13,14 @@ pub mod executor;
 pub mod fusion;
 pub mod live;
 pub mod master;
+pub mod microstructure;
 pub mod metrics;
 pub mod portfolio;
 pub mod replay;
 pub mod runner;
 pub mod service;
 pub mod slave;
+pub mod training;
 
 pub use config::{
     BotMode, BotStatus, PlatformBotConfig, RiskLimits, SlaveKind, SlaveSpec, SymbolUniverse,
@@ -34,7 +36,7 @@ pub use replay::{replay_stored_decision, ReplayComparison};
 pub use runner::{run_slaves, run_slaves_observed, Slave, SlaveContext};
 pub use service::{
     analyze_symbol, analyze_symbol_with_context, analyze_symbol_with_metrics,
-    analyze_symbol_with_policy,
+    analyze_symbol_with_policy, analyze_symbol_with_research,
 };
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};
 pub use backtest::{

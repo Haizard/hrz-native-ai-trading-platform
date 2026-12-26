@@ -31,7 +31,7 @@ use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::AppState;
 use platform_algo::{
-    analyze_symbol_with_context, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
+    analyze_symbol_with_research, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
     BotStatus, ExecutionOutcome, OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio,
     PositionSide, PriceBar, TradeDecision, DEFAULT_PAPER_CAPITAL,
 };
@@ -344,7 +344,7 @@ async fn load_series(
 ) -> Result<Vec<(Timeframe, Vec<analytics_core::types::Candle>)>, ApiError> {
     let mut series = Vec::new();
     for tf in ladder {
-        let from = now_ns - (*tf as i64) * (lookback as i64) * 60_000_000_000i64;
+        let from = now_ns.saturating_sub(tf.nanos().saturating_mul(lookback as i64 + 2));
         let window = state
             .windows
             .candles(symbol, *tf, from, now_ns)
@@ -454,6 +454,15 @@ fn config_from_row(
     cfg.risk.max_open_positions = row.max_open_positions.max(0) as u32;
     cfg.risk.symbol_cooldown_sec = row.symbol_cooldown_sec.max(0) as u64;
     cfg.cadence_sec = row.cadence_sec.max(60) as u64;
+    if let Ok(stored) = serde_json::from_value::<Vec<platform_algo::SlaveSpec>>(row.slaves.clone()) {
+        if !stored.is_empty() {
+            for spec in &mut cfg.slaves {
+                if let Some(saved) = stored.iter().find(|s| s.id == spec.id) {
+                    *spec = saved.clone();
+                }
+            }
+        }
+    }
     cfg
 }
 
@@ -643,15 +652,17 @@ pub async fn analyze(
     let trades = load_trades(&state, &symbol, &series);
     let econ_events = load_recent_econ_concepts(&state, now_ns);
     let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
-    let decision = analyze_symbol_with_context(
+    let research = load_research(&state, &symbol, &ladder, now_ns).await;
+    let decision = analyze_in_worker(
         &cfg,
         &symbol,
         now_ns,
         &series,
         &trades,
         &econ_events,
+        Some(&research),
         Some(&state.metrics),
-    );
+    ).await;
 
     Ok(Json(serde_json::json!({
         "symbol": symbol,
@@ -872,15 +883,17 @@ pub async fn run_once_inner(
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
                 let trades = load_trades(&state, symbol, &series);
-                let decision = analyze_symbol_with_context(
+                let research = load_research(&state, symbol, &ladder, now_ns).await;
+                let decision = analyze_in_worker(
                     &bot_cfg,
                     symbol,
                     now_ns,
                     &series,
                     &trades,
                     &econ_events,
+                    Some(&research),
                     Some(&state.metrics),
-                );
+                ).await;
                 if let Some(price) = series
                     .iter()
                     .min_by_key(|(tf, _)| tf.nanos())
@@ -2268,6 +2281,9 @@ pub async fn run_scheduled_once(
 pub fn spawn(state: AppState) {
     let enabled = std::env::var("PLATFORM_ALGO_ENABLED").ok().as_deref() == Some("true");
     if !enabled {
+        if let Some(db) = state.db.clone() {
+            tokio::spawn(async move { jobs::restore(&db).await; });
+        }
         tracing::info!("platform algo scheduler disabled (set PLATFORM_ALGO_ENABLED=true)");
         return;
     }
@@ -2285,6 +2301,7 @@ pub fn spawn(state: AppState) {
     let venue = default_venue();
     tracing::info!(?symbols, %ladder, cadence = env_cadence, %venue, "platform algo scheduler enabled");
     tokio::spawn(async move {
+        if let Some(db) = state.db.as_ref() { jobs::restore(db).await; }
         // Prefer the persisted bot cadence when a row exists; env is the
         // bootstrap default before the first run creates the bot.
         let cadence = if let Some(db) = state.db.as_ref() {
@@ -3180,7 +3197,9 @@ pub async fn backtest(
         objective: req.objective.unwrap_or_default(),
         candidate,
     };
-    let report = platform_algo::run_backtest(&request, &series)
+    let report = tokio::task::spawn_blocking(move || platform_algo::run_backtest(&request, &series))
+        .await
+        .map_err(|e| ApiError::internal(format!("backtest worker failed: {e}")))?
         .map_err(|e| ApiError::bad_request("BACKTEST_FAILED", e))?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -3525,4 +3544,72 @@ pub async fn backtest_apply(
         },
         "note": "Candidate applied to platform bot config (slaves/fusion and optional execution/risk). Live trading remains gated by existing live arm/dry-run controls."
     })))
+}
+
+#[path = "platform_algo_jobs.rs"]
+pub mod jobs;
+
+/// Collect optional research inputs without delaying a decision indefinitely.
+/// Missing feeds remain unavailable to their respective slaves.
+async fn load_research(
+    state: &AppState, symbol: &str, ladder: &[Timeframe], as_of_ns: i64,
+) -> platform_algo::runner::ResearchInputs {
+    let books = state.windows.live().book_history(symbol).into_iter()
+        .filter(|b| b.timestamp <= as_of_ns).collect();
+    let cross = async {
+        let Some(tf) = ladder.last().copied() else { return Vec::new(); };
+        let reference = if symbol.eq_ignore_ascii_case("BTCUSDT") { "ETHUSDT" } else { "BTCUSDT" };
+        let from = as_of_ns.saturating_sub(tf.nanos().saturating_mul(202));
+        match state.windows.candles_capped(reference, tf, from, as_of_ns, 202).await {
+            Ok(window) => vec![(reference.to_string(), window.candles)],
+            Err(_) => Vec::new(),
+        }
+    };
+    let options = async {
+        let Some(currency) = ::market_data::deribit_currency_for_symbol(symbol) else { return Vec::new(); };
+        match state.windows.options_chains(currency).await {
+            Ok(Some(mut chains)) => {
+                // The provider identifies the underlying by currency. The mapping above
+                // verifies the requested symbol before associating the chains.
+                for chain in &mut chains { chain.symbol = symbol.to_string(); }
+                chains
+            }
+            _ => Vec::new(),
+        }
+    };
+    let (cross, options) = tokio::join!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), cross),
+        tokio::time::timeout(std::time::Duration::from_secs(3), options)
+    );
+    platform_algo::runner::ResearchInputs {
+        books, cross_market: cross.unwrap_or_default(), options: options.unwrap_or_default(),
+    }
+}
+
+/// Run CPU-intensive analysis off the async gateway executor.
+async fn analyze_in_worker(
+    config: &PlatformBotConfig, symbol: &str, as_of_ns: i64,
+    series: &[(Timeframe, Vec<Candle>)],
+    trades: &[(Timeframe, Vec<analytics_core::types::Trade>)],
+    events: &[market_data::concepts::ConceptEvent],
+    research: Option<&platform_algo::runner::ResearchInputs>,
+    metrics: Option<&Arc<observability::metrics::Registry>>,
+) -> platform_algo::MasterDecision {
+    let config = config.clone();
+    let owned_symbol = symbol.to_string();
+    let series = series.to_vec();
+    let trades = trades.to_vec();
+    let events = events.to_vec();
+    let research = research.cloned();
+    let metrics = metrics.cloned();
+    match tokio::task::spawn_blocking(move || analyze_symbol_with_research(
+        &config, &owned_symbol, as_of_ns, &series, &trades, &events,
+        research.as_ref(), metrics.as_deref(),
+    )).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            tracing::error!(%error, %symbol, "platform analysis worker failed");
+            platform_algo::MasterDecision::no_trade(symbol, as_of_ns, "analysis worker failed")
+        }
+    }
 }

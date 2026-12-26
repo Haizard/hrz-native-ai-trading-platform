@@ -39,7 +39,7 @@ pub fn strategy_for_symbol(symbol: &str) -> Option<SpecializedStrategy> {
     let symbol = symbol.to_ascii_uppercase();
     if symbol.contains("BOOM") || symbol.contains("CRASH") {
         Some(SpecializedStrategy::BoomCrash)
-    } else if symbol.contains("VOLATILITY70") || symbol.contains("VOLAT") {
+    } else if symbol.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().contains("VOLATILITY70") || symbol.contains("1HZ70V") {
         Some(SpecializedStrategy::Msnr)
     } else if symbol.contains("XAU") || symbol.contains("GOLD") {
         Some(SpecializedStrategy::CandleRangeTheory)

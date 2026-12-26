@@ -5,6 +5,7 @@ pub mod disciplines;
 pub mod heatmap;
 pub mod kronos;
 pub mod markov;
+pub mod models;
 pub mod orderflow;
 pub mod research;
 pub mod scanner;
@@ -23,6 +24,17 @@ pub fn default_slaves() -> Vec<Box<dyn Slave>> {
     slaves.push(Box::new(kronos::KronosSlave));
     slaves.extend(concepts::all());
     slaves.extend(orderflow::all());
+    slaves.push(Box::new(models::StrategyIntelligenceSlave));
+    slaves.push(Box::new(models::SpecializedStrategySlave));
+    slaves.push(Box::new(models::StateSpaceCouplingSlave));
+    slaves.push(Box::new(models::ResearchComplexitySlave));
+    slaves.push(Box::new(models::ResearchAdvancedSlave));
+    slaves.push(Box::new(models::NeuroMarketSlave));
+    slaves.push(Box::new(models::CausalDiscoverySlave));
+    slaves.push(Box::new(models::MicrostructureExecutionSlave));
+    slaves.push(Box::new(models::AgentSimulationSlave));
+    slaves.push(Box::new(models::OptionsPositioningSlave));
+    slaves.push(Box::new(models::TrainedModelSlave));
     slaves
 }
 
@@ -30,6 +42,22 @@ pub fn default_slaves() -> Vec<Box<dyn Slave>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn configured_roster_matches_adapters_without_duplicates() {
+        use std::collections::BTreeSet;
+        let adapters = default_slaves();
+        let ids: BTreeSet<_> = adapters.iter().map(|s| s.id()).collect();
+        assert_eq!(ids.len(), adapters.len());
+        let specs = crate::config::default_v1_slaves();
+        let configured: BTreeSet<_> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(configured.len(), specs.len());
+        assert_eq!(ids, configured);
+        for spec in &specs {
+            if spec.kind == crate::config::SlaveKind::Context {
+                assert!(!spec.vote_eligible, "{} must be context only", spec.id);
+            }
+        }
+    }
     #[test]
     fn includes_all_concept_families() {
         let ids: Vec<_> = default_slaves().into_iter().map(|s| s.id().to_string()).collect();

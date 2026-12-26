@@ -37,6 +37,15 @@ impl Default for HierarchicalHmmConfig {
 pub struct FittedHierarchicalHmm {
     /// Higher-frame prior over states.
     pub high_prior: Vec<f64>,
+    /// Higher-frame emission matrix.
+    #[serde(default)]
+    pub high_emission: Vec<Vec<f64>>,
+    /// Absolute-return bin boundaries for the higher frame.
+    #[serde(default)]
+    pub high_boundaries: Vec<f64>,
+    /// Absolute-return bin boundaries for the lower frame.
+    #[serde(default)]
+    pub low_boundaries: Vec<f64>,
     /// Higher-frame transition matrix.
     pub high_transition: Vec<Vec<f64>>,
     /// Lower-frame transition for each higher state.
@@ -194,23 +203,129 @@ fn viterbi(
 /// symbols. The bin boundaries come only from completed returns.
 #[must_use]
 pub fn observation_sequence(returns: &[f64], magnitude_bins: usize) -> Vec<usize> {
-    if magnitude_bins == 0 {
+    if magnitude_bins == 0 || returns.is_empty() {
         return Vec::new();
     }
-    let mut absolute: Vec<f64> = returns.iter().map(|value| value.abs()).collect();
-    absolute.sort_by(|a, b| a.total_cmp(b));
+    let mut absolute: Vec<f64> = returns
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| v.abs())
+        .collect();
+    absolute.sort_by(f64::total_cmp);
+    if absolute.is_empty() {
+        return Vec::new();
+    }
     returns
         .iter()
         .map(|value| {
             let magnitude = value.abs();
-            let bucket = match absolute.binary_search_by(|probe| probe.total_cmp(&magnitude)) {
-                Ok(index) => index,
-                Err(index) => index,
-            };
-            let direction = if *value < 0.0 { 0 } else { 1 };
-            (direction * magnitude_bins + bucket.min(magnitude_bins - 1))
+            let rank = absolute.partition_point(|probe| *probe < magnitude);
+            let bucket = rank.saturating_mul(magnitude_bins) / absolute.len();
+            usize::from(*value >= 0.0) * magnitude_bins + bucket.min(magnitude_bins - 1)
         })
         .collect()
+}
+
+fn initial_emission(states: usize) -> Vec<Vec<f64>> {
+    (0..states)
+        .map(|state| {
+            let center = 2.0 * state as f64 / (states - 1) as f64 - 1.0;
+            let mut row: Vec<f64> = [-1.0_f64, -1.5, -2.0, 1.0, 1.5, 2.0]
+                .iter()
+                .map(|v| (-(v - center).powi(2)).exp())
+                .collect();
+            normalise(&mut row);
+            row
+        })
+        .collect()
+}
+
+fn magnitude_boundaries(values: &[f64]) -> Vec<f64> {
+    let mut magnitudes: Vec<_> = values
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| v.abs())
+        .collect();
+    magnitudes.sort_by(f64::total_cmp);
+    if magnitudes.is_empty() {
+        return vec![0.0, 0.0];
+    }
+    vec![
+        magnitudes[magnitudes.len() / 3],
+        magnitudes[2 * magnitudes.len() / 3],
+    ]
+}
+
+fn encode_returns(values: &[f64], boundaries: &[f64]) -> Vec<usize> {
+    values
+        .iter()
+        .map(|v| {
+            let magnitude = v.abs();
+            let bucket = boundaries.iter().filter(|b| magnitude > **b).count().min(2);
+            usize::from(*v >= 0.0) * 3 + bucket
+        })
+        .collect()
+}
+
+/// Filter new aligned returns with a previously fitted model. The quantile
+/// boundaries are fixed at training time. The lower transition is conditioned
+/// on the current higher-state posterior. Returns only the latest posterior.
+#[must_use]
+pub fn filter_fitted(model: &FittedHierarchicalHmm, high: &[f64], low: &[f64]) -> Option<Vec<f64>> {
+    let n = model.high_prior.len();
+    let valid_matrix = |m: &[Vec<f64>], width: usize| {
+        m.len() == n
+            && m.iter()
+                .all(|r| r.len() == width && r.iter().all(|x| x.is_finite() && *x >= 0.0))
+    };
+    if n < 2
+        || high.is_empty()
+        || high.len() != low.len()
+        || high.iter().chain(low).any(|x| !x.is_finite())
+        || model.high_boundaries.len() != 2
+        || model.low_boundaries.len() != 2
+        || !valid_matrix(&model.high_transition, n)
+        || !valid_matrix(&model.high_emission, 6)
+        || !valid_matrix(&model.low_emission, 6)
+        || model.low_transition.len() != n
+        || model.low_transition.iter().any(|m| !valid_matrix(m, n))
+    {
+        return None;
+    }
+    let high = encode_returns(high, &model.high_boundaries);
+    let low = encode_returns(low, &model.low_boundaries);
+    let mut hp = model.high_prior.clone();
+    let mut lp = hp.clone();
+    for (&h, &l) in high.iter().zip(&low) {
+        let mut next_h = vec![0.0; n];
+        for to in 0..n {
+            next_h[to] = (0..n)
+                .map(|from| hp[from] * model.high_transition[from][to])
+                .sum::<f64>()
+                * model.high_emission[to][h];
+        }
+        if next_h.iter().sum::<f64>() <= 0.0 {
+            return None;
+        }
+        normalise(&mut next_h);
+        let mut next_l = vec![0.0; n];
+        for to in 0..n {
+            for higher in 0..n {
+                next_l[to] += next_h[higher]
+                    * (0..n)
+                        .map(|from| lp[from] * model.low_transition[higher][from][to])
+                        .sum::<f64>();
+            }
+            next_l[to] *= model.low_emission[to][l];
+        }
+        if next_l.iter().sum::<f64>() <= 0.0 {
+            return None;
+        }
+        normalise(&mut next_l);
+        hp = next_h;
+        lp = next_l;
+    }
+    Some(lp)
 }
 
 /// Fit a two-level HMM and decode both hidden paths.
@@ -226,17 +341,19 @@ pub fn fit_hierarchical_hmm(
 ) -> Option<HierarchicalHmmResult> {
     let states = config.states.max(2);
     let symbols = 6usize;
-    let high_obs = observation_sequence(high_returns, symbols / 2);
-    let low_obs = observation_sequence(low_returns, symbols / 2);
+    let high_boundaries = magnitude_boundaries(high_returns);
+    let low_boundaries = magnitude_boundaries(low_returns);
+    let high_obs = encode_returns(high_returns, &high_boundaries);
+    let low_obs = encode_returns(low_returns, &low_boundaries);
     if high_obs.len() < 8 || low_obs.len() < high_obs.len() {
         return None;
     }
 
     let mut high_prior = vec![1.0 / states as f64; states];
     let mut high_transition = initial_transition(states, 0.85);
-    let mut high_emission = vec![vec![1.0 / symbols as f64; symbols]; states];
+    let mut high_emission = initial_emission(states);
     let mut low_transition = vec![initial_transition(states, 0.8); states];
-    let mut low_emission = vec![vec![1.0 / symbols as f64; symbols]; states];
+    let mut low_emission = initial_emission(states);
 
     let mut likelihood = f64::NEG_INFINITY;
     let mut iterations_run = 0usize;
@@ -298,7 +415,7 @@ pub fn fit_hierarchical_hmm(
                     .map(|row| row[state])
                     .sum();
                 high_transition[state][to] = numerator / denominator.max(1e-12) + config.smoothing;
-                for symbol in 0..symbols / 2 {
+                for symbol in 0..symbols {
                     let emissions: f64 = high_obs
                         .iter()
                         .zip(&high_gamma)
@@ -403,6 +520,9 @@ pub fn fit_hierarchical_hmm(
     Some(HierarchicalHmmResult {
         model: FittedHierarchicalHmm {
             high_prior,
+            high_emission,
+            high_boundaries,
+            low_boundaries,
             high_transition,
             low_transition,
             low_emission,
@@ -432,6 +552,27 @@ pub fn fit_hierarchical_hmm(
 mod tests {
     use super::*;
 
+    #[test]
+    fn fitted_filter_uses_saved_bins_and_rejects_legacy_artifacts() {
+        let high: Vec<_> = (0..60).map(|i| ((i as f64) * 0.37).sin() * 0.004).collect();
+        let low: Vec<_> = (0..60).map(|i| ((i as f64) * 0.71).sin() * 0.002).collect();
+        let fitted = fit_hierarchical_hmm(
+            &high,
+            &low,
+            &HierarchicalHmmConfig {
+                iterations: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .model;
+        let posterior = filter_fitted(&fitted, &high[40..], &low[40..]).unwrap();
+        assert!((posterior.iter().sum::<f64>() - 1.0).abs() < 1e-8);
+        assert!(filter_fitted(&fitted, &high[40..], &low[41..]).is_none());
+        let mut legacy = fitted;
+        legacy.high_boundaries.clear();
+        assert!(filter_fitted(&legacy, &high, &low).is_none());
+    }
     #[test]
     fn observations_are_bounded_by_symbol_count() {
         let returns: Vec<f64> = (0..100)

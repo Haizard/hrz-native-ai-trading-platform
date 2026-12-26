@@ -67,6 +67,20 @@ pub fn analyze_symbol_with_context(
     econ_events: &[ConceptEvent],
     metrics: Option<&Registry>,
 ) -> MasterDecision {
+    analyze_symbol_with_research(config, symbol, as_of_ns, series, trades_by_timeframe, econ_events, None, metrics)
+}
+/// Analyze a symbol with optional point-in-time research inputs.
+#[must_use]
+pub fn analyze_symbol_with_research(
+    config: &PlatformBotConfig,
+    symbol: &str,
+    as_of_ns: i64,
+    series: &[(Timeframe, Vec<Candle>)],
+    trades_by_timeframe: &[(Timeframe, Vec<Trade>)],
+    econ_events: &[ConceptEvent],
+    research: Option<&crate::runner::ResearchInputs>,
+    metrics: Option<&Registry>,
+) -> MasterDecision {
     if series.is_empty() {
         let decision = MasterDecision::no_trade(symbol, as_of_ns, "no candle series");
         if let Some(registry) = metrics {
@@ -106,6 +120,7 @@ pub fn analyze_symbol_with_context(
         series,
         trades_by_timeframe,
         econ_events,
+        research,
     };
 
     let slaves = adapters::default_slaves();

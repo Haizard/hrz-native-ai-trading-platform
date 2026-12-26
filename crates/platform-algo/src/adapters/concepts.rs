@@ -1047,6 +1047,7 @@ mod tests {
             series,
             trades_by_timeframe: trades,
             econ_events,
+            research: None,
         }
     }
 

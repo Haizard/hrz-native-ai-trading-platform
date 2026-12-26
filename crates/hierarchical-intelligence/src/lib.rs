@@ -10,7 +10,7 @@
 pub mod hierarchical_hmm;
 
 pub use hierarchical_hmm::{
-    fit_hierarchical_hmm, observation_sequence, FittedHierarchicalHmm, HierarchicalHmmConfig,
+    filter_fitted, fit_hierarchical_hmm, observation_sequence, FittedHierarchicalHmm, HierarchicalHmmConfig,
     HierarchicalHmmResult, HmmPath,
 };
 
