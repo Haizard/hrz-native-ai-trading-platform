@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use analytics_core::multiscale::MultiTimeframeObservation;
 use analytics_core::types::{Candle, Timeframe, Trade};
+use market_data::concepts::ConceptEvent;
 
 use crate::config::SlaveSpec;
 use crate::slave::SlaveReport;
@@ -24,6 +25,8 @@ pub struct SlaveContext<'a> {
     pub series: &'a [(Timeframe, Vec<Candle>)],
     /// Optional executed trades per timeframe (for real order-flow slaves).
     pub trades_by_timeframe: &'a [(Timeframe, Vec<Trade>)],
+    /// Economic release concept events for the analysis window (for concept_econ).
+    pub econ_events: &'a [ConceptEvent],
 }
 
 /// A deterministic slave.

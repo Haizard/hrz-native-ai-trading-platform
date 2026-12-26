@@ -31,7 +31,7 @@ use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::AppState;
 use platform_algo::{
-    analyze_symbol_with_metrics, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
+    analyze_symbol_with_context, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
     BotStatus, ExecutionOutcome, OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio,
     PositionSide, PriceBar, TradeDecision, DEFAULT_PAPER_CAPITAL,
 };
@@ -376,6 +376,24 @@ fn load_trades(
     trades_by_timeframe
 }
 
+/// How far back economic releases stay relevant to the platform bot's
+/// `concept_econ` slave (monthly releases remain in scope through a cycle).
+const ECON_LOOKBACK_NS: i64 = 45 * 24 * 3_600_000_000_000;
+
+/// Load economic release concept events from the platform econ store without
+/// looking ahead: only releases at or before `now_ns` are passed to analysis.
+fn load_recent_econ_concepts(
+    state: &AppState,
+    now_ns: i64,
+) -> Vec<market_data::concepts::ConceptEvent> {
+    crate::econ_routes::concept_events(
+        &state.econ,
+        "5m",
+        now_ns.saturating_sub(ECON_LOOKBACK_NS),
+        now_ns,
+    )
+}
+
 fn env_paper_capital() -> f64 {
     std::env::var("PLATFORM_ALGO_PAPER_CAPITAL")
         .ok()
@@ -615,8 +633,17 @@ pub async fn analyze(
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let series = load_series(&state, &symbol, &ladder, lookback, now_ns).await?;
     let trades = load_trades(&state, &symbol, &series);
+    let econ_events = load_recent_econ_concepts(&state, now_ns);
     let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
-    let decision = analyze_symbol_with_metrics(&cfg, &symbol, now_ns, &series, &trades, Some(&state.metrics));
+    let decision = analyze_symbol_with_context(
+        &cfg,
+        &symbol,
+        now_ns,
+        &series,
+        &trades,
+        &econ_events,
+        Some(&state.metrics),
+    );
 
     Ok(Json(serde_json::json!({
         "symbol": symbol,
@@ -832,12 +859,20 @@ pub async fn run_once_inner(
     let mut decisions = Vec::new();
     let mut errors = Vec::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let econ_events = load_recent_econ_concepts(&state, now_ns);
     for symbol in &symbols {
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
                 let trades = load_trades(&state, symbol, &series);
-                let decision =
-                    analyze_symbol_with_metrics(&bot_cfg, symbol, now_ns, &series, &trades, Some(&state.metrics));
+                let decision = analyze_symbol_with_context(
+                    &bot_cfg,
+                    symbol,
+                    now_ns,
+                    &series,
+                    &trades,
+                    &econ_events,
+                    Some(&state.metrics),
+                );
                 if let Some(price) = series
                     .iter()
                     .min_by_key(|(tf, _)| tf.nanos())

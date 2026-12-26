@@ -2,6 +2,7 @@
 
 use analytics_core::multiscale::MultiTimeframeObservation;
 use analytics_core::types::{Candle, Timeframe, Trade};
+use market_data::concepts::ConceptEvent;
 use observability::metrics::Registry;
 
 use crate::adapters;
@@ -39,6 +40,31 @@ pub fn analyze_symbol_with_metrics(
     as_of_ns: i64,
     series: &[(Timeframe, Vec<Candle>)],
     trades_by_timeframe: &[(Timeframe, Vec<Trade>)],
+    metrics: Option<&Registry>,
+) -> MasterDecision {
+    analyze_symbol_with_context(
+        config,
+        symbol,
+        as_of_ns,
+        series,
+        trades_by_timeframe,
+        &[],
+        metrics,
+    )
+}
+
+/// Analyze one symbol with crypto/macro concept events supplied alongside the
+/// candles and real trade ticks. Economic releases are not candle-derived, so
+/// callers that have the platform econ store must pass them here; the
+/// `concept_econ` slave reports `unavailable` (non-voting) when they are absent.
+#[must_use]
+pub fn analyze_symbol_with_context(
+    config: &PlatformBotConfig,
+    symbol: &str,
+    as_of_ns: i64,
+    series: &[(Timeframe, Vec<Candle>)],
+    trades_by_timeframe: &[(Timeframe, Vec<Trade>)],
+    econ_events: &[ConceptEvent],
     metrics: Option<&Registry>,
 ) -> MasterDecision {
     if series.is_empty() {
@@ -79,6 +105,7 @@ pub fn analyze_symbol_with_metrics(
         observation: &observation,
         series,
         trades_by_timeframe,
+        econ_events,
     };
 
     let slaves = adapters::default_slaves();

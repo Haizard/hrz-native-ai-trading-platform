@@ -746,6 +746,7 @@ mod tests {
             observation: &observation,
             series: &series,
             trades_by_timeframe: &trades,
+            econ_events: &[],
         };
         slave.analyze(&ctx)
     }

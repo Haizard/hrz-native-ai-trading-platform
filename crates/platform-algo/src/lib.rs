@@ -32,6 +32,7 @@ pub use portfolio::{utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, Posi
 pub use replay::{replay_stored_decision, ReplayComparison};
 pub use runner::{run_slaves, run_slaves_observed, Slave, SlaveContext};
 pub use service::{
-    analyze_symbol, analyze_symbol_with_metrics, analyze_symbol_with_policy,
+    analyze_symbol, analyze_symbol_with_context, analyze_symbol_with_metrics,
+    analyze_symbol_with_policy,
 };
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};
