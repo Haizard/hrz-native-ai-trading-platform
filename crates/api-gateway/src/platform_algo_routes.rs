@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use analytics_core::types::Timeframe;
+use analytics_core::types::{Candle, Timeframe};
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
@@ -3052,4 +3052,289 @@ async fn platform_algo_draw_setup(
             tracing::warn!(%error, %symbol, "could not draw platform algo setup zone");
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlatformBacktestRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub symbols: Option<Vec<String>>,
+    pub ladder: Option<String>,
+    pub lookback_bars: Option<usize>,
+    pub min_completed_candles: Option<usize>,
+    pub train_fraction: Option<f64>,
+    pub objective: Option<platform_algo::BacktestObjective>,
+    pub candidate: Option<platform_algo::StrategyCandidate>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlatformSearchRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub symbols: Option<Vec<String>>,
+    pub ladder: Option<String>,
+    pub lookback_bars: Option<usize>,
+    pub min_completed_candles: Option<usize>,
+    pub train_fraction: Option<f64>,
+    pub objective: Option<platform_algo::BacktestObjective>,
+    pub max_candidates: Option<usize>,
+    pub execution: Option<platform_algo::BacktestExecutionConfig>,
+    pub slave_universe: Option<Vec<String>>,
+}
+
+async fn load_backtest_series(
+    database: &db::Database,
+    symbols: &[String],
+    ladder: &[Timeframe],
+    lookback_bars: usize,
+) -> Result<HashMap<String, Vec<(Timeframe, Vec<Candle>)>>, ApiError> {
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let mut out = HashMap::new();
+    for symbol in symbols {
+        let mut series = Vec::new();
+        for tf in ladder {
+            let tf_nanos = tf.nanos();
+            let from_ns = now_ns.saturating_sub(tf_nanos.saturating_mul(lookback_bars as i64 + 10));
+            let candles = db::repositories::load_candles(
+                database.pool(),
+                symbol,
+                *tf,
+                from_ns,
+                now_ns,
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("load candles failed for {symbol} {}: {e}", timeframe_label(*tf))))?;
+            series.push((*tf, candles));
+        }
+        out.insert(symbol.clone(), series);
+    }
+    Ok(out)
+}
+
+fn resolve_backtest_symbols(
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+    req_symbols: Option<Vec<String>>,
+) -> Result<Vec<String>, ApiError> {
+    let symbols = req_symbols
+        .or_else(|| symbols_from_json(&bot.symbol_universe))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if symbols.is_empty() {
+        return Err(ApiError::bad_request("INVALID_SYMBOLS", "no symbols provided and bot has no watchlist"));
+    }
+    if symbols.len() > max_symbols_per_run() {
+        return Err(ApiError::bad_request(
+            "TOO_MANY_SYMBOLS",
+            format!("backtest requested {} symbols; limit is {}", symbols.len(), max_symbols_per_run()),
+        ));
+    }
+    Ok(symbols)
+}
+
+fn resolve_backtest_ladder(bot: &db::platform_algo::PlatformAlgoBotRow, req: Option<String>) -> Result<Vec<Timeframe>, ApiError> {
+    let ladder_str = req.or_else(|| ladder_from_json(&bot.ladder)).unwrap_or_else(|| "4h,1h,15m,5m".to_string());
+    parse_ladder(&ladder_str)
+}
+
+/// `POST /platform/algo/backtest` - deterministic paper-only backtest for one candidate.
+pub async fn backtest(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<PlatformBacktestRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
+    let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
+    let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
+    let series = load_backtest_series(&database, &symbols, &ladder, lookback_bars).await?;
+    let candidate = req.candidate.unwrap_or_else(|| platform_algo::StrategyCandidate {
+        name: "current_bot_config".to_string(),
+        slave_ids: bot
+            .slaves
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string())).collect())
+            .unwrap_or_else(|| platform_algo::config::default_v1_slaves().into_iter().map(|s| s.id).collect()),
+        fusion: platform_algo::FusionPolicy::default(),
+        execution: platform_algo::BacktestExecutionConfig {
+            capital: if bot.capital > 0.0 { bot.capital } else { env_paper_capital() },
+            execution: exec_config_from_env(),
+            risk: platform_algo::RiskLimits {
+                max_daily_loss_pct: bot.max_daily_loss_pct,
+                max_position_pct: bot.max_position_pct,
+                max_open_positions: bot.max_open_positions.max(1) as u32,
+                symbol_cooldown_sec: bot.symbol_cooldown_sec.max(0) as u64,
+                require_data_quality: true,
+            },
+        },
+    });
+    let request = platform_algo::BacktestRequest {
+        symbols: symbols.clone(),
+        ladder: ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect(),
+        min_completed_candles: req.min_completed_candles.unwrap_or(30).clamp(5, 500),
+        train_fraction: req.train_fraction.unwrap_or(0.7),
+        objective: req.objective.unwrap_or_default(),
+        candidate,
+    };
+    let report = platform_algo::run_backtest(&request, &series)
+        .map_err(|e| ApiError::bad_request("BACKTEST_FAILED", e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "venue": bot.venue,
+        "lookback_bars": lookback_bars,
+        "report": report,
+    })))
+}
+
+/// `POST /platform/algo/backtest/search` - deterministic search over slave/setting candidates.
+pub async fn backtest_search(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<PlatformSearchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
+    let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
+    let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
+    let series = load_backtest_series(&database, &symbols, &ladder, lookback_bars).await?;
+    let request = platform_algo::SearchRequest {
+        symbols: symbols.clone(),
+        ladder: ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect(),
+        min_completed_candles: req.min_completed_candles.unwrap_or(30).clamp(5, 500),
+        train_fraction: req.train_fraction.unwrap_or(0.7),
+        objective: req.objective.unwrap_or_default(),
+        max_candidates: req.max_candidates.unwrap_or(24).clamp(1, 60),
+        execution: req.execution.unwrap_or(platform_algo::BacktestExecutionConfig {
+            capital: if bot.capital > 0.0 { bot.capital } else { env_paper_capital() },
+            execution: exec_config_from_env(),
+            risk: platform_algo::RiskLimits {
+                max_daily_loss_pct: bot.max_daily_loss_pct,
+                max_position_pct: bot.max_position_pct,
+                max_open_positions: bot.max_open_positions.max(1) as u32,
+                symbol_cooldown_sec: bot.symbol_cooldown_sec.max(0) as u64,
+                require_data_quality: true,
+            },
+        }),
+        slave_universe: req.slave_universe,
+    };
+    let report = platform_algo::run_search(&request, &series)
+        .map_err(|e| ApiError::bad_request("BACKTEST_SEARCH_FAILED", e))?;
+    let best = report.ranked.first().map(|r| serde_json::json!({
+        "name": r.candidate.name,
+        "objective_score": r.combined.objective_score,
+        "net_return_pct": r.combined.net_return_pct,
+        "max_drawdown_pct": r.combined.max_drawdown_pct,
+        "win_rate_pct": r.combined.win_rate_pct,
+        "trades": r.combined.closed_trades,
+        "train_objective_score": r.train.objective_score,
+        "holdout_objective_score": r.holdout.objective_score,
+        "slave_ids": r.candidate.slave_ids,
+        "fusion": r.candidate.fusion,
+        "execution": r.candidate.execution,
+    }));
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "venue": bot.venue,
+        "lookback_bars": lookback_bars,
+        "evaluated": report.evaluated,
+        "warnings": report.warnings,
+        "best": best,
+        "ranked": report.ranked.into_iter().take(20).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlatformApplyCandidateRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub candidate: platform_algo::StrategyCandidate,
+    /// When true, also apply execution/risk capital settings from candidate.
+    pub apply_execution: Option<bool>,
+}
+
+/// `POST /platform/algo/backtest/apply` - apply a searched candidate to the platform bot config.
+/// This only updates platform bot config; it never arms live trading or sends orders.
+pub async fn backtest_apply(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<PlatformApplyCandidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+
+    let mut slave_specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
+    let selected: std::collections::HashSet<String> = req.candidate.slave_ids.iter().cloned().collect();
+    if selected.is_empty() {
+        return Err(ApiError::bad_request("INVALID_CANDIDATE", "candidate.slave_ids is empty"));
+    }
+    // Keep known slaves, toggle enabled/vote eligibility by selection; add unknown IDs as voting model slaves.
+    for spec in &mut slave_specs {
+        let on = selected.contains(&spec.id);
+        spec.enabled = on;
+        if !on {
+            // keep vote_eligible as configured false for context slaves; no-op
+        }
+    }
+    for id in &selected {
+        if !slave_specs.iter().any(|s| &s.id == id) {
+            slave_specs.push(platform_algo::SlaveSpec {
+                id: id.clone(),
+                kind: if id.starts_with("concept_") { platform_algo::SlaveKind::Concept } else if id.starts_with("orderflow_") || id.starts_with("liquidity_") { platform_algo::SlaveKind::Orderflow } else if id.starts_with("scanner_") { platform_algo::SlaveKind::Setup } else { platform_algo::SlaveKind::Model },
+                enabled: true,
+                vote_eligible: true,
+                timeout_ms: 10_000,
+            });
+        }
+    }
+    let slaves_json = serde_json::to_value(&slave_specs).map_err(|e| ApiError::internal(format!("serialize slaves: {e}")))?;
+    let fusion_json = serde_json::to_value(&req.candidate.fusion).map_err(|e| ApiError::internal(format!("serialize fusion: {e}")))?;
+    let apply_execution = req.apply_execution.unwrap_or(false);
+    let (execution_json, capital, max_daily_loss_pct, max_position_pct, max_open_positions, symbol_cooldown_sec) = if apply_execution {
+        (
+            Some(serde_json::to_value(&req.candidate.execution).map_err(|e| ApiError::internal(format!("serialize execution: {e}")))?),
+            Some(req.candidate.execution.capital),
+            Some(req.candidate.execution.risk.max_daily_loss_pct),
+            Some(req.candidate.execution.risk.max_position_pct),
+            Some(req.candidate.execution.risk.max_open_positions as i32),
+            Some(req.candidate.execution.risk.symbol_cooldown_sec as i32),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+
+    let updated = db::platform_algo::apply_strategy_candidate(
+        database.pool(),
+        bot.id,
+        Some(slaves_json),
+        Some(fusion_json),
+        execution_json,
+        max_daily_loss_pct,
+        max_position_pct,
+        max_open_positions,
+        symbol_cooldown_sec,
+        capital,
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("apply strategy candidate failed: {e}")))?;
+    if !updated {
+        return Err(ApiError::not_found(format!("platform bot {} not found", bot.id)));
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "applied": {
+            "name": req.candidate.name,
+            "slave_ids": req.candidate.slave_ids,
+            "fusion": req.candidate.fusion,
+            "apply_execution": apply_execution,
+        },
+        "note": "Candidate applied to platform bot config (slaves/fusion and optional execution/risk). Live trading remains gated by existing live arm/dry-run controls."
+    })))
 }

@@ -191,6 +191,20 @@
             <div class="pa-scroll" id="paOrders"></div>
           </section>
         </div>
+
+        <div class="pa-stack">
+          <section class="pa-card">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Self-backtest / edge search</h2>
+                <div class="pa-sub">Deterministic paper replay over stored candles. Tests slave combinations and settings to find a winning backtest edge. No live orders.</div>
+              </div>
+              <button type="button" class="pa-ghost" id="paRunSearch">Run edge search</button>
+            </div>
+            <div class="pa-miniStats" id="paSearchStats"></div>
+            <pre class="pa-scroll" id="paSearchResult" style="white-space:pre-wrap;margin:0;padding:12px 0 0;max-height:320px;overflow:auto;font-size:12px;color:#9aa4b2;">No search run yet.</pre>
+          </section>
+        </div>
       </div>
     </div>
   </main>

@@ -714,6 +714,47 @@ pub async fn update_bot_config(
     row.as_ref().map(bot_from_row).transpose()
 }
 
+/// Apply a searched/backtested strategy candidate to a bot (slaves/fusion/execution/risk).
+/// This updates platform-owned bot config only; it never touches live orders.
+pub async fn apply_strategy_candidate(
+    pool: &PgPool,
+    id: Uuid,
+    slaves: Option<serde_json::Value>,
+    fusion: Option<serde_json::Value>,
+    execution: Option<serde_json::Value>,
+    max_daily_loss_pct: Option<f64>,
+    max_position_pct: Option<f64>,
+    max_open_positions: Option<i32>,
+    symbol_cooldown_sec: Option<i32>,
+    capital: Option<f64>,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(
+        "UPDATE platform_algo_bots SET \
+             slaves = COALESCE($2, slaves), \
+             fusion = COALESCE($3, fusion), \
+             execution = COALESCE($4, execution), \
+             max_daily_loss_pct = COALESCE($5, max_daily_loss_pct), \
+             max_position_pct = COALESCE($6, max_position_pct), \
+             max_open_positions = COALESCE($7, max_open_positions), \
+             symbol_cooldown_sec = COALESCE($8, symbol_cooldown_sec), \
+             capital = COALESCE($9, capital), \
+             updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(slaves)
+    .bind(fusion)
+    .bind(execution)
+    .bind(max_daily_loss_pct)
+    .bind(max_position_pct)
+    .bind(max_open_positions)
+    .bind(symbol_cooldown_sec)
+    .bind(capital)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Delete a platform bot (cascades runs/reports/decisions/orders/positions).
 pub async fn delete_bot(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
     let result = sqlx::query("DELETE FROM platform_algo_bots WHERE id = $1")

@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 pub mod adapters;
+pub mod backtest;
 pub mod config;
 pub mod executor;
 pub mod fusion;
@@ -36,3 +37,8 @@ pub use service::{
     analyze_symbol_with_policy,
 };
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};
+pub use backtest::{
+    generate_candidates, run_backtest, run_search, BacktestExecutionConfig, BacktestMetrics,
+    BacktestObjective, BacktestReport, BacktestRequest, SearchReport, SearchRequest,
+    StrategyCandidate,
+};

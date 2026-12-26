@@ -957,3 +957,63 @@
 
   boot();
 })();
+
+// --- Self-backtest / edge search --------------------------------------------
+(function () {
+  const btn = document.getElementById('paRunSearch');
+  const out = document.getElementById('paSearchResult');
+  const stats = document.getElementById('paSearchStats');
+  if (!btn || !out) return;
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Searching...';
+    out.textContent = 'Running deterministic backtest search over stored candles...';
+    if (stats) stats.replaceChildren();
+    try {
+      const token = localStorage.getItem('atp.token') || '';
+      const res = await fetch('/platform/algo/backtest/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        body: JSON.stringify({ lookback_bars: 400, max_candidates: 18, min_completed_candles: 30, train_fraction: 0.7 })
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        out.textContent = 'Search failed: ' + (body.message || body.error || res.status);
+        return;
+      }
+      const best = body.best;
+      if (stats) {
+        const items = [
+          ['Evaluated', body.evaluated ?? 0],
+          ['Best', best ? best.name : '-'],
+          ['Net return', best ? (Number(best.net_return_pct).toFixed(2) + '%') : '-'],
+          ['Max DD', best ? (Number(best.max_drawdown_pct).toFixed(2) + '%') : '-'],
+          ['Trades', best ? best.trades : '-'],
+        ];
+        for (const [k,v] of items) {
+          const span = document.createElement('span');
+          span.className = 'pa-pill';
+          span.textContent = k + ': ' + v;
+          stats.append(span);
+        }
+      }
+      const ranked = (body.ranked || []).slice(0, 8).map((r) => ({
+        name: r.candidate?.name,
+        objective: r.combined?.objective_score,
+        net_return_pct: r.combined?.net_return_pct,
+        max_dd_pct: r.combined?.max_drawdown_pct,
+        win_rate_pct: r.combined?.win_rate_pct,
+        trades: r.combined?.closed_trades,
+        train_obj: r.train?.objective_score,
+        holdout_obj: r.holdout?.objective_score,
+        slaves: r.candidate?.slave_ids?.length,
+      }));
+      out.textContent = JSON.stringify({ ok: body.ok, bot_id: body.bot_id, evaluated: body.evaluated, best, top: ranked, warnings: body.warnings || [] }, null, 2);
+    } catch (e) {
+      out.textContent = 'Search error: ' + (e && e.message ? e.message : String(e));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Run edge search';
+    }
+  });
+})();
