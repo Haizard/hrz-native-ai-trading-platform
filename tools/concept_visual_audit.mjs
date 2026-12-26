@@ -41,7 +41,7 @@ const ledgerDir = join(root, "reports/concept-visual-audit/ledger");
 /// a gap in the taxonomy, and the pass that notices it says so instead of inventing a
 /// family for the run.
 const EXPECTED = {
-  smc: 32, sd: 4, pa: 11, session: 14, fib: 6, chart: 15, harmonics: 9,
+  smc: 32, sd: 4, pa: 11, alchemist: 1, apa: 1, session: 14, fib: 6, chart: 15, harmonics: 9,
   candles: 34, "volume-profile": 9, "order-flow": 1, trend: 12, momentum: 10,
   volatility: 4, volume: 5, statistical: 10, econ: 6, more: 0,
 };

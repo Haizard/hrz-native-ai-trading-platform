@@ -89,10 +89,9 @@ pub fn analyze_symbol_with_research(
         return decision;
     }
 
-    // Auxiliary Alchemist frames stay out of the configured top-down observation.
+    // Auxiliary research frames stay out of the configured top-down observation.
     let observation_series: Vec<_> = series.iter().filter(|(tf, _)| {
-        !matches!(tf, Timeframe::H2 | Timeframe::M30 | Timeframe::D1 | Timeframe::W1)
-            || config.ladder.iter().any(|label| label == &tf.to_string())
+        config.ladder.iter().any(|label| label == &tf.to_string())
     }).cloned().collect();
     let observation = match MultiTimeframeObservation::from_series(
         symbol,

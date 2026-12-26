@@ -1,0 +1,56 @@
+{
+  "family": "alchemist",
+  "rows": [
+    {
+      "concept_id": "pa.alchemist_msnr",
+      "family": "alchemist",
+      "version": "1.0.0",
+      "registry": {
+        "pane": false,
+        "overlay": false,
+        "channels": [
+          "candles"
+        ],
+        "parameters": []
+      },
+      "kind": "",
+      "reference": {
+        "source": "",
+        "url": "",
+        "quote": "",
+        "checked": ""
+      },
+      "draw": {
+        "today": "",
+        "canonical": "",
+        "verdict": ""
+      },
+      "fires": {
+        "our_rule": "",
+        "their_rule": "",
+        "verdict": ""
+      },
+      "rule_as_data": {
+        "form": "predicate",
+        "rule": "",
+        "inputs": []
+      },
+      "warmup": {
+        "bars": 0,
+        "before": ""
+      },
+      "target_shape": {
+        "name": "lifecycle_box",
+        "status": "wiring",
+        "scale": "price"
+      },
+      "detector": "",
+      "parameters": {
+        "declared": [],
+        "honoured": null
+      },
+      "render": "reports/concept-visual-audit/alchemist/pa.alchemist_msnr.html",
+      "preview_agrees": ""
+    }
+  ]
+}

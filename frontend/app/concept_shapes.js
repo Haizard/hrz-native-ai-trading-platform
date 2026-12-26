@@ -44,7 +44,7 @@
       "volume.poor_extreme", "volume.poc",
     ],
     lifecycle_box: [
-      "pa.alchemist_msnr",
+      "pa.alchemist_msnr", "pa.apa",
       "pa.range_contraction", "pa.level_rejection", "pa.compression_breakout",
       "sd.zone_tested", "sd.zone_compression", "sd.proximal_distal",
       "session.opening_gap",
@@ -187,6 +187,62 @@
       box(s.retest_ns, end, Math.min(s.entry,s.target), Math.max(s.entry,s.target), "TP · 2R", bull);
       line(s.retest_ns, s.entry, "Entry", color, end);
       mark(s.retest_ns, s.entry, s.confluence ? "Retest · Fib confluence" : "Retest", color, bullish);
+    }
+    return out;
+  }
+
+  /// Draw APA liquidity areas, shifts, sweeps and confirmed entry brackets.
+  function apa(analysis, now, chartTf) {
+    if (!analysis) return [];
+    const out = [];
+    const bull = 0xff26a69a, bear = 0xffef5350, neutral = 0xff90a4ae, gold = 0xffffb74d;
+    const box = (from, to, low, high, label, color, state = "confirmed") =>
+      out.push({ type: "lifecycle_box", from_ns: from, to_ns: to, low, high, label, color, state });
+    const line = (from, price, label, color, until = 0) =>
+      out.push({ type: "level_run", from_ns: from, until_ns: until, price, label, color });
+    const mark = (at, price, label, color, below) =>
+      out.push({ type: "candle_mark", at_ns: at, price, label, color, below });
+    const relevant = new Set([chartTf, "1mo", "1w", "1d", "4h", "1h"]);
+    for (const f of analysis.frames || []) {
+      if (!relevant.has(f.timeframe)) continue;
+      if (f.trend) {
+        const t = f.trend;
+        line(t.confirmed_ns, t.validation, `${f.timeframe} validation · ${t.phase}`, neutral, now);
+        line(t.confirmed_ns, t.invalidation, `${f.timeframe} invalidation`, gold, now);
+      }
+      const areas = (f.areas || []).filter(a => !a.invalidated_ns)
+        .sort((a,b) => b.confirmed_ns-a.confirmed_ns).slice(0, f.timeframe === chartTf ? 10 : 3);
+      for (const a of areas) {
+        const up = a.direction === "bullish", color = up ? bull : bear;
+        const label = `APA ${f.timeframe} type ${a.kind} · ${a.consumed_ns ? "consumed" : "fresh"}`;
+        box(a.origin_ns, now, a.low, a.high, label, color, a.consumed_ns ? "confirmed" : "forming");
+        line(a.confirmed_ns, (a.low+a.high)/2, `${f.timeframe} 50% consumption`, neutral, now);
+      }
+      if (f.timeframe === chartTf || f.timeframe === "4h" || f.timeframe === "1h") {
+        for (const s of (f.shifts || []).slice(-4)) {
+          const up = s.direction === "bullish", color = up ? bull : bear;
+          line(s.at_ns, s.shift_price, `${f.timeframe} shift · ${s.formation}`, color, now);
+          line(s.origin_ns, s.reclaim_price, `Reclaim · ${s.state}`, gold, now);
+          line(s.origin_ns, s.fmd, "FMD stop reference", gold, s.at_ns);
+          box(s.origin_ns, s.at_ns, s.low, s.high, `APA shift formation · ${s.state}`, color);
+          mark(s.at_ns, s.shift_price, `Shift · ${s.state}`, color, up);
+        }
+        for (const e of (f.engineering || []).slice(-4)) {
+          mark(e.at_ns, e.extreme, `Liquidity engineering · ${e.level}`, gold, e.direction === "bullish");
+        }
+      }
+    }
+    const seconds = { "1m":60, "3m":180, "5m":300, "15m":900, "30m":1800,
+      "1h":3600, "2h":7200, "4h":14400, "1d":86400, "1w":604800 };
+    for (const s of (analysis.setups || []).filter(s => s.timeframe === chartTf).slice(-8)) {
+      const up = s.direction === "bullish", color = up ? bull : bear;
+      const end = s.retest_ns + 6*(seconds[s.timeframe] || 900)*1e9;
+      box(s.zone_origin_ns, end, s.zone_low, s.zone_high, `APA ${s.module} entry zone`, color);
+      box(s.retest_ns, end, Math.min(s.entry,s.stop), Math.max(s.entry,s.stop), "SL", bear);
+      box(s.retest_ns, end, Math.min(s.entry,s.target), Math.max(s.entry,s.target), "TP", bull);
+      line(s.retest_ns, s.entry, up ? "APA BUY" : "APA SELL", color, end);
+      mark(s.retest_ns, s.entry, up ? "BUY · retest" : "SELL · retest", color, up);
+      if (s.fta) box(s.fta.origin_ns, end, s.fta.low, s.fta.high, "First trouble area", gold);
     }
     return out;
   }
@@ -650,5 +706,5 @@
     }
   }
 
-  return { rgba, from, alchemist, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
+  return { rgba, from, alchemist, apa, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
 });

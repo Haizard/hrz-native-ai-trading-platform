@@ -3,6 +3,8 @@
 pub mod concepts;
 /// Alchemist MSNR setup adapter.
 pub mod alchemist;
+/// APA Trading Physiology setup adapter.
+pub mod apa;
 pub mod disciplines;
 pub mod heatmap;
 pub mod kronos;
@@ -29,6 +31,7 @@ pub fn default_slaves() -> Vec<Box<dyn Slave>> {
     slaves.push(Box::new(models::StrategyIntelligenceSlave));
     slaves.push(Box::new(models::SpecializedStrategySlave));
     slaves.push(Box::new(alchemist::AlchemistSlave));
+    slaves.push(Box::new(apa::ApaSlave));
     slaves.push(Box::new(models::StateSpaceCouplingSlave));
     slaves.push(Box::new(models::ResearchComplexitySlave));
     slaves.push(Box::new(models::ResearchAdvancedSlave));

@@ -296,13 +296,8 @@ fn build_bundle(
         ordered.push((*tf, candles));
     }
     let primary_count = ordered.len();
-    if ladder.contains(&Timeframe::H4) {
-        for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
-            if !ladder.contains(&tf) {
-                if let Some(candles) = map.remove(&tf) { ordered.push((tf, candles)); }
-            }
-        }
-    }
+    // Auxiliary research frames are excluded from the configured observation.
+    for (tf, candles) in map { ordered.push((tf, candles)); }
     let finest = *ladder.last().ok_or_else(|| "ladder empty".to_string())?;
     let finest_series = ordered
         .iter()
@@ -366,6 +361,8 @@ fn slave_specs_for(ids: &[String]) -> Vec<SlaveSpec> {
             s.enabled = enabled;
             if !enabled {
                 s.vote_eligible = false;
+            } else if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology") {
+                s.vote_eligible = true;
             }
             s
         })
@@ -488,7 +485,7 @@ fn compute_reports_for_all_slaves(
     replay: Option<&PortfolioNeuralReplay>,
 ) -> HashMap<(String, i64), Vec<SlaveReport>> {
     // The no-op callback never cancels, so the error arm is unreachable here.
-    compute_reports_for_all_slaves_with_progress(bundles, min_completed, replay, &mut |_, _| true)
+    compute_reports_for_all_slaves_with_progress(bundles, min_completed, replay, true, &mut |_, _| true)
         .unwrap_or_else(|_| HashMap::new())
 }
 
@@ -496,6 +493,7 @@ fn compute_reports_for_all_slaves_with_progress(
     bundles: &[SeriesBundle],
     min_completed: usize,
     replay: Option<&PortfolioNeuralReplay>,
+    include_apa: bool,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<HashMap<(String, i64), Vec<SlaveReport>>, String> {
     // Cache all slave reports for every symbol/decision point. This is the expensive step.
@@ -503,9 +501,10 @@ fn compute_reports_for_all_slaves_with_progress(
     let slaves = adapters::default_slaves();
     let mut all_specs: Vec<SlaveSpec> = crate::config::default_v1_slaves();
     for s in &mut all_specs {
-        if s.id == "alchemist_msnr" {
+        if s.id == "apa_trading_physiology" && !include_apa { s.enabled = false; s.vote_eligible = false; }
+        if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology") {
             // Paper replay evaluates the setup before a bot opts into its vote.
-            s.vote_eligible = true;
+            s.vote_eligible = s.enabled;
         }
         if s.kind == crate::config::SlaveKind::Context {
             s.enabled = false;
@@ -622,7 +621,9 @@ pub fn run_backtest_with_neural(
     if bundles.is_empty() {
         return Err("no usable symbol series for backtest".into());
     }
-    let report_cache = compute_reports_for_all_slaves(&bundles, min_completed, replay);
+    let include_apa = request.candidate.slave_ids.iter().any(|id| id == "apa_trading_physiology");
+    let report_cache = compute_reports_for_all_slaves_with_progress(&bundles, min_completed, replay,
+        include_apa, &mut |_, _| true)?;
     run_backtest_with_cache(request, &bundles, &report_cache, warnings)
 }
 
@@ -829,7 +830,9 @@ fn run_backtest_with_cache(
 /// Generate deterministic candidate variants for search.
 pub fn generate_candidates(base: &SearchRequest) -> Vec<StrategyCandidate> {
     let universe: Vec<String> = base.slave_universe.clone().unwrap_or_else(|| {
-        crate::config::default_v1_slaves().into_iter().filter(|s| s.enabled && s.vote_eligible).map(|s| s.id).collect()
+        crate::config::default_v1_slaves().into_iter()
+            .filter(|s| s.enabled && (s.vote_eligible || s.id == "apa_trading_physiology"))
+            .map(|s| s.id).collect()
     });
     let mut out: Vec<StrategyCandidate> = Vec::new();
     let mut push = |c: StrategyCandidate| {
@@ -980,7 +983,8 @@ pub fn run_search_with_progress(
         return Err("search cancelled".into());
     }
     let report_cache =
-        compute_reports_for_all_slaves_with_progress(&bundles, min_completed, None, &mut |done, total| {
+        compute_reports_for_all_slaves_with_progress(&bundles, min_completed, None,
+            candidates.iter().any(|c| c.slave_ids.iter().any(|id| id == "apa_trading_physiology")), &mut |done, total| {
             progress("preparing_reports", done, total)
         })?;
 

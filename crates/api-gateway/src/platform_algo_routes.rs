@@ -356,15 +356,13 @@ async fn load_series(
             })?;
         series.push((*tf, window.candles));
     }
-    // Alchemist's auxiliary resolutions do not change the configured bot ladder.
-    if ladder.contains(&Timeframe::H4) {
-        for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
-            if ladder.contains(&tf) { continue; }
-            let bars = match tf { Timeframe::D1 => lookback.max(500), Timeframe::W1 => lookback.max(120), _ => lookback };
-            let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 2));
-            if let Ok(window) = state.windows.candles(symbol, tf, from, now_ns).await {
-                series.push((tf, window.candles));
-            }
+    // Auxiliary frames feed APA and Alchemist without changing the bot ladder.
+    for tf in analytics_core::apa::SOURCE_TIMEFRAMES.iter().copied().chain([Timeframe::H2]) {
+        if series.iter().any(|(existing, _)| *existing == tf) { continue; }
+        let bars = if tf == Timeframe::W1 { 120 } else { lookback.clamp(120, 500) };
+        let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 2));
+        if let Ok(window) = state.windows.candles_capped(symbol, tf, from, now_ns, bars).await {
+            series.push((tf, window.candles));
         }
     }
     Ok(series)
@@ -378,10 +376,11 @@ async fn load_series(
 fn load_trades(
     state: &AppState,
     symbol: &str,
+    ladder: &[Timeframe],
     series: &[(Timeframe, Vec<analytics_core::types::Candle>)],
 ) -> Vec<(Timeframe, Vec<analytics_core::types::Trade>)> {
-    let mut trades_by_timeframe = Vec::with_capacity(series.len());
-    for (tf, candles) in series {
+    let mut trades_by_timeframe = Vec::with_capacity(ladder.len());
+    for (tf, candles) in series.iter().filter(|(tf, _)| ladder.contains(tf)) {
         let trades = match (candles.first(), candles.last()) {
             (Some(first), Some(last)) => {
                 let from = first.open_time;
@@ -480,7 +479,7 @@ fn config_from_row(
         }
     }
     if row.mode != "paper" {
-        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos" || s.id == "alchemist_msnr") {
+        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos" || s.id == "alchemist_msnr" || s.id == "apa_trading_physiology") {
             spec.vote_eligible = false;
         }
     }
@@ -670,7 +669,7 @@ pub async fn analyze(
     let lookback = q.lookback.unwrap_or(200).clamp(50, 500);
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let series = load_series(&state, &symbol, &ladder, lookback, now_ns).await?;
-    let trades = load_trades(&state, &symbol, &series);
+    let trades = load_trades(&state, &symbol, &ladder, &series);
     let econ_events = load_recent_econ_concepts(&state, now_ns);
     let mut cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
     cfg.ladder = ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect();
@@ -905,7 +904,7 @@ pub async fn run_once_inner(
     for symbol in &symbols {
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
-                let trades = load_trades(&state, symbol, &series);
+                let trades = load_trades(&state, symbol, &ladder, &series);
                 let research = load_research(&state, symbol, &ladder, &series, now_ns).await;
                 let decision = analyze_in_worker(
                     &bot_cfg,
@@ -1779,6 +1778,8 @@ pub async fn get_config(
 pub struct UpdateConfigRequest {
     /// Opt in to Alchemist setup votes for paper bots.
     pub alchemist_vote_enabled: Option<bool>,
+    /// Opt in to APA setup votes for paper bots.
+    pub apa_vote_enabled: Option<bool>,
     /// Enable pretrained Kronos votes for paper bots.
     pub kronos_vote_enabled: Option<bool>,
     /// Opt in to preliminary neural votes for paper bots only.
@@ -1905,7 +1906,10 @@ pub async fn update_config(
         None => None,
     };
 
-    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() || req.alchemist_vote_enabled.is_some() {
+    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() || req.alchemist_vote_enabled.is_some() || req.apa_vote_enabled.is_some() {
+        if req.apa_vote_enabled == Some(true) && bot.mode != "paper" {
+            return Err(ApiError::bad_request("APA_VOTE_DISABLED", "APA voting requires a paper bot"));
+        }
         if req.alchemist_vote_enabled == Some(true) && bot.mode != "paper" {
             return Err(ApiError::bad_request("ALCHEMIST_VOTE_DISABLED", "Alchemist voting requires a paper bot"));
         }
@@ -1916,7 +1920,7 @@ pub async fn update_config(
             return Err(ApiError::bad_request("KRONOS_VOTE_DISABLED", "Kronos voting requires a paper bot"));
         }
         let mut specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
-        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled), ("alchemist_msnr", req.alchemist_vote_enabled)] {
+        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled), ("alchemist_msnr", req.alchemist_vote_enabled), ("apa_trading_physiology", req.apa_vote_enabled)] {
             if let (Some(spec), Some(enabled)) = (specs.iter_mut().find(|s| s.id == id), enabled) {
                 spec.vote_eligible = enabled;
                 if enabled { spec.enabled = true; }
@@ -3175,14 +3179,12 @@ async fn load_backtest_series(
                 })?;
             series.push((*tf, window.candles));
         }
-        if ladder.contains(&Timeframe::H4) {
-            for tf in [Timeframe::H2, Timeframe::M30, Timeframe::D1, Timeframe::W1] {
-                if ladder.contains(&tf) { continue; }
-                let bars = match tf { Timeframe::D1 => lookback_bars.max(500), Timeframe::W1 => lookback_bars.max(120), _ => lookback_bars };
-                let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 10));
-                if let Ok(window) = state.windows.candles(symbol, tf, from, now_ns).await {
-                    series.push((tf, window.candles));
-                }
+        for tf in analytics_core::apa::SOURCE_TIMEFRAMES.iter().copied().chain([Timeframe::H2]) {
+            if series.iter().any(|(existing, _)| *existing == tf) { continue; }
+            let bars = if tf == Timeframe::W1 { 120 } else { lookback_bars.clamp(120, 500) };
+            let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 10));
+            if let Ok(window) = state.windows.candles_capped(symbol, tf, from, now_ns, bars).await {
+                series.push((tf, window.candles));
             }
         }
         out.insert(symbol.clone(), series);

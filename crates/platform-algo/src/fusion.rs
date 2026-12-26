@@ -101,7 +101,7 @@ pub fn slave_category(slave_id: &str) -> SlaveCategory {
         SlaveCategory::Concept
     } else if slave_id.starts_with("orderflow_") || slave_id.starts_with("liquidity_") {
         SlaveCategory::Orderflow
-    } else if slave_id.starts_with("scanner_") || slave_id == "alchemist_msnr" {
+    } else if slave_id.starts_with("scanner_") || matches!(slave_id, "alchemist_msnr" | "apa_trading_physiology") {
         SlaveCategory::Setup
     } else if slave_id == "research_lab" {
         SlaveCategory::Context

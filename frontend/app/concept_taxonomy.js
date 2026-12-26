@@ -27,6 +27,7 @@
   /// searching. Here every id lands somewhere: a match table for the named groups,
   /// and a catch-all that keeps an unpinned concept reachable rather than invisible.
   const GROUPS = [
+    { id: "apa", name: "APA Trading Physiology", note: "Liquidity areas, shifts and coordinated entry modules.", match: (id) => id === "pa.apa" },
     { id: "alchemist", name: "Alchemist MSNR", note: "Body levels, session ranges and multi-timeframe entry models.", match: (id) => id === "pa.alchemist_msnr" },
     { id: "smc", name: "Smart Money Concepts", note: "Structure, liquidity and the blocks price is drawn back to.", match: (id) => id.startsWith("smc.") },
     { id: "pa", name: "Price Action", note: "Breaks, retests and the ranges a level is built from.", match: (id) => id.startsWith("pa.") },

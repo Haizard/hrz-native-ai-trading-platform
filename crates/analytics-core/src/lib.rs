@@ -47,6 +47,7 @@
 
 pub mod absorption;
 pub mod alchemist;
+pub mod apa;
 pub mod advanced_research;
 pub mod bar_delta;
 pub mod candlesticks;

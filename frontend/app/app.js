@@ -4076,6 +4076,9 @@ function createChartPane(root, hooks = {}) {
       // and a mark at 70 on a BTC chart is a level that does not exist.
       concept_shapes: [
         ...ConceptShapes.from(conceptEvents, priceFrameConcepts(), conceptAliasesForRequest()),
+        ...(priceFrameConcepts().has("pa.apa") && apaStudy
+          && apaStudy.symbol === el("symbol").value && apaStudy.timeframe === el("timeframe").value
+          ? ConceptShapes.apa(apaStudy.analysis, apaStudy.as_of_ns, el("timeframe").value) : []),
         ...(priceFrameConcepts().has("pa.alchemist_msnr") && alchemistStudy
           && alchemistStudy.symbol === el("symbol").value && alchemistStudy.timeframe === el("timeframe").value
           ? ConceptShapes.alchemist(alchemistStudy.analysis, alchemistStudy.as_of_ns, el("timeframe").value) : []),
@@ -6593,6 +6596,7 @@ function createChartPane(root, hooks = {}) {
   let conceptCatalog = null;     // /concepts entries for the pane's symbol
   let conceptEvents = [];        // the enabled concepts' events
   let alchemistStudy = null;
+  let apaStudy = null;
   let conceptEventRequestId = 0;
   // The whole scan, enabled or not. The route answers for the instrument, and the
   // panel's preview needs the concepts the trader has *not* switched on -- so the
@@ -6752,12 +6756,15 @@ function createChartPane(root, hooks = {}) {
     const symbol = el("symbol") && el("symbol").value;
     const timeframe = el("timeframe") && el("timeframe").value;
     const wanted = requestedConceptIds();
-    if (!symbol || !timeframe || wanted.size === 0) { conceptEvents = []; alchemistStudy = null; return; }
+    if (!symbol || !timeframe || wanted.size === 0) { conceptEvents = []; alchemistStudy = null; apaStudy = null; return; }
+    const apaFlight = wanted.has("pa.apa")
+      ? api(`/apa/scan?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`).catch(() => null)
+      : Promise.resolve(null);
     const alchemistFlight = wanted.has("pa.alchemist_msnr")
       ? api(`/alchemist/scan?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`).catch(() => null)
       : Promise.resolve(null);
     try {
-      const body = wanted.size === 1 && wanted.has("pa.alchemist_msnr") ? { events: [] }
+      const body = [...wanted].every(id => id === "pa.alchemist_msnr" || id === "pa.apa") ? { events: [] }
         : await api(conceptEventScanUrl(symbol, timeframe)).catch(() => ({ events: [] }));
       let events = (body && body.events) || [];
       // A concept may pin one or more source timeframes. Fetch those source
@@ -6807,15 +6814,16 @@ function createChartPane(root, hooks = {}) {
         counts.set(key, count + 1);
         return true;
       }).reverse();
-      const study = await alchemistFlight;
+      const [study, apa] = await Promise.all([alchemistFlight, apaFlight]);
       if (requestId === conceptEventRequestId
           && symbol === (el("symbol") && el("symbol").value)
           && timeframe === (el("timeframe") && el("timeframe").value)) {
         conceptEvents = nextEvents;
         alchemistStudy = study ? { ...study, symbol, timeframe } : null;
+        apaStudy = apa ? { ...apa, symbol, timeframe } : null;
       }
     } catch {
-      if (requestId === conceptEventRequestId) { conceptEvents = []; alchemistStudy = null; }
+      if (requestId === conceptEventRequestId) { conceptEvents = []; alchemistStudy = null; apaStudy = null; }
     }
   }
 

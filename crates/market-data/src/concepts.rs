@@ -317,6 +317,18 @@ const CONVEXITY_PARAMS: &[ConceptParam] = &[ConceptParam {
 pub fn concept_registry() -> &'static [ConceptSpec] {
     &[
         ConceptSpec {
+            id: "pa.apa",
+            version: "1.0.0",
+            library: Library::PriceAction,
+            name: "APA Trading Physiology",
+            description: "Liquidity areas, consumption, market shifts, timeframe cycles, trouble areas and confirmed APA entries.",
+            parameters: &[],
+            required_channels: DataChannels::CANDLES,
+            pane: false,
+            overlay: false,
+            event_kinds: &[],
+        },
+        ConceptSpec {
             id: "pa.alchemist_msnr",
             version: "1.0.0",
             library: Library::PriceAction,
