@@ -62,10 +62,9 @@
             <select id="paBot"></select>
           </label>
           <span class="pa-auto" id="paAuto">Auto-refresh 30s</span>
+          <button type="button" class="pa-ghost" id="paDetailsBtn">Bot details</button>
         </div>
       </section>
-
-      <section class="pa-metaStrip" id="paMeta"></section>
 
       <section class="pa-card pa-noBot" id="paNoBot" hidden>
         <h2>No platform bot has run yet</h2>
@@ -76,139 +75,179 @@
       </section>
 
       <div id="paDashboard">
-        <section class="pa-kpis" id="paKpis"></section>
+        <nav class="pa-tabs" id="paTabs" role="tablist" aria-label="Dashboard sections">
+          <button type="button" class="pa-tab" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+          <button type="button" class="pa-tab" role="tab" data-tab="trades" aria-selected="false">Trades</button>
+          <button type="button" class="pa-tab" role="tab" data-tab="orders" aria-selected="false">Orders</button>
+          <button type="button" class="pa-tab" role="tab" data-tab="decisions" aria-selected="false">Decisions</button>
+          <button type="button" class="pa-tab" role="tab" data-tab="system" aria-selected="false">System</button>
+        </nav>
 
-        <div class="pa-two">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Equity curve</h2>
-                <div class="pa-sub">Capital plus cumulative realized PnL on closed positions</div>
+        <!-- Overview -->
+        <div class="pa-tabPanel" data-tab-panel="overview" role="tabpanel">
+          <section class="pa-kpis" id="paKpis"></section>
+
+          <div class="pa-two">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Equity curve</h2>
+                  <div class="pa-sub">Capital plus cumulative realized PnL on closed positions</div>
+                </div>
               </div>
-            </div>
-            <div class="pa-chart" id="paEquity"></div>
-          </section>
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Daily PnL</h2>
-                <div class="pa-sub">Realized PnL by UTC day</div>
+              <div class="pa-chart" id="paEquity"></div>
+            </section>
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Daily PnL</h2>
+                  <div class="pa-sub">Realized PnL by UTC day</div>
+                </div>
               </div>
-            </div>
-            <div id="paDaily"></div>
-          </section>
+              <div id="paDaily"></div>
+            </section>
+          </div>
         </div>
 
-        <div class="pa-stack">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Open positions</h2>
-                <div class="pa-sub">Current platform paper exposure</div>
+        <!-- Trades -->
+        <div class="pa-tabPanel" data-tab-panel="trades" role="tabpanel" hidden>
+          <div class="pa-stack">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Open positions</h2>
+                  <div class="pa-sub">Current platform paper exposure</div>
+                </div>
               </div>
-            </div>
-            <div class="pa-scroll" id="paOpen"></div>
-          </section>
+              <div class="pa-scroll" id="paOpen"></div>
+            </section>
+          </div>
+
+          <div class="pa-two pa-two--even">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Symbol performance</h2>
+                  <div class="pa-sub">Closed trades grouped by symbol</div>
+                </div>
+              </div>
+              <div class="pa-scroll" id="paSymbols"></div>
+            </section>
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Exit reasons</h2>
+                  <div class="pa-sub">How closed trades exited</div>
+                </div>
+              </div>
+              <div class="pa-scroll" id="paExits"></div>
+            </section>
+          </div>
+
+          <div class="pa-stack">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Closed trades</h2>
+                  <div class="pa-sub">Most recent realized positions · click a row for details</div>
+                </div>
+              </div>
+              <div class="pa-scroll" id="paClosed"></div>
+            </section>
+          </div>
         </div>
 
-        <div class="pa-two pa-two--even">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Symbol performance</h2>
-                <div class="pa-sub">Closed trades grouped by symbol</div>
+        <!-- Orders -->
+        <div class="pa-tabPanel" data-tab-panel="orders" role="tabpanel" hidden>
+          <div class="pa-stack">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Orders</h2>
+                  <div class="pa-sub">Recent paper and gated live orders</div>
+                </div>
               </div>
-            </div>
-            <div class="pa-scroll" id="paSymbols"></div>
-          </section>
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Exit reasons</h2>
-                <div class="pa-sub">How closed trades exited</div>
-              </div>
-            </div>
-            <div class="pa-scroll" id="paExits"></div>
-          </section>
+              <div class="pa-miniStats" id="paOrderStats"></div>
+              <div class="pa-scroll" id="paOrders"></div>
+            </section>
+          </div>
         </div>
 
-        <div class="pa-stack">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Closed trades</h2>
-                <div class="pa-sub">Most recent realized positions</div>
+        <!-- Decisions -->
+        <div class="pa-tabPanel" data-tab-panel="decisions" role="tabpanel" hidden>
+          <div class="pa-stack">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Decisions</h2>
+                  <div class="pa-sub">Master decision mix and recent top-down analyses</div>
+                </div>
               </div>
-            </div>
-            <div class="pa-scroll" id="paClosed"></div>
-          </section>
+              <div class="pa-mix" id="paDecisionMix"></div>
+              <div class="pa-scroll" id="paReasons"></div>
+              <div class="pa-scroll" id="paDecisions"></div>
+            </section>
+          </div>
         </div>
 
-        <div class="pa-stack">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Decisions</h2>
-                <div class="pa-sub">Master decision mix and recent top-down analyses</div>
+        <!-- System -->
+        <div class="pa-tabPanel" data-tab-panel="system" role="tabpanel" hidden>
+          <div class="pa-two pa-two--even">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Slave health</h2>
+                  <div class="pa-sub">Persisted slave reports, voting, vetoes and availability</div>
+                </div>
               </div>
-            </div>
-            <div class="pa-mix" id="paDecisionMix"></div>
-            <div class="pa-scroll" id="paReasons"></div>
-            <div class="pa-scroll" id="paDecisions"></div>
-          </section>
-        </div>
+              <div class="pa-scroll" id="paSlaves"></div>
+            </section>
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Run history</h2>
+                  <div class="pa-sub">Scheduler and manual analysis cycles</div>
+                </div>
+              </div>
+              <div class="pa-miniStats" id="paRunStats"></div>
+              <div class="pa-scroll" id="paRuns"></div>
+            </section>
+          </div>
 
-        <div class="pa-two pa-two--even">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Slave health</h2>
-                <div class="pa-sub">Persisted slave reports, voting, vetoes and availability</div>
+          <div class="pa-stack">
+            <section class="pa-card">
+              <div class="pa-cardHead">
+                <div>
+                  <h2>Self-backtest / edge search</h2>
+                  <div class="pa-sub">Deterministic paper replay over stored candles. Tests slave combinations and settings to find a winning backtest edge. No live orders.</div>
+                </div>
+                <button type="button" class="pa-ghost" id="paRunSearch">Run edge search</button>
               </div>
-            </div>
-            <div class="pa-scroll" id="paSlaves"></div>
-          </section>
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Run history</h2>
-                <div class="pa-sub">Scheduler and manual analysis cycles</div>
-              </div>
-            </div>
-            <div class="pa-miniStats" id="paRunStats"></div>
-            <div class="pa-scroll" id="paRuns"></div>
-          </section>
-        </div>
-
-        <div class="pa-stack">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Orders</h2>
-                <div class="pa-sub">Recent paper and gated live orders</div>
-              </div>
-            </div>
-            <div class="pa-miniStats" id="paOrderStats"></div>
-            <div class="pa-scroll" id="paOrders"></div>
-          </section>
-        </div>
-
-        <div class="pa-stack">
-          <section class="pa-card">
-            <div class="pa-cardHead">
-              <div>
-                <h2>Self-backtest / edge search</h2>
-                <div class="pa-sub">Deterministic paper replay over stored candles. Tests slave combinations and settings to find a winning backtest edge. No live orders.</div>
-              </div>
-              <button type="button" class="pa-ghost" id="paRunSearch">Run edge search</button>
-            </div>
-            <div class="pa-miniStats" id="paSearchStats"></div>
-            <pre class="pa-scroll" id="paSearchResult" style="white-space:pre-wrap;margin:0;padding:12px 0 0;max-height:320px;overflow:auto;font-size:12px;color:var(--text-3);">No search run yet.</pre>
-          </section>
+              <div class="pa-miniStats" id="paSearchStats"></div>
+              <pre class="pa-scroll pa-json" id="paSearchResult">No search run yet.</pre>
+            </section>
+          </div>
         </div>
       </div>
     </div>
+
+    <!-- Stash: the meta strip lives here until the Bot details drawer is opened. -->
+    <div id="paMetaStash" hidden>
+      <section class="pa-metaStrip" id="paMeta"></section>
+    </div>
   </main>
+
+  <!-- Slide-over details panel -->
+  <aside class="pa-drawer" id="paDrawer" hidden aria-hidden="true">
+    <div class="pa-drawer__backdrop" data-drawer-close></div>
+    <div class="pa-drawer__panel" role="dialog" aria-modal="true" aria-labelledby="paDrawerTitle">
+      <header class="pa-drawer__head">
+        <h2 id="paDrawerTitle">Details</h2>
+        <button type="button" class="pa-ghost" id="paDrawerClose" data-drawer-close>Close</button>
+      </header>
+      <div class="pa-drawer__body" id="paDrawerBody"></div>
+    </div>
+  </aside>
 
   <script src="/assets/admin/performance.js"></script>
 </body>

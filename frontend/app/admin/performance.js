@@ -279,6 +279,7 @@
   }
 
   async function boot() {
+    selectTab("overview");
     if (!token()) {
       setBadge("Sign in required", "off");
       showGate("Operator sign-in", DEFAULT_GATE_NOTE, false);
@@ -694,6 +695,17 @@
         tr.append(cell(price(row.exit_price), "num"));
         tr.append(cell(money(row.realized_pnl, true), "num " + pnlClass(row.realized_pnl)));
         tr.append(cell(row.exit_reason || "unknown", "mono dim"));
+        makeRowClickable(tr, `Closed trade \u00b7 ${row.symbol || "-"}`, () =>
+          detailList([
+            ["Closed", fmtTime(row.closed_at)],
+            ["Symbol", row.symbol || "-"],
+            ["Side", row.side || "-"],
+            ["Entry", price(row.entry_price)],
+            ["Exit", price(row.exit_price)],
+            ["PnL", money(row.realized_pnl, true)],
+            ["Reason", row.exit_reason || "unknown"],
+          ])
+        );
       },
       100
     );
@@ -770,10 +782,104 @@
         );
         expCell.title = snippet;
         tr.append(expCell);
+        makeRowClickable(tr, `Decision \u00b7 ${row.symbol || "-"}`, () =>
+          detailList([
+            ["Time", fmtTime(row.created_at)],
+            ["Symbol", row.symbol || "-"],
+            ["Decision", row.decision || "-"],
+            ["Score", num(row.score, 0).toFixed(3)],
+            ["Confidence", num(row.confidence, 0).toFixed(2)],
+            ["Used sources", sources || "-"],
+            ["Explanation", snippet || "-"],
+            ["Raw", safeJson(exp)],
+          ])
+        );
       },
       100
     );
   }
+
+  function safeJson(value) {
+    if (value === null || value === undefined) return "-";
+    if (typeof value === "string") return value;
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch (_) {
+      return String(value);
+    }
+  }
+
+  function detailList(rows) {
+    const dl = make("dl", "pa-detail");
+    for (const [label, value] of rows) {
+      const line = document.createElement("div");
+      line.append(make("dt", "", label), make("dd", "", value));
+      dl.append(line);
+    }
+    return dl;
+  }
+
+  function makeRowClickable(tr, title, buildContent) {
+    tr.classList.add("pa-rowClick");
+    tr.tabIndex = 0;
+    const open = () => openDrawer(title, buildContent());
+    tr.addEventListener("click", open);
+    tr.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        open();
+      }
+    });
+  }
+
+  // --- Tabs / drawer -------------------------------------------------------
+
+  const drawer = $("paDrawer");
+
+  function selectTab(name) {
+    for (const btn of document.querySelectorAll("#paTabs .pa-tab")) {
+      btn.setAttribute("aria-selected", btn.dataset.tab === name ? "true" : "false");
+    }
+    for (const panel of document.querySelectorAll(".pa-tabPanel")) {
+      panel.hidden = panel.dataset.tabPanel !== name;
+    }
+  }
+
+  function openDrawer(title, content) {
+    const stash = $("paMetaStash");
+    const meta = $("paMeta");
+    if (stash && meta && meta.parentNode !== stash) stash.append(meta);
+    $("paDrawerTitle").textContent = title;
+    const body = $("paDrawerBody");
+    body.replaceChildren();
+    if (content) body.append(content);
+    drawer.hidden = false;
+    drawer.setAttribute("aria-hidden", "false");
+    $("paDrawerClose").focus();
+  }
+
+  function closeDrawer() {
+    if (!drawer || drawer.hidden) return;
+    drawer.hidden = true;
+    drawer.setAttribute("aria-hidden", "true");
+  }
+
+  $("paTabs").addEventListener("click", (event) => {
+    const btn = event.target.closest(".pa-tab");
+    if (btn && btn.dataset.tab) selectTab(btn.dataset.tab);
+  });
+
+  drawer.addEventListener("click", (event) => {
+    if (event.target.closest("[data-drawer-close]")) closeDrawer();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeDrawer();
+  });
+
+  $("paDetailsBtn").addEventListener("click", () => {
+    openDrawer("Bot details", $("paMeta"));
+  });
 
   function renderSlaves(rows) {
     renderTable(
