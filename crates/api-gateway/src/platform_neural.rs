@@ -150,6 +150,33 @@ pub async fn backtest(
     .await
 }
 
+/// Generate point-in-time predictions for the portfolio simulator in one worker job.
+pub async fn portfolio_replay(
+    source: &str, symbol: &str, series: &[(Timeframe, Vec<Candle>)],
+    books: &[OrderBookSnapshot], architectures: &[String], mode: &str,
+    epochs: usize, every: usize, minimum: usize, min_completed: usize, as_of_ns: i64,
+) -> Result<Value, String> {
+    let (_, finest) = series.iter().min_by_key(|(tf, _)| tf.nanos()).ok_or("empty ladder")?;
+    let finest_tf = series.iter().min_by_key(|(tf, _)| tf.nanos()).unwrap().0;
+    let mut times: Vec<_> = finest.iter().filter(|c| c.open_time.saturating_add(finest_tf.nanos()) <= as_of_ns)
+        .map(|c| c.open_time.saturating_add(finest_tf.nanos())).collect();
+    times.sort_unstable();
+    times.dedup();
+    let times = &times[min_completed.min(times.len())..];
+    let mut frames = Vec::new();
+    for (tf, candles) in series {
+        let mut completed: Vec<_> = candles.iter().filter(|c| c.open_time.saturating_add(tf.nanos()) <= as_of_ns
+            && c.symbol.eq_ignore_ascii_case(symbol)).collect();
+        completed.sort_by_key(|c| c.open_time);
+        completed.dedup_by_key(|c| c.open_time);
+        frames.push(json!({"timeframe":tf.to_string(),"duration_ns":tf.nanos(),"candles":completed}));
+    }
+    post("replay", json!({"source":source,"symbol":symbol,"frames":frames,"books":books,
+        "architectures":architectures,"mode":mode,"epochs":epochs,"horizon":4,
+        "retrain_every":every,"min_history":minimum,"decision_times":times,"as_of_ns":as_of_ns}),
+        Duration::from_secs(3600)).await
+}
+
 pub async fn predict(
     source: &str,
     symbol: &str,

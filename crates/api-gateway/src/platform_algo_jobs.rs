@@ -19,6 +19,12 @@ pub struct BacktestBySymbol {
     pub neural_epochs: Option<usize>,
     /// Total entry and exit cost in basis points for the neural holdout simulation.
     pub neural_cost_bps: Option<f64>,
+    /// Walk-forward training or historical checkpoint replay inside the portfolio.
+    pub neural_replay_mode: Option<String>,
+    pub neural_vote_enabled: Option<bool>,
+    pub kronos_vote_enabled: Option<bool>,
+    pub neural_retrain_every: Option<usize>,
+    pub neural_min_history: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +184,26 @@ fn validate_neural(architectures: &[String], epochs: usize) -> Result<(), ApiErr
     Ok(())
 }
 
+fn validate_backtest_neural(req: &BacktestBySymbol) -> Result<(Vec<String>, usize, f64), ApiError> {
+    let architectures = req.neural_architectures.clone().unwrap_or_default();
+    let epochs = req.neural_epochs.unwrap_or(5);
+    let cost = req.neural_cost_bps.unwrap_or(10.0);
+    validate_neural(&architectures, epochs)?;
+    if let Some(mode) = req.neural_replay_mode.as_deref() {
+        if !matches!(mode, "walk_forward" | "checkpoints") || architectures.is_empty()
+            || !(100..=5000).contains(&req.neural_retrain_every.unwrap_or(1000))
+            || !(200..=5000).contains(&req.neural_min_history.unwrap_or(1200)) {
+            return Err(ApiError::bad_request("INVALID_NEURAL_REPLAY", "invalid replay mode or training bounds"));
+        }
+    } else if req.neural_vote_enabled.unwrap_or(false) {
+        return Err(ApiError::bad_request("INVALID_NEURAL_REPLAY", "neural voting requires a replay mode"));
+    }
+    if !cost.is_finite() || !(0.0..=1000.0).contains(&cost) {
+        return Err(ApiError::bad_request("INVALID_NEURAL_CONFIG", "invalid round-trip cost"));
+    }
+    Ok((architectures, epochs, cost))
+}
+
 async fn load_books(state: &AppState, symbol: &str, as_of: i64) -> Vec<analytics_core::types::OrderBookSnapshot> {
     let source = state.bots.history_source();
     let mut books = if let Some(db) = state.db.as_ref() {
@@ -197,22 +223,57 @@ async fn load_books(state: &AppState, symbol: &str, as_of: i64) -> Vec<analytics
     books.dedup_by_key(|b| b.timestamp);
     books
 }
+
+async fn prepare_portfolio_replay(
+    state: &AppState, req: &BacktestBySymbol, symbol: &str,
+    series: &[(Timeframe, Vec<Candle>)], architectures: &[String], epochs: usize,
+) -> Result<Option<platform_algo::backtest::PortfolioNeuralReplay>, String> {
+    let mode = req.neural_replay_mode.as_deref();
+    let kronos = req.kronos_vote_enabled.unwrap_or(false);
+    if mode.is_none() && !kronos { return Ok(None); }
+    let mut replay = platform_algo::backtest::PortfolioNeuralReplay {
+        neural_vote: req.neural_vote_enabled.unwrap_or(false), ..Default::default()
+    };
+    if kronos {
+        replay.kronos_available_from_ns = Some(std::env::var("KRONOS_AVAILABLE_FROM_NS")
+            .ok().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0)
+            .ok_or("set KRONOS_AVAILABLE_FROM_NS to the verified checkpoint availability timestamp")?);
+    }
+    if let Some(mode) = mode {
+        let as_of = now();
+        let source = state.bots.history_source();
+        let books = if architectures.iter().any(|a| a == "deeplob") {
+            load_books(state, symbol, as_of).await
+        } else { Vec::new() };
+        let response = crate::platform_neural::portfolio_replay(source.as_str(), symbol, series,
+            &books, architectures, mode, epochs, req.neural_retrain_every.unwrap_or(1000),
+            req.neural_min_history.unwrap_or(1200), 30, as_of).await?;
+        if let Some(warnings) = response.get("warnings").and_then(|v| v.as_array()) {
+            replay.warnings.extend(warnings.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+        if let Some(points) = response.get("predictions").and_then(|v| v.as_array()) {
+            for point in points {
+                let t = point.get("as_of_ns").and_then(|v| v.as_i64()).ok_or("invalid replay timestamp")?;
+                let models = point.get("models").and_then(|v| v.as_array()).ok_or("invalid replay models")?;
+                replay.predictions.insert((symbol.to_owned(), t), serde_json::json!({"models":models}));
+            }
+        } else { return Err("invalid neural replay response".into()); }
+        if replay.predictions.is_empty() {
+            replay.warnings.push("No point-in-time neural predictions were available for this symbol".into());
+        }
+    }
+    Ok(Some(replay))
+}
 /// Start a background backtest for each symbol independently.
 pub async fn backtest(
     State(state): State<AppState>,
     _admin: PlatformAdmin,
     Json(req): Json<BacktestBySymbol>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let syms = symbols(req.symbols)?;
+    let syms = symbols(req.symbols.clone())?;
     let ladder = super::parse_ladder(req.ladder.as_deref().unwrap_or("4h,1h,15m,5m"))?;
     let bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
-    let architectures = req.neural_architectures.clone().unwrap_or_default();
-    let epochs = req.neural_epochs.unwrap_or(5);
-    let cost_bps = req.neural_cost_bps.unwrap_or(10.0);
-    validate_neural(&architectures, epochs)?;
-    if !cost_bps.is_finite() || !(0.0..=1000.0).contains(&cost_bps) {
-        return Err(ApiError::bad_request("INVALID_NEURAL_CONFIG", "invalid round-trip cost"));
-    }
+    let (architectures, epochs, cost_bps) = validate_backtest_neural(&req)?;
     let job = create("backtest", syms.len())?;
     let task = job.clone();
     let reply = response(&job);
@@ -229,7 +290,14 @@ pub async fn backtest(
             let result = match load(&state, &symbol, &ladder, bars).await {
                 Err(e) => Err(e),
                 Ok(series) => {
-                    let neural = if architectures.is_empty() { serde_json::Value::Null } else {
+                    let replay = match prepare_portfolio_replay(&state, &req, &symbol, &series, &architectures, epochs).await {
+                        Ok(r) => r,
+                        Err(error) => {
+                            record(&task, serde_json::json!({"symbol":symbol,"status":"error","error":error}));
+                            continue;
+                        }
+                    };
+                    let neural = if architectures.is_empty() || req.neural_replay_mode.is_some() { serde_json::Value::Null } else {
                         let as_of = now();
                         let source = state.bots.history_source();
                         let books = if architectures.iter().any(|a| a == "deeplob") {
@@ -250,7 +318,7 @@ pub async fn backtest(
                     }
                     let data = HashMap::from([(symbol.clone(), series)]);
                     tokio::task::spawn_blocking(move || {
-                        platform_algo::run_backtest(&request, &data)
+                        platform_algo::backtest::run_backtest_with_neural(&request, &data, replay.as_ref())
                     })
                     .await
                     .map_err(|e| e.to_string())
@@ -272,6 +340,56 @@ pub async fn backtest(
                     serde_json::json!({"symbol":symbol,"status":"error","error":e}),
                 ),
             }
+        }
+        finish(&task);
+    });
+    Ok(reply)
+}
+
+/// Run all symbols through a shared paper portfolio and fusion timeline.
+pub async fn portfolio_backtest(
+    State(state): State<AppState>, _admin: PlatformAdmin,
+    Json(req): Json<BacktestBySymbol>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let syms = symbols(req.symbols.clone())?;
+    let ladder = super::parse_ladder(req.ladder.as_deref().unwrap_or("4h,1h,15m,5m"))?;
+    let bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
+    let (architectures, epochs, _) = validate_backtest_neural(&req)?;
+    if !architectures.is_empty() && req.neural_replay_mode.is_none() {
+        return Err(ApiError::bad_request("INVALID_NEURAL_REPLAY", "portfolio neural models require a replay mode"));
+    }
+    let job = create("portfolio_backtest", syms.len())?;
+    let task = job.clone();
+    let reply = response(&job);
+    tokio::spawn(async move {
+        let _permit = WORKER.clone().acquire_owned().await.expect("worker semaphore open");
+        let result: Result<serde_json::Value, String> = async {
+            let mut data = HashMap::new();
+            let mut combined = platform_algo::backtest::PortfolioNeuralReplay::default();
+            for symbol in &syms {
+                if !begin_symbol(&task, symbol) { return Err("cancelled".into()); }
+                let series = load(&state, symbol, &ladder, bars).await?;
+                if let Some(replay) = prepare_portfolio_replay(&state, &req, symbol, &series, &architectures, epochs).await? {
+                    combined.neural_vote = replay.neural_vote;
+                    combined.kronos_available_from_ns = replay.kronos_available_from_ns;
+                    combined.predictions.extend(replay.predictions);
+                    combined.warnings.extend(replay.warnings);
+                }
+                data.insert(symbol.clone(), series);
+                record(&task, serde_json::json!({"symbol":symbol,"status":"prepared"}));
+            }
+            let mut request = BacktestRequest::default();
+            request.symbols = syms.clone();
+            request.ladder = ladder.iter().map(ToString::to_string).collect();
+            if let Some(c) = req.candidate.clone() { request.candidate = c; }
+            let report = tokio::task::spawn_blocking(move ||
+                platform_algo::backtest::run_backtest_with_neural(&request, &data, Some(&combined)))
+                .await.map_err(|e| e.to_string())??;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }.await;
+        match result {
+            Ok(report) => lock(&task).results.push(serde_json::json!({"status":"ok","portfolio":report})),
+            Err(error) => lock(&task).results.push(serde_json::json!({"status":"error","error":error})),
         }
         finish(&task);
     });

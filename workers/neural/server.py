@@ -12,6 +12,7 @@ import threading
 import time
 import torch
 from models import ARCHITECTURES, ResearchModel, backtest, fit, predict
+from replay import run_replay
 
 TOKEN = os.environ.get("NEURAL_WORKER_TOKEN", "")
 if not TOKEN:
@@ -142,6 +143,14 @@ def evaluate(req):
         TRAIN.release()
     return {"models": results}
 
+def replay(req):
+    if not TRAIN.acquire(blocking=False):
+        raise ValueError("training worker busy")
+    try:
+        return run_replay(req, DEVICE, location, read)
+    finally:
+        TRAIN.release()
+
 def inference(req):
     symbol, as_of = req["symbol"], int(req["as_of_ns"])
     source = req["source"]
@@ -190,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(supplied, "Bearer " + TOKEN):
             self.reply(401, {"error": "unauthorized"})
             return
-        if self.path not in ("/train", "/backtest", "/predict"):
+        if self.path not in ("/train", "/backtest", "/predict", "/replay"):
             self.reply(404, {"error": "not found"})
             return
         try:
@@ -200,7 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.connection.settimeout(30)
             req = json.loads(self.rfile.read(length))
-            result = train(req) if self.path == "/train" else evaluate(req) if self.path == "/backtest" else inference(req)
+            result = (train(req) if self.path == "/train" else evaluate(req) if self.path == "/backtest"
+                      else replay(req) if self.path == "/replay" else inference(req))
             self.reply(200, result)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             self.reply(400, {"error": str(exc)})

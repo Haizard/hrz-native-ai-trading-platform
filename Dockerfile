@@ -58,6 +58,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/start.sh
 # Anything the gateway reads at runtime has to be listed here.
 COPY --from=builder /app/frontend   /app/frontend
 COPY --from=builder /app/skills     /app/skills
+COPY --from=builder /app/models/kronos /app/models/kronos
 # The reference strategy, served at /strategies/reference so the editor has a
 # document to start from. Same rule as the others: read at runtime, so it has
 # to be listed here.
@@ -69,6 +70,7 @@ COPY --from=builder /app/strategies /app/strategies
 # managed host that assigns a dynamic port still reaches the server. The
 # fallback is 8080; the gateway always binds 0.0.0.0 in the container.
 ENV RUST_LOG=info \
+    KRONOS_WEIGHTS_DIR=/app/models/kronos \
     RUN_MIGRATIONS=true
 
 EXPOSE 8080

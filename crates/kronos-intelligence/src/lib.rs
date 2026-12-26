@@ -8,6 +8,7 @@
 pub mod weights;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use analytics_core::types::Candle;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,8 @@ const S1_BITS: usize = 10;
 const S2_BITS: usize = 10;
 const CODEBOOK: usize = S1_BITS + S2_BITS;
 const N_LAYERS: usize = 4;
+// Upstream constructs n_enc_layers - 1 and n_dec_layers - 1 blocks.
+const TOKENIZER_LAYERS: usize = 3;
 const DEFAULT_CONTEXT: usize = 512;
 
 /// Paths to the two pretrained checkpoints.
@@ -262,7 +265,10 @@ fn cross_attention(
         let value = weights.project("v_proj", token)?;
         for head in 0..HEADS {
             let start = head * HEAD_DIM;
-            rope(&mut key[start..start + HEAD_DIM], &weights.inv_freq.data, position);
+            // Upstream's single-token dependency query broadcasts the
+            // position-zero rotary table across the context keys.
+            let rotary_position = if queries.len() == 1 { 0 } else { position };
+            rope(&mut key[start..start + HEAD_DIM], &weights.inv_freq.data, rotary_position);
         }
         k.push(key);
         v.push(value);
@@ -335,6 +341,20 @@ fn argmax(values: &[f32]) -> usize {
 }
 
 impl KronosModel {
+    /// Share immutable pretrained weights across requests and replay steps.
+    /// Failed loads are not cached, so a repaired deployment can recover.
+    pub fn load_cached(paths: &ModelPaths) -> Result<Arc<Self>, String> {
+        static CACHE: OnceLock<Mutex<Option<(ModelPaths, Arc<KronosModel>)>>> = OnceLock::new();
+        let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock()
+            .map_err(|_| "Kronos cache lock poisoned".to_string())?;
+        if let Some((key, model)) = cache.as_ref() {
+            if key == paths { return Ok(Arc::clone(model)); }
+        }
+        let model = Arc::new(Self::load(paths)?);
+        *cache = Some((paths.clone(), Arc::clone(&model)));
+        Ok(model)
+    }
+
     /// Load both pretrained checkpoints.
     pub fn load(paths: &ModelPaths) -> Result<Self, String> {
         let model = Weights::load(&paths.model)?;
@@ -365,8 +385,8 @@ impl KronosModel {
             .iter()
             .map(|row| linear(row, &embed.data, embed_bias, D_MODEL, 6))
             .collect();
-        for layer in 0..3 {
-            hidden = transformer_block(&hidden, &self.tokenizer, &format!("encoder.{layer}"), false)?;
+        for layer in 0..TOKENIZER_LAYERS {
+            hidden = transformer_block(&hidden, &self.tokenizer, &format!("encoder.{layer}"), true)?;
         }
         let mut codes = Vec::with_capacity(hidden.len());
         for token in &hidden {
@@ -419,8 +439,8 @@ impl KronosModel {
             .iter()
             .map(|row| linear(row, &post.data, post_bias, D_MODEL, CODEBOOK))
             .collect();
-        for layer in 0..3 {
-            hidden = transformer_block(&hidden, &self.tokenizer, &format!("decoder.{layer}"), false)?;
+        for layer in 0..TOKENIZER_LAYERS {
+            hidden = transformer_block(&hidden, &self.tokenizer, &format!("decoder.{layer}"), true)?;
         }
         Ok(hidden
             .iter()
@@ -500,9 +520,9 @@ impl KronosModel {
             prefix: "dep_layer.cross_attn",
             inv_freq: self.model.get("dep_layer.cross_attn.rotary.inv_freq")?,
         };
-        let attention_output = cross_attention(&[sibling.clone()], &sequence, &cross)?;
+        let attention_output = cross_attention(&[sibling], &normalized, &cross)?;
         let dep_norm = self.model.get("dep_layer.norm.weight")?;
-        let residual: Vec<f32> = sequence
+        let residual: Vec<f32> = normalized
             .last()
             .unwrap()
             .iter()
@@ -518,7 +538,8 @@ impl KronosModel {
 
     /// Generate a forecast from completed candles, with no training involved.
     pub fn forecast(&self, symbol: &str, candles: &[Candle], config: &ForecastConfig) -> Result<KronosForecast, String> {
-        if candles.len() < 8 || config.lookback < 8 || config.horizon == 0 {
+        if candles.len() < 8 || config.lookback < 8 || config.horizon == 0
+            || config.context < 8 || !config.clip.is_finite() || config.clip <= 0.0 {
             return Err("forecast needs candles, a lookback and a horizon".to_string());
         }
         let lookback = config.lookback.min(candles.len());
@@ -533,7 +554,7 @@ impl KronosModel {
         for column in 0..6 {
             means[column] = rows.iter().map(|row| row[column]).sum::<f32>() / lookback as f32;
             let variance: f32 = rows.iter().map(|row| (row[column] - means[column]).powi(2)).sum::<f32>() / lookback as f32;
-            stds[column] = variance.sqrt().max(1e-5);
+            stds[column] = variance.sqrt() + 1e-5;
         }
         for row in &mut rows {
             for column in 0..6 {
@@ -548,23 +569,21 @@ impl KronosModel {
             future_stamps.push(timestamp_stamp(time_ns));
         }
         let mut generated = Vec::with_capacity(config.horizon);
+        let mut prompt_stamps: Vec<[f32; 5]> = history.iter().map(|candle| timestamp_stamp(candle.open_time)).collect();
         for stamp in future_stamps {
-            let mut prompt_stamps: Vec<[f32; 5]> = history.iter().map(|candle| timestamp_stamp(candle.open_time)).collect();
-            prompt_stamps.push(stamp);
             let mut prompt_s1 = s1.clone();
             let mut prompt_s2 = s2.clone();
-            prompt_s1.push(0);
-            prompt_s2.push(0);
             if prompt_s1.len() > config.context {
                 let start = prompt_s1.len() - config.context;
                 prompt_s1 = prompt_s1[start..].to_vec();
                 prompt_s2 = prompt_s2[start..].to_vec();
-                prompt_stamps = prompt_stamps[start..].to_vec();
             }
-            let (next_s1, next_s2) = self.decode_step(&prompt_s1, &prompt_s2, &prompt_stamps)?;
+            let stamp_start = prompt_stamps.len().saturating_sub(config.context);
+            let (next_s1, next_s2) = self.decode_step(&prompt_s1, &prompt_s2, &prompt_stamps[stamp_start..])?;
             s1.push(next_s1);
             s2.push(next_s2);
             generated.push((next_s1, next_s2));
+            prompt_stamps.push(stamp);
         }
         let decode_start = s1.len().saturating_sub(config.horizon).saturating_sub(lookback).min(s1.len().saturating_sub(config.horizon));
         let tail1 = &s1[decode_start..];
@@ -681,6 +700,41 @@ mod tests {
         let decoded = model.decode(&[5, 10, 20], &[3, 6, 9]).unwrap();
         assert_eq!(decoded.len(), 3);
         assert!(decoded.iter().all(|row| row.len() == 6 && row.iter().all(|value| value.is_finite())));
+    }
+
+    #[test]
+    fn matches_upstream_reference_fixture() {
+        // Generated with the upstream PyTorch implementation and bundled weights.
+        let model = KronosModel::load_cached(&ModelPaths::default()).unwrap();
+        let rows: Vec<Vec<f32>> = (0..16)
+            .map(|i| vec![100.0, 101.0, 99.0, 100.5, 10.0, 1000.0 + i as f32])
+            .collect();
+        let (s1, s2) = model.encode(&rows).unwrap();
+        assert_eq!(s1, vec![332; 16]);
+        assert_eq!(s2, vec![297; 16]);
+        let decoded = model.decode(&[5, 10, 20], &[3, 6, 9]).unwrap();
+        let expected = [
+            [-0.08772169, 1.14741433, 0.27328175, 1.32746208, -0.41222042, -0.34800997],
+            [1.32789850, 1.45500255, 0.40167868, 0.58636093, 0.52811617, 0.56720442],
+            [0.30093139, 1.07761455, 0.34591585, 0.86464417, -0.24996307, -0.26473764],
+        ];
+        for (actual, reference) in decoded.iter().zip(expected) {
+            for (a, b) in actual.iter().zip(reference) {
+                assert!((a - b).abs() < 0.001, "{a} != {b}");
+            }
+        }
+        let stamps: Vec<[f32; 5]> = (0..16).map(|i| [i as f32, 0.0, 3.0, 1.0, 1.0]).collect();
+        assert_eq!(model.decode_step(&s1, &s2, &stamps).unwrap(), (512, 288));
+
+        let normalized: Vec<Vec<f32>> = (0..16).map(|i| {
+            let i = i as f32;
+            vec![(i-8.0)*0.125, (i-7.0)*0.125, (i-9.0)*0.125,
+                 (i-7.0)*0.125, (i % 4.0)*0.25-0.5, (i % 3.0)*0.125]
+        }).collect();
+        let (s1, s2) = model.encode(&normalized).unwrap();
+        assert_eq!(s1, [1019, 763, 634, 570, 748, 570, 570, 574, 612, 548, 534, 22, 512, 20, 5, 5]);
+        assert_eq!(s2, [140, 896, 928, 928, 991, 396, 268, 288, 863, 863, 288, 288, 607, 288, 288, 288]);
+        assert_eq!(model.decode_step(&s1, &s2, &stamps).unwrap(), (4, 288));
     }
 
     #[test]

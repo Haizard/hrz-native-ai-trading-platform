@@ -187,7 +187,7 @@ pub fn default_v1_slaves() -> Vec<SlaveSpec> {
         SlaveSpec::voting("heatmap_confluence", SlaveKind::Model),
         SlaveSpec::voting("scanner_setup", SlaveKind::Setup),
         SlaveSpec::context("research_lab", SlaveKind::Context),
-        SlaveSpec::context("kronos", SlaveKind::Context),
+        SlaveSpec { vote_eligible: false, ..SlaveSpec::voting("kronos", SlaveKind::Model) },
         SlaveSpec::voting("specialized_strategy", SlaveKind::Setup),
         SlaveSpec::context("strategy_intelligence", SlaveKind::Context),
         SlaveSpec::context("state_space_coupling", SlaveKind::Context),
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn context_slaves_do_not_vote() {
         for slave in default_v1_slaves() {
-            if slave.id == "research_lab" || slave.id == "kronos" {
+            if slave.id == "research_lab" {
                 assert!(!slave.vote_eligible);
                 assert_eq!(slave.kind, SlaveKind::Context);
             }

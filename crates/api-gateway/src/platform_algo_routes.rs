@@ -464,7 +464,7 @@ fn config_from_row(
         }
     }
     if row.mode != "paper" {
-        if let Some(spec) = cfg.slaves.iter_mut().find(|s| s.id == "neural_research") {
+        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos") {
             spec.vote_eligible = false;
         }
     }
@@ -1758,6 +1758,8 @@ pub async fn get_config(
 /// Request body for `PUT /platform/algo/config`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
+    /// Enable pretrained Kronos votes for paper bots.
+    pub kronos_vote_enabled: Option<bool>,
     /// Opt in to preliminary neural votes for paper bots only.
     pub neural_vote_enabled: Option<bool>,
     /// Explicit bot id.
@@ -1882,14 +1884,19 @@ pub async fn update_config(
         None => None,
     };
 
-    let slaves = if let Some(enabled) = req.neural_vote_enabled {
-        if enabled && (bot.mode != "paper" || !crate::platform_neural::configured()) {
+    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() {
+        if req.neural_vote_enabled == Some(true) && (bot.mode != "paper" || !crate::platform_neural::configured()) {
             return Err(ApiError::bad_request("NEURAL_VOTE_DISABLED", "neural voting requires a configured worker and a paper bot"));
         }
+        if req.kronos_vote_enabled == Some(true) && bot.mode != "paper" {
+            return Err(ApiError::bad_request("KRONOS_VOTE_DISABLED", "Kronos voting requires a paper bot"));
+        }
         let mut specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
-        if let Some(spec) = specs.iter_mut().find(|s| s.id == "neural_research") {
-            spec.vote_eligible = enabled;
-            if enabled { spec.enabled = true; }
+        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled)] {
+            if let (Some(spec), Some(enabled)) = (specs.iter_mut().find(|s| s.id == id), enabled) {
+                spec.vote_eligible = enabled;
+                if enabled { spec.enabled = true; }
+            }
         }
         Some(serde_json::to_value(specs).map_err(|e| ApiError::internal(format!("serialize slaves: {e}")))?)
     } else { None };

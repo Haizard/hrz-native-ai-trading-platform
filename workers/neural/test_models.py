@@ -1,10 +1,11 @@
 """Run with: python -m unittest discover -s workers/neural -p 'test_*.py'."""
 import math
+import os
 import unittest
 import torch
 from models import ARCHITECTURES, backtest, fit, predict
 
-def candles(n=320):
+def candles(n=400):
     return [{"symbol": "TEST", "open_time": i + 1,
              "open": 100 + i * 0.01 + math.sin(i / 5),
              "high": 101 + i * 0.01 + math.sin(i / 5),
@@ -13,7 +14,7 @@ def candles(n=320):
              "volume": 10 + i % 7, "buy_volume": 5, "sell_volume": 4}
             for i in range(n)]
 
-def books(n=320):
+def books(n=400):
     result = []
     for i in range(n):
         mid = 100 + i * 0.01 + math.sin(i / 5)
@@ -54,6 +55,13 @@ class NeuralModelsTest(unittest.TestCase):
         if not torch.cuda.is_available():
             with self.assertRaises(ValueError):
                 fit("mamba", candles(), horizon=1, epochs=1, device="cpu")
+
+    @unittest.skipUnless(os.environ.get("NEURAL_VALIDATE_CUDA") == "1", "CUDA validation not requested")
+    def test_cuda_mamba_training(self):
+        self.assertTrue(torch.cuda.is_available(), "CUDA device is required")
+        import mamba_ssm  # noqa: F401
+        artifact = fit("mamba", candles(), horizon=4, epochs=1, device="cuda")
+        self.assertTrue(0 <= predict(artifact, candles(), "cuda")["probability_up"] <= 1)
 
 if __name__ == "__main__":
     unittest.main()

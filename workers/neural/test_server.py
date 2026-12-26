@@ -13,6 +13,38 @@ os.environ["NEURAL_DEVICE"] = "cpu"
 import server
 
 class WorkerTest(unittest.TestCase):
+    def test_checkpoint_replay_respects_training_time(self):
+        torch.set_num_threads(1)
+        rows = candles()
+        result = server.train({"source": "replay-test", "symbol": "TEST", "timeframe": "1m",
+            "architectures": ["cnn"], "epochs": 1, "horizon": 4,
+            "as_of_ns": time.time_ns(), "candles": rows, "books": []})
+        trained = result["models"][0]["trained_at_ns"]
+        replay = server.replay({"source": "replay-test", "symbol": "TEST", "architectures": ["cnn"],
+            "mode": "checkpoints", "as_of_ns": trained + 1,
+            "decision_times": [trained - 1, trained + 1], "books": [],
+            "frames": [{"timeframe": "1m", "duration_ns": 1, "candles": rows}]})
+        self.assertFalse(replay["warnings"])
+        self.assertEqual([p["as_of_ns"] for p in replay["predictions"]], [trained + 1])
+
+    def test_walk_forward_replay_is_point_in_time(self):
+        torch.set_num_threads(1)
+        rows = candles(550)
+        req = {"source": "test", "symbol": "TEST", "architectures": ["cnn"],
+               "mode": "walk_forward", "epochs": 1, "horizon": 4,
+               "min_history": 400, "retrain_every": 100, "as_of_ns": 551,
+               "decision_times": list(range(420, 520)), "books": [],
+               "frames": [{"timeframe": "15m", "duration_ns": 1, "candles": rows}]}
+        result = server.replay(req)
+        self.assertTrue(result["predictions"])
+        self.assertFalse(result["warnings"])
+        self.assertTrue(all(m["trained_at_ns"] < p["as_of_ns"]
+                            for p in result["predictions"] for m in p["models"]))
+        first = result["predictions"][0]["models"][0]["probability_up"]
+        rows[-1]["close"] *= 2
+        second = server.replay(req)["predictions"][0]["models"][0]["probability_up"]
+        self.assertAlmostEqual(first, second, places=6)
+
     def test_training_and_point_in_time_inference(self):
         torch.set_num_threads(1)
         rows = candles()

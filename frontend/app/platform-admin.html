@@ -227,7 +227,7 @@
                 <label>Timeframe <select id="paResearchTimeframe">
                   <option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1d</option>
                 </select></label>
-                <label>Bars <input id="paResearchBars" type="number" min="80" max="5000" value="1000"></label>
+                  <label>Bars <input id="paResearchBars" type="number" min="80" max="5000" value="2500"></label>
                 <label>Neural model <select id="paNeuralModel">
                   <option value="">Baseline only</option><option value="all">All neural models</option>
                   <option>cnn</option><option>transformer</option><option>vae</option><option>lstm</option>
@@ -237,7 +237,14 @@
                 </select></label>
                 <label>Neural epochs <input id="paNeuralEpochs" type="number" min="1" max="30" value="5"></label>
                 <label>Backtest cost (bps) <input id="paNeuralCost" type="number" min="0" max="1000" value="10"></label>
+                <label>Portfolio neural replay <select id="paNeuralReplay">
+                  <option value="">Off</option><option value="walk_forward">Walk-forward</option>
+                  <option value="checkpoints">Historical checkpoints</option>
+                </select></label>
+                <label><input type="checkbox" id="paNeuralVote"> Include screened neural votes</label>
+                <label><input type="checkbox" id="paKronosVote"> Include pretrained Kronos votes</label>
                 <button type="button" class="pa-ghost" id="paSymbolBacktest">Backtest symbols</button>
+                <button type="button" class="pa-ghost" id="paPortfolioBacktest">Backtest portfolio</button>
                 <button type="button" class="pa-ghost" id="paSymbolTrain">Train symbols</button>
                 <button type="button" class="pa-ghost" id="paResearchCancel" disabled>Cancel job</button>
               </div>

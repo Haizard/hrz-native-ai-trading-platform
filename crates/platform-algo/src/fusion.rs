@@ -103,7 +103,7 @@ pub fn slave_category(slave_id: &str) -> SlaveCategory {
         SlaveCategory::Orderflow
     } else if slave_id.starts_with("scanner_") {
         SlaveCategory::Setup
-    } else if slave_id == "research_lab" || slave_id == "kronos" {
+    } else if slave_id == "research_lab" {
         SlaveCategory::Context
     } else {
         SlaveCategory::Model

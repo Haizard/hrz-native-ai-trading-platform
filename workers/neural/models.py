@@ -258,6 +258,21 @@ def predict(artifact, rows, device):
             result["cluster_distance"] = float(distances.min().item())
     return result
 
+def predict_windows(artifact, features, ends, device):
+    """Batch probabilities for windows ending at exclusive feature indices."""
+    model = artifact.get("_model")
+    if model is None:
+        model = ResearchModel(artifact["architecture"]).to(device)
+        model.load_state_dict(artifact["state"])
+    model.eval()
+    probabilities = []
+    with torch.no_grad():
+        for start in range(0, len(ends), 32):
+            batch = torch.tensor([features[e-LENGTH:e] for e in ends[start:start+32]],
+                                 dtype=torch.float32, device=device)
+            probabilities.extend(model.outputs(batch)[1]["probability_up"].cpu().tolist())
+    return probabilities
+
 def backtest(architecture, rows, horizon, epochs, cost_bps, device):
     """Chronological holdout of a freshly fitted model, with non-overlapping trades."""
     artifact = fit(architecture, rows, horizon, epochs, device)

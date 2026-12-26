@@ -1479,7 +1479,7 @@
     return { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) };
   };
   const output = el("paResearchResult");
-  const controls = [el("paSymbolBacktest"), el("paSymbolTrain")];
+  const controls = [el("paSymbolBacktest"), el("paSymbolTrain"), el("paPortfolioBacktest")];
   const cancel = el("paResearchCancel");
   function busy(value) {
     controls.forEach(b => { b.disabled = value; });
@@ -1541,12 +1541,28 @@
           body.neural_cost_bps = cost;
         }
       }
-      const job = await request(kind === "train" ? "/platform/algo/train" : "/platform/algo/backtest/by-symbol", body);
+      if (kind !== "train") {
+        const mode = el("paNeuralReplay").value;
+        const neuralVote = el("paNeuralVote").checked;
+        const kronosVote = el("paKronosVote").checked;
+        if ((mode || neuralVote || kronosVote) && kind !== "portfolio") {
+          throw new Error("Use Backtest portfolio for neural portfolio replay.");
+        }
+        if ((mode || neuralVote) && !body.neural_architectures?.length) throw new Error("Select a neural model for replay.");
+        if (neuralVote && !mode) throw new Error("Select a neural replay mode before enabling votes.");
+        if (mode) body.neural_replay_mode = mode;
+        if (neuralVote) body.neural_vote_enabled = true;
+        if (kronosVote) body.kronos_vote_enabled = true;
+      }
+      const path = kind === "train" ? "/platform/algo/train" : kind === "portfolio"
+        ? "/platform/algo/backtest/portfolio" : "/platform/algo/backtest/by-symbol";
+      const job = await request(path, body);
       active = job.id; render(job); poll(job.id);
     } catch (error) { output.textContent = error.message; busy(false); }
   }
   controls[0].addEventListener("click", () => start("backtest"));
   controls[1].addEventListener("click", () => start("train"));
+  controls[2].addEventListener("click", () => start("portfolio"));
   el("paNeuralModel").addEventListener("change", async () => {
     const status = el("paNeuralStatus");
     if (!el("paNeuralModel").value) { status.textContent = "Baseline only."; return; }

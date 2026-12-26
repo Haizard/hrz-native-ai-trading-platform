@@ -96,8 +96,55 @@ To opt in for a paper bot, send `PUT /platform/algo/config` with
 false to disable voting. The preliminary screen requires at least 50 holdout
 windows and 55% direction accuracy per model. Overlapping windows are
 correlated, and this screen does not establish a trading edge. Live bots
-cannot enable neural voting. The platform portfolio replay currently omits
-neural votes, so use the separate neural holdout and paper runs for evaluation.
+cannot enable neural voting. The platform portfolio replay can also use screened
+neural predictions when explicitly enabled.
+
+## Portfolio replay
+
+Use **Backtest portfolio** in Symbol research, or submit a background job to
+`POST /platform/algo/backtest/portfolio`. All requested symbols share the paper
+portfolio, capital, risk limits, execution assumptions and fusion timeline.
+Poll `GET /platform/algo/jobs/{id}` for the result. For example
+
+```json
+{"symbols":["BTCUSDT","ETHUSDT"],"ladder":"4h,1h,15m,5m",
+ "lookback_bars":2500,"neural_architectures":["cnn"],"neural_epochs":3,
+ "neural_replay_mode":"walk_forward","neural_vote_enabled":true,
+ "neural_min_history":1200,"neural_retrain_every":1000}
+```
+
+`walk_forward` trains temporary models on the strict historical prefix at each
+fold boundary. Predictions between retraining points use that fold's model.
+`checkpoints` instead uses only saved model versions available at the decision
+time. Both modes produce point-in-time evidence. Models must pass the same
+preliminary holdout screen to vote. With `neural_vote_enabled` omitted, outputs
+remain research evidence. Candidate `slave_ids` must include `neural_research`
+and/or `kronos` if a custom candidate is supplied. The default includes both.
+The by-symbol endpoint accepts the same replay options and evaluates each
+symbol independently. Without a replay mode, its existing neural holdout remains
+a separate model-level report. `neural_cost_bps` applies to that holdout only.
+Portfolio costs come from the candidate execution settings.
+
+Walk-forward training can be expensive. The worker serializes training and
+limits each timeframe to eight folds. Short histories may produce warmup warnings
+or no predictions. DeepLOB requires retained ten-level books. Replay requests
+have a one-hour worker timeout. Start with one symbol and architecture.
+
+## Pretrained Kronos
+
+The gateway ships the Kronos-mini and tokenizer-2k checkpoints in its container
+and runs native CPU inference through the `kronos` slave. Weights are cached in
+process. The default slave does not vote. Paper bots can explicitly enable
+`kronos_vote_enabled` in bot configuration. For historical replay, set
+`kronos_vote_enabled` on the request and configure `KRONOS_AVAILABLE_FROM_NS`
+to the verified Unix nanosecond availability time of the deployed checkpoint.
+Earlier decisions cannot use it. Verify the checkpoint's training-data cutoff
+separately before interpreting historical results. The native implementation
+uses deterministic argmax decoding. Rust tests compare tokenization, reconstruction
+and next-token choices with two upstream PyTorch fixtures. Broader numerical
+parity across complete forecasts remains unverified. Forecast strength is heuristic.
+Live bots cannot enable Kronos voting. Native inference at every decision can
+make long replays slow.
 
 The dashboard checks worker availability when a neural model is selected.
 Operators can also inspect `neural_health` in `GET /platform/algo/models`.
@@ -109,6 +156,21 @@ Run the Python tests inside the CPU worker image:
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.neural.yml run --rm neural-worker python -m unittest discover -s /app -p 'test_*.py'
 ```
+
+The GitHub Actions **Neural runtime validation** workflow runs CPU tests on
+relevant pull requests. Run it manually on `main` with `cuda` enabled to build
+and test the CUDA image on a trusted self-hosted Linux x64 runner labeled
+`gpu`. The runner needs NVIDIA Container Toolkit and a compatible driver.
+The CUDA test requires an actual device and trains and predicts with Mamba.
+For a direct host check
+
+```sh
+docker build -f Dockerfile.neural.cuda -t neural-validation-cuda .
+docker run --rm --gpus all -e NEURAL_VALIDATE_CUDA=1 --entrypoint python neural-validation-cuda -m unittest discover -s /app -p 'test_*.py' -v
+```
+
+CPU validation skips the CUDA-only test. A passing CPU run cannot establish
+CUDA compatibility. The GPU test must pass on the target GPU environment.
 
 Review job results, worker logs and container memory before increasing
 epochs or symbol counts. Gateway inference has a short timeout and

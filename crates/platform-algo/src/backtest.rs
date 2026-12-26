@@ -459,18 +459,33 @@ fn metrics_from_trades(
     }
 }
 
+/// Point-in-time neural predictions supplied by an isolated replay worker.
+#[derive(Debug, Clone, Default)]
+pub struct PortfolioNeuralReplay {
+    /// Predictions keyed by symbol and decision timestamp.
+    pub predictions: HashMap<(String, i64), serde_json::Value>,
+    /// Allow screened neural predictions to vote in this paper replay.
+    pub neural_vote: bool,
+    /// Earliest verified availability of the pretrained Kronos checkpoint.
+    pub kronos_available_from_ns: Option<i64>,
+    /// Worker warnings retained in the portfolio report.
+    pub warnings: Vec<String>,
+}
+
 fn compute_reports_for_all_slaves(
     bundles: &[SeriesBundle],
     min_completed: usize,
+    replay: Option<&PortfolioNeuralReplay>,
 ) -> HashMap<(String, i64), Vec<SlaveReport>> {
     // The no-op callback never cancels, so the error arm is unreachable here.
-    compute_reports_for_all_slaves_with_progress(bundles, min_completed, &mut |_, _| true)
+    compute_reports_for_all_slaves_with_progress(bundles, min_completed, replay, &mut |_, _| true)
         .unwrap_or_else(|_| HashMap::new())
 }
 
 fn compute_reports_for_all_slaves_with_progress(
     bundles: &[SeriesBundle],
     min_completed: usize,
+    replay: Option<&PortfolioNeuralReplay>,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<HashMap<(String, i64), Vec<SlaveReport>>, String> {
     // Cache all slave reports for every symbol/decision point. This is the expensive step.
@@ -482,6 +497,14 @@ fn compute_reports_for_all_slaves_with_progress(
             s.enabled = false;
             s.vote_eligible = false;
         }
+        if s.id == "kronos" {
+            s.enabled = replay.is_some_and(|r| r.kronos_available_from_ns.is_some());
+            s.vote_eligible = s.enabled;
+        }
+        if s.id == "neural_research" {
+            s.enabled = replay.is_some();
+            s.vote_eligible = replay.is_some_and(|r| r.neural_vote);
+        }
     }
     let mut cache = HashMap::new();
     let total_points: usize = bundles.iter().map(|b| b.decision_points.len()).sum();
@@ -492,15 +515,15 @@ fn compute_reports_for_all_slaves_with_progress(
                 return Err("search cancelled".into());
             }
             done_points += 1;
-            // Only pass candles that are not in the future relative to this decision point.
-            // (from_series rejects future-opening candles.)
+            // Raw slave inputs must also exclude forming candles whose final OHLC
+            // values are unavailable at the decision timestamp.
             let series_at: Vec<(Timeframe, Vec<Candle>)> = bundle
                 .series
                 .iter()
                 .map(|(tf, candles)| {
                     let filtered = candles
                         .iter()
-                        .filter(|c| c.open_time <= as_of_ns)
+                        .filter(|c| c.open_time.saturating_add(tf.nanos()) <= as_of_ns)
                         .cloned()
                         .collect::<Vec<_>>();
                     (*tf, filtered)
@@ -517,6 +540,10 @@ fn compute_reports_for_all_slaves_with_progress(
                 Err(_) => continue,
             };
             let ladder = observation.frames.iter().map(|f| f.timeframe.to_string()).collect::<Vec<_>>();
+            let research = replay.and_then(|r| r.predictions.get(&(bundle.symbol.clone(), as_of_ns)))
+                .map(|neural| crate::runner::ResearchInputs {
+                    neural: Some(neural.clone()), ..Default::default()
+                });
             let ctx = crate::runner::SlaveContext {
                 symbol: &bundle.symbol,
                 as_of_ns,
@@ -525,9 +552,18 @@ fn compute_reports_for_all_slaves_with_progress(
                 series: &series_at,
                 trades_by_timeframe: &[],
                 econ_events: &[],
-                research: None,
+                research: research.as_ref(),
             };
-            let reports = run_slaves(&slaves, &all_specs, &ctx);
+            let mut point_specs = all_specs.clone();
+            if let Some(available) = replay.and_then(|r| r.kronos_available_from_ns) {
+                if as_of_ns < available {
+                    if let Some(spec) = point_specs.iter_mut().find(|s| s.id == "kronos") {
+                        spec.enabled = false;
+                        spec.vote_eligible = false;
+                    }
+                }
+            }
+            let reports = run_slaves(&slaves, &point_specs, &ctx);
             cache.insert((bundle.symbol.clone(), as_of_ns), reports);
         }
     }
@@ -542,9 +578,18 @@ pub fn run_backtest(
     request: &BacktestRequest,
     series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
 ) -> Result<BacktestReport, String> {
+    run_backtest_with_neural(request, series_by_symbol, None)
+}
+
+/// Replay the complete paper portfolio with optional point-in-time neural evidence.
+pub fn run_backtest_with_neural(
+    request: &BacktestRequest,
+    series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
+    replay: Option<&PortfolioNeuralReplay>,
+) -> Result<BacktestReport, String> {
     let ladder = normalize_ladder(&request.ladder)?;
     let min_completed = request.min_completed_candles.clamp(5, 500);
-    let mut warnings = Vec::new();
+    let mut warnings = replay.map_or_else(Vec::new, |r| r.warnings.clone());
     let mut bundles = Vec::new();
     for symbol in &request.symbols {
         let sym = symbol.trim().to_uppercase();
@@ -563,7 +608,7 @@ pub fn run_backtest(
     if bundles.is_empty() {
         return Err("no usable symbol series for backtest".into());
     }
-    let report_cache = compute_reports_for_all_slaves(&bundles, min_completed);
+    let report_cache = compute_reports_for_all_slaves(&bundles, min_completed, replay);
     run_backtest_with_cache(request, &bundles, &report_cache, warnings)
 }
 
@@ -921,7 +966,7 @@ pub fn run_search_with_progress(
         return Err("search cancelled".into());
     }
     let report_cache =
-        compute_reports_for_all_slaves_with_progress(&bundles, min_completed, &mut |done, total| {
+        compute_reports_for_all_slaves_with_progress(&bundles, min_completed, None, &mut |done, total| {
             progress("preparing_reports", done, total)
         })?;
 
@@ -1018,6 +1063,28 @@ mod tests {
         assert_eq!(a.combined.net_pnl, b.combined.net_pnl);
         assert_eq!(a.bars_evaluated, b.bars_evaluated);
         assert!(a.bars_evaluated > 0);
+    }
+
+    #[test]
+    fn portfolio_replay_uses_only_timestamped_neural_evidence() {
+        let series = sample_series().remove("BTCUSDT").unwrap();
+        let bundle = build_bundle("BTCUSDT", series, &[Timeframe::M5], 30).unwrap();
+        let first = bundle.decision_points[0];
+        let mut replay = PortfolioNeuralReplay {
+            neural_vote: true,
+            kronos_available_from_ns: Some(i64::MAX),
+            ..Default::default()
+        };
+        replay.predictions.insert(("BTCUSDT".into(), first), serde_json::json!({"models":[{
+            "timeframe":"5m", "trained_at_ns":first - 1, "holdout_accuracy":0.6,
+            "holdout_windows":50, "probability_up":0.8
+        }]}));
+        let reports = compute_reports_for_all_slaves(&[bundle], 30, Some(&replay));
+        let first_reports = &reports[&("BTCUSDT".into(), first)];
+        assert!(first_reports.iter().any(|r| r.slave_id == "neural_research" && r.vote_eligible));
+        assert!(!first_reports.iter().any(|r| r.slave_id == "kronos"));
+        assert!(reports.iter().filter(|((_, t), _)| *t != first).all(|(_, rows)|
+            !rows.iter().any(|r| r.slave_id == "neural_research" && r.vote_eligible)));
     }
 
     #[test]

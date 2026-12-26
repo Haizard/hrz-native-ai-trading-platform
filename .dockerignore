@@ -14,6 +14,8 @@ target/
 .workbuddy-ai/
 
 # Local SQL / scratch
+**/__pycache__/
+**/*.py[cod]
 *.dump
 *.log
 backups/
