@@ -659,6 +659,8 @@ pub async fn set_bot_kill_switch(
 /// Partial config update for a platform bot. `None` fields stay unchanged.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlatformBotConfigUpdate {
+    /// Optional replacement slave configuration.
+    pub slaves: Option<serde_json::Value>,
     /// Symbol universe JSON (array of strings).
     pub symbol_universe: Option<serde_json::Value>,
     /// Ladder JSON (array of timeframe strings).
@@ -694,6 +696,7 @@ pub async fn update_bot_config(
              max_position_pct = COALESCE($7, max_position_pct), \
              max_open_positions = COALESCE($8, max_open_positions), \
              symbol_cooldown_sec = COALESCE($9, symbol_cooldown_sec), \
+             slaves = COALESCE($10, slaves), \
              updated_at = now() \
          WHERE id = $1 \
          RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
@@ -709,6 +712,7 @@ pub async fn update_bot_config(
     .bind(update.max_position_pct)
     .bind(update.max_open_positions)
     .bind(update.symbol_cooldown_sec)
+    .bind(&update.slaves)
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(bot_from_row).transpose()

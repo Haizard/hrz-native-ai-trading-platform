@@ -463,6 +463,11 @@ fn config_from_row(
             }
         }
     }
+    if row.mode != "paper" {
+        if let Some(spec) = cfg.slaves.iter_mut().find(|s| s.id == "neural_research") {
+            spec.vote_eligible = false;
+        }
+    }
     cfg
 }
 
@@ -652,7 +657,7 @@ pub async fn analyze(
     let trades = load_trades(&state, &symbol, &series);
     let econ_events = load_recent_econ_concepts(&state, now_ns);
     let cfg = PlatformBotConfig::paper_v1(PLATFORM_BOT_NAME, "binance", vec![symbol.clone()]);
-    let research = load_research(&state, &symbol, &ladder, now_ns).await;
+    let research = load_research(&state, &symbol, &ladder, &series, now_ns).await;
     let decision = analyze_in_worker(
         &cfg,
         &symbol,
@@ -883,7 +888,7 @@ pub async fn run_once_inner(
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
                 let trades = load_trades(&state, symbol, &series);
-                let research = load_research(&state, symbol, &ladder, now_ns).await;
+                let research = load_research(&state, symbol, &ladder, &series, now_ns).await;
                 let decision = analyze_in_worker(
                     &bot_cfg,
                     symbol,
@@ -1753,6 +1758,8 @@ pub async fn get_config(
 /// Request body for `PUT /platform/algo/config`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
+    /// Opt in to preliminary neural votes for paper bots only.
+    pub neural_vote_enabled: Option<bool>,
     /// Explicit bot id.
     pub bot_id: Option<uuid::Uuid>,
     /// Venue fallback when `bot_id` is omitted.
@@ -1875,7 +1882,19 @@ pub async fn update_config(
         None => None,
     };
 
+    let slaves = if let Some(enabled) = req.neural_vote_enabled {
+        if enabled && (bot.mode != "paper" || !crate::platform_neural::configured()) {
+            return Err(ApiError::bad_request("NEURAL_VOTE_DISABLED", "neural voting requires a configured worker and a paper bot"));
+        }
+        let mut specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
+        if let Some(spec) = specs.iter_mut().find(|s| s.id == "neural_research") {
+            spec.vote_eligible = enabled;
+            if enabled { spec.enabled = true; }
+        }
+        Some(serde_json::to_value(specs).map_err(|e| ApiError::internal(format!("serialize slaves: {e}")))?)
+    } else { None };
     let update = db::platform_algo::PlatformBotConfigUpdate {
+        slaves,
         symbol_universe,
         ladder,
         cadence_sec,
@@ -2912,6 +2931,7 @@ pub async fn update_bot(
 
     if req.symbol_universe.is_some() || req.ladder.is_some() || req.cadence_sec.is_some() {
         let update = db::platform_algo::PlatformBotConfigUpdate {
+            slaves: None,
             symbol_universe: req.symbol_universe.clone().map(|v| serde_json::json!(v)),
             ladder: req.ladder.clone().map(|v| serde_json::json!(v)),
             cadence_sec: req.cadence_sec,
@@ -3552,10 +3572,12 @@ pub mod jobs;
 /// Collect optional research inputs without delaying a decision indefinitely.
 /// Missing feeds remain unavailable to their respective slaves.
 async fn load_research(
-    state: &AppState, symbol: &str, ladder: &[Timeframe], as_of_ns: i64,
+    state: &AppState, symbol: &str, ladder: &[Timeframe], series: &[(Timeframe, Vec<Candle>)], as_of_ns: i64,
 ) -> platform_algo::runner::ResearchInputs {
-    let books = state.windows.live().book_history(symbol).into_iter()
+    let mut books: Vec<_> = state.windows.live().book_history(symbol).into_iter()
         .filter(|b| b.timestamp <= as_of_ns).collect();
+    books.sort_by_key(|b| b.timestamp);
+    books.dedup_by_key(|b| b.timestamp);
     let cross = async {
         let Some(tf) = ladder.last().copied() else { return Vec::new(); };
         let reference = if symbol.eq_ignore_ascii_case("BTCUSDT") { "ETHUSDT" } else { "BTCUSDT" };
@@ -3577,12 +3599,16 @@ async fn load_research(
             _ => Vec::new(),
         }
     };
-    let (cross, options) = tokio::join!(
+    let source = state.bots.history_source();
+    let neural_books = if state.bots.feed_history_source().as_ref() == Some(&source) { books.as_slice() } else { &[] };
+    let (cross, options, neural) = tokio::join!(
         tokio::time::timeout(std::time::Duration::from_secs(3), cross),
-        tokio::time::timeout(std::time::Duration::from_secs(3), options)
+        tokio::time::timeout(std::time::Duration::from_secs(3), options),
+        crate::platform_neural::predict(source.as_str(), symbol, series, neural_books, as_of_ns)
     );
     platform_algo::runner::ResearchInputs {
         books, cross_market: cross.unwrap_or_default(), options: options.unwrap_or_default(),
+        neural: neural.ok().filter(|v| !v.is_null()),
     }
 }
 

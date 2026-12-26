@@ -396,6 +396,38 @@ pub async fn latest_orderbook(
     latest_orderbook_from_source(pool, &MarketDataSource::legacy(), symbol).await
 }
 
+/// Load a bounded, chronological history of retained snapshots from one source.
+/// Snapshots after the cutoff are never returned.
+pub async fn orderbook_history_from_source(
+    pool: &PgPool,
+    source: &MarketDataSource,
+    symbol: &str,
+    as_of_ns: i64,
+    limit: usize,
+) -> Result<Vec<OrderBookSnapshot>, DbError> {
+    let rows = sqlx::query(
+        "SELECT ts, bids, asks FROM orderbook_snapshots \
+         WHERE source_id = $1 AND symbol = $2 AND ts <= $3 \
+         ORDER BY ts DESC LIMIT $4",
+    )
+    .bind(source.as_str())
+    .bind(symbol)
+    .bind(ns_to_dt(as_of_ns))
+    .bind(limit.min(5000) as i64)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().rev().map(|row| {
+        let bids: serde_json::Value = row.try_get("bids")?;
+        let asks: serde_json::Value = row.try_get("asks")?;
+        let decode = |v| serde_json::from_value(v).map_err(|error|
+            DbError::InvalidConfig(format!("invalid stored order-book levels: {error}")));
+        Ok(OrderBookSnapshot {
+            symbol: symbol.to_owned(), timestamp: dt_to_ns(row.try_get("ts")?),
+            bids: decode(bids)?, asks: decode(asks)?,
+        })
+    }).collect()
+}
+
 /// Load the latest retained order-book snapshot for one source and symbol.
 ///
 /// # Errors

@@ -54,10 +54,12 @@ historical trade ticks, L2 sequences or options chains. The existing venue book
 synchronizer handles sequence reconstruction upstream. A historical order-flow
 backtest requires a recorded, timestamped feed.
 
-The baseline trainer does not implement CNN, Transformer, VAE, LSTM, GRU, Mamba,
-S4, JEPA, deep clustering or DeepLOB training. Kronos remains inference-only.
-The deterministic NEURO-MARKET representation is not a trained foundation model.
-These require separate model implementations and suitable training datasets.
+The optional neural worker provides separate training and model-level holdout
+backtests for CNN, Transformer, VAE, LSTM, GRU, S4, Mamba, JEPA, deep clustering,
+anomaly scoring, OHLC encoding and DeepLOB. See
+[Neural research worker](69-NEURAL-RESEARCH-WORKER.md) for deployment and limits.
+Kronos remains inference-only. The local OHLC encoder is not a pretrained
+foundation model.
 No research result is evidence of profitable trading without out-of-sample
 validation. Models trained after a historical decision are excluded from that
 decision.

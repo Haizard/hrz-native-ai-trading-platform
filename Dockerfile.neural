@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+RUN pip install --no-cache-dir torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+WORKDIR /app
+COPY workers/neural/ /app/
+RUN mkdir -p /models && useradd --uid 10001 --create-home worker && chown worker /models
+USER worker
+EXPOSE 8091
+CMD ["python", "server.py"]

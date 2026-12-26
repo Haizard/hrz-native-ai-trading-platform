@@ -13,6 +13,8 @@ use crate::slave::SlaveReport;
 /// Optional point-in-time research inputs. Empty collections mean unavailable data.
 #[derive(Debug, Clone, Default)]
 pub struct ResearchInputs {
+    /// Optional point-in-time neural worker findings.
+    pub neural: Option<serde_json::Value>,
     /// Sequenced venue snapshots available at the decision time.
     pub books: Vec<OrderBookSnapshot>,
     /// Independently sourced synchronized market candles.

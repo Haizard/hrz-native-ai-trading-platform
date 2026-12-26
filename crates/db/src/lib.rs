@@ -161,7 +161,7 @@ pub use live::{
 pub use loading::{coverage, load_timeframe_series, warn_about_short_series, MIN_COVERAGE};
 pub use market::{
     best_bid_ask, latest_orderbook, latest_orderbook_from_source, list_symbols,
-    orderbook_snapshot_count, orderbook_snapshot_count_from_source, orderbooks_at,
+    orderbook_history_from_source, orderbook_snapshot_count, orderbook_snapshot_count_from_source, orderbooks_at,
     orderbooks_at_from_source, trade_flow_buckets, trade_flow_buckets_from_source, SymbolCoverage,
     TimeframeCoverage, TradeFlowBucket,
 };

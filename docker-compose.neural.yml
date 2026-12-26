@@ -1,0 +1,22 @@
+# Optional overlay for the CPU neural worker. Set NEURAL_WORKER_TOKEN first.
+services:
+  api-gateway:
+    environment:
+      PLATFORM_NEURAL_URL: http://neural-worker:8091
+      PLATFORM_NEURAL_TOKEN: ${NEURAL_WORKER_TOKEN:?Set NEURAL_WORKER_TOKEN}
+  neural-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.neural
+    environment:
+      NEURAL_WORKER_TOKEN: ${NEURAL_WORKER_TOKEN:?Set NEURAL_WORKER_TOKEN}
+      NEURAL_MODEL_DIR: /models
+      NEURAL_DEVICE: cpu
+      NEURAL_THREADS: "2"
+    volumes:
+      - neural_models:/models
+    cpus: 2.0
+    mem_limit: 4g
+    restart: unless-stopped
+volumes:
+  neural_models:

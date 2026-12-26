@@ -520,3 +520,82 @@ impl Slave for StrategyIntelligenceSlave {
         )
     }
 }
+
+
+/// Optional point-in-time neural research from the isolated training service.
+pub struct NeuralResearchSlave;
+fn screened_neural_probabilities(
+    models: &[serde_json::Value], as_of_ns: i64, ladder: &[String],
+) -> std::collections::BTreeMap<String, Vec<f64>> {
+    let mut by_frame = std::collections::BTreeMap::<String, Vec<f64>>::new();
+    for model in models {
+        let accuracy = model.get("holdout_accuracy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let windows = model.get("holdout_windows").and_then(|v| v.as_u64()).unwrap_or(0);
+        let trained = model.get("trained_at_ns").and_then(|v| v.as_i64());
+        let probability = model.get("probability_up").and_then(|v| v.as_f64());
+        let timeframe = model.get("timeframe").and_then(|v| v.as_str());
+        if let (Some(p), Some(tf), Some(trained)) = (probability, timeframe, trained) {
+            if trained <= as_of_ns && ladder.iter().any(|t| t == tf) && accuracy >= 0.55
+                && windows >= 50 && (0.0..=1.0).contains(&p) {
+                by_frame.entry(tf.to_string()).or_default().push(p);
+            }
+        }
+    }
+    by_frame
+}
+impl Slave for NeuralResearchSlave {
+    fn id(&self) -> &'static str { "neural_research" }
+    fn analyze(&self, ctx: &SlaveContext<'_>) -> SlaveReport {
+        let value = ctx.research.and_then(|r| r.neural.as_ref());
+        let models = value.and_then(|v| v.get("models")).and_then(|v| v.as_array());
+        let Some(models) = models else {
+            return SlaveReport::unavailable(self.id(), ctx.symbol, ctx.as_of_ns,
+                ctx.ladder.clone(), "neural worker is unavailable or not configured");
+        };
+        if models.is_empty() {
+            return SlaveReport::unavailable(self.id(), ctx.symbol, ctx.as_of_ns,
+                ctx.ladder.clone(), "no point-in-time neural artifacts match this symbol and ladder");
+        }
+        let by_frame = screened_neural_probabilities(models, ctx.as_of_ns, &ctx.ladder);
+        let direction = |p: f64| if p > 0.55 { SlaveDirection::Bullish }
+            else if p < 0.45 { SlaveDirection::Bearish } else { SlaveDirection::Neutral };
+        let mut report = context_report(self.id(), ctx, serde_json::json!({"models": models}));
+        let mut probabilities = Vec::new();
+        for timeframe in &ctx.ladder {
+            let Some(values) = by_frame.get(timeframe) else { continue; };
+            let p = values.iter().sum::<f64>() / values.len() as f64;
+            probabilities.push(p);
+            report.per_frame.push(FrameFinding {
+                timeframe: timeframe.clone(), bias: direction(p), strength: (2.0 * p - 1.0).abs(),
+                notes: vec!["Mean probability of models passing the holdout screen".into()],
+                metrics: serde_json::json!({"probability_up":p,"models":values.len()}),
+            });
+        }
+        if !probabilities.is_empty() {
+            let p = probabilities.iter().sum::<f64>() / probabilities.len() as f64;
+            report.direction = direction(p);
+            report.strength = (2.0 * p - 1.0).abs();
+            report.confidence = report.strength;
+            report.vote_eligible = matches!(report.direction, SlaveDirection::Bullish | SlaveDirection::Bearish);
+        }
+        report.limitations = vec!["Voting requires explicit slave configuration. Holdout screening is preliminary and does not establish profitability.".into()];
+        report
+    }
+}
+
+#[cfg(test)]
+mod neural_tests {
+    use super::screened_neural_probabilities;
+    #[test]
+    fn screen_rejects_future_small_and_unmatched_models() {
+        let models = vec![
+            serde_json::json!({"timeframe":"5m","trained_at_ns":10,"holdout_accuracy":0.6,"holdout_windows":50,"probability_up":0.8}),
+            serde_json::json!({"timeframe":"5m","trained_at_ns":21,"holdout_accuracy":0.6,"holdout_windows":50,"probability_up":0.8}),
+            serde_json::json!({"timeframe":"5m","trained_at_ns":10,"holdout_accuracy":0.6,"holdout_windows":49,"probability_up":0.8}),
+            serde_json::json!({"timeframe":"1h","trained_at_ns":10,"holdout_accuracy":0.6,"holdout_windows":50,"probability_up":0.8}),
+        ];
+        let result = screened_neural_probabilities(&models, 20, &["5m".into()]);
+        assert_eq!(result.get("5m").unwrap(), &vec![0.8]);
+        assert_eq!(result.len(), 1);
+    }
+}

@@ -84,6 +84,7 @@ pub mod multiscale_routes;
 pub mod orderflow_routes;
 pub mod parameter_sweep;
 pub mod platform_algo_routes;
+mod platform_neural;
 pub mod pine_cheatsheet;
 pub mod pine_codegen;
 pub mod pine_preview_runner;

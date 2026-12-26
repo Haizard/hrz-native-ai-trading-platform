@@ -1527,12 +1527,38 @@
       const selectedLadder = index >= 0 ? ladder.slice(0, index + 1) : ["1w", "3d", "1d"];
       const body = kind === "train" ? { symbols, timeframe, lookback_bars: bars } :
         { symbols, ladder: selectedLadder.join(","), lookback_bars: bars };
+      if (el("paNeuralModel").value) {
+        const model = el("paNeuralModel").value;
+        const epochs = Number(el("paNeuralEpochs").value);
+        if (!Number.isInteger(epochs) || epochs < 1 || epochs > 30) {
+          throw new Error("Neural epochs must be between 1 and 30.");
+        }
+        body.neural_architectures = model === "all" ? ["cnn", "transformer", "vae", "lstm", "gru", "s4", "s4d", "mamba", "jepa", "deep_clustering", "anomaly", "ohlc_encoder", "deeplob"] : [model];
+        body.neural_epochs = epochs;
+        if (kind === "backtest") {
+          const cost = Number(el("paNeuralCost").value);
+          if (!Number.isFinite(cost) || cost < 0 || cost > 1000) throw new Error("Cost must be between 0 and 1000 bps.");
+          body.neural_cost_bps = cost;
+        }
+      }
       const job = await request(kind === "train" ? "/platform/algo/train" : "/platform/algo/backtest/by-symbol", body);
       active = job.id; render(job); poll(job.id);
     } catch (error) { output.textContent = error.message; busy(false); }
   }
   controls[0].addEventListener("click", () => start("backtest"));
   controls[1].addEventListener("click", () => start("train"));
+  el("paNeuralModel").addEventListener("change", async () => {
+    const status = el("paNeuralStatus");
+    if (!el("paNeuralModel").value) { status.textContent = "Baseline only."; return; }
+    status.textContent = "Checking neural worker…";
+    try {
+      const data = await request("/platform/algo/models");
+      const health = data.neural_health || {};
+      status.textContent = health.status === "ok"
+        ? "Neural worker online · " + health.details.device + (health.details.training_busy ? " · training" : " · idle")
+        : "Neural worker: " + (health.status || "unavailable");
+    } catch (error) { status.textContent = "Worker status unavailable: " + error.message; }
+  });
   cancel.addEventListener("click", async () => {
     if (!active) return;
     try { await request("/platform/algo/jobs/" + encodeURIComponent(active) + "/cancel", {}); }

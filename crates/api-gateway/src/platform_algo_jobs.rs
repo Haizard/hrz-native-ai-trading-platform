@@ -15,6 +15,10 @@ pub struct BacktestBySymbol {
     pub ladder: Option<String>,
     pub lookback_bars: Option<usize>,
     pub candidate: Option<StrategyCandidate>,
+    pub neural_architectures: Option<Vec<String>>,
+    pub neural_epochs: Option<usize>,
+    /// Total entry and exit cost in basis points for the neural holdout simulation.
+    pub neural_cost_bps: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -23,6 +27,10 @@ pub struct TrainBySymbol {
     pub timeframe: Option<String>,
     pub lookback_bars: Option<usize>,
     pub config: Option<TrainingConfig>,
+    /// Optional architectures for the isolated neural worker.
+    pub neural_architectures: Option<Vec<String>>,
+    /// Neural worker epochs, independently bounded from the baseline trainer.
+    pub neural_epochs: Option<usize>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -158,6 +166,37 @@ fn record(job: &Handle, result: serde_json::Value) {
     j.results.push(result);
     j.done += 1;
 }
+
+fn validate_neural(architectures: &[String], epochs: usize) -> Result<(), ApiError> {
+    if !architectures.is_empty() && (!crate::platform_neural::valid_architectures(architectures)
+        || !(1..=30).contains(&epochs)) {
+        return Err(ApiError::bad_request("INVALID_NEURAL_CONFIG", "invalid neural architectures or epochs"));
+    }
+    if !architectures.is_empty() && !crate::platform_neural::configured() {
+        return Err(ApiError::bad_request("NEURAL_WORKER_UNAVAILABLE", "configure the neural worker first"));
+    }
+    Ok(())
+}
+
+async fn load_books(state: &AppState, symbol: &str, as_of: i64) -> Vec<analytics_core::types::OrderBookSnapshot> {
+    let source = state.bots.history_source();
+    let mut books = if let Some(db) = state.db.as_ref() {
+        match db::orderbook_history_from_source(db.pool(), &source, symbol, as_of, 5000).await {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(%error, %symbol, "unable to load retained order books");
+                Vec::new()
+            }
+        }
+    } else { Vec::new() };
+    if books.is_empty() && state.bots.feed_history_source().as_ref() == Some(&source) {
+        books = state.windows.live().book_history(symbol).into_iter()
+            .filter(|b| b.timestamp <= as_of && b.symbol.eq_ignore_ascii_case(symbol)).collect();
+    }
+    books.sort_by_key(|b| b.timestamp);
+    books.dedup_by_key(|b| b.timestamp);
+    books
+}
 /// Start a background backtest for each symbol independently.
 pub async fn backtest(
     State(state): State<AppState>,
@@ -167,6 +206,13 @@ pub async fn backtest(
     let syms = symbols(req.symbols)?;
     let ladder = super::parse_ladder(req.ladder.as_deref().unwrap_or("4h,1h,15m,5m"))?;
     let bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
+    let architectures = req.neural_architectures.clone().unwrap_or_default();
+    let epochs = req.neural_epochs.unwrap_or(5);
+    let cost_bps = req.neural_cost_bps.unwrap_or(10.0);
+    validate_neural(&architectures, epochs)?;
+    if !cost_bps.is_finite() || !(0.0..=1000.0).contains(&cost_bps) {
+        return Err(ApiError::bad_request("INVALID_NEURAL_CONFIG", "invalid round-trip cost"));
+    }
     let job = create("backtest", syms.len())?;
     let task = job.clone();
     let reply = response(&job);
@@ -183,6 +229,19 @@ pub async fn backtest(
             let result = match load(&state, &symbol, &ladder, bars).await {
                 Err(e) => Err(e),
                 Ok(series) => {
+                    let neural = if architectures.is_empty() { serde_json::Value::Null } else {
+                        let as_of = now();
+                        let source = state.bots.history_source();
+                        let books = if architectures.iter().any(|a| a == "deeplob") {
+                            load_books(&state, &symbol, as_of).await
+                        } else { Vec::new() };
+                        let (tf, candles) = series.iter().min_by_key(|(tf, _)| tf.nanos()).expect("validated ladder");
+                        match crate::platform_neural::backtest(source.as_str(), &symbol, *tf, candles,
+                            &books, &architectures, epochs, 4, cost_bps, as_of).await {
+                            Ok(v) => v,
+                            Err(error) => serde_json::json!({"error":error}),
+                        }
+                    };
                     let mut request = BacktestRequest::default();
                     request.symbols = vec![symbol.clone()];
                     request.ladder = ladder.iter().map(ToString::to_string).collect();
@@ -196,6 +255,11 @@ pub async fn backtest(
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r)
+                    .and_then(|report| {
+                        let mut value = serde_json::to_value(report).map_err(|e| e.to_string())?;
+                        if !neural.is_null() { value["neural_holdout"] = neural; }
+                        Ok(value)
+                    })
                 }
             };
             match result {
@@ -225,6 +289,9 @@ pub async fn train(
     let db = super::require_db(&state)?;
     let bars = req.lookback_bars.unwrap_or(1000).clamp(80, 20000);
     let config = req.config.unwrap_or_default();
+    let architectures = req.neural_architectures.unwrap_or_default();
+    let neural_epochs = req.neural_epochs.unwrap_or(5);
+    validate_neural(&architectures, neural_epochs)?;
     if !config.learning_rate.is_finite()
         || !config.l2.is_finite()
         || !config.train_fraction.is_finite()
@@ -254,6 +321,18 @@ pub async fn train(
             let result: Result<serde_json::Value,String> = async {
                 let series = load(&state,&symbol,&[tf],bars).await?;
                 let candles = series.into_iter().next().map(|s| s.1).unwrap_or_default();
+                let neural = if architectures.is_empty() { serde_json::Value::Null } else {
+                    let as_of = now();
+                    let source = state.bots.history_source();
+                    let books = if architectures.iter().any(|a| a == "deeplob") {
+                        load_books(&state, &symbol, as_of).await
+                    } else { Vec::new() };
+                    match crate::platform_neural::train(source.as_str(), &symbol, tf, &candles, &books, &architectures,
+                        neural_epochs, config.horizon, as_of).await {
+                        Ok(v) => v,
+                        Err(error) => serde_json::json!({"error":error}),
+                    }
+                };
                 let sym = symbol.clone();
                 let conf = config.clone();
                 let model = tokio::task::spawn_blocking(move || training::train_symbol_model(&sym,&tf.to_string(),&candles,&conf,now()))
@@ -264,7 +343,7 @@ pub async fn train(
                 training::store_model(model.clone());
                 Ok(serde_json::json!({"symbol":symbol,"status":"ok","timeframe":model.timeframe,
                     "samples":model.samples,"holdout_samples":model.holdout_samples,"holdout_accuracy":model.holdout_accuracy,
-                    "trained_at_ns":model.trained_at_ns,"hierarchical_hmm":model.hierarchical_hmm.is_some(),"warnings":model.warnings}))
+                    "trained_at_ns":model.trained_at_ns,"hierarchical_hmm":model.hierarchical_hmm.is_some(),"warnings":model.warnings,"neural":neural}))
             }.await;
             match result {
                 Ok(v) => record(&task, v),
@@ -318,7 +397,9 @@ pub async fn models(
         "symbol":m.symbol,"timeframe":m.timeframe,"samples":m.samples,"holdout_accuracy":m.holdout_accuracy,
         "trained_at_ns":m.trained_at_ns,"version":m.version,"warnings":m.warnings
     })).collect();
-    Json(serde_json::json!({"models":models}))
+    let neural_health = crate::platform_neural::health().await;
+    Json(serde_json::json!({"models":models,"neural_health":neural_health,"neural_configured":crate::platform_neural::configured(),
+        "neural_architectures":crate::platform_neural::ARCHITECTURES}))
 }
 /// Restore persisted models before scheduled analysis starts.
 pub async fn restore(db: &db::Database) {

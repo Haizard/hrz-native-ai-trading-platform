@@ -1,0 +1,14 @@
+# Additional overlay for a CUDA-capable host with NVIDIA Container Toolkit.
+services:
+  neural-worker:
+    build:
+      dockerfile: Dockerfile.neural.cuda
+    environment:
+      NEURAL_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

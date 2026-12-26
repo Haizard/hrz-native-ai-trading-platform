@@ -35,6 +35,7 @@ pub fn default_slaves() -> Vec<Box<dyn Slave>> {
     slaves.push(Box::new(models::AgentSimulationSlave));
     slaves.push(Box::new(models::OptionsPositioningSlave));
     slaves.push(Box::new(models::TrainedModelSlave));
+    slaves.push(Box::new(models::NeuralResearchSlave));
     slaves
 }
 

@@ -199,6 +199,7 @@ pub fn default_v1_slaves() -> Vec<SlaveSpec> {
         SlaveSpec::context("agent_simulation", SlaveKind::Context),
         SlaveSpec::context("microstructure_execution", SlaveKind::Context),
         SlaveSpec::context("trained_model", SlaveKind::Context),
+        SlaveSpec { vote_eligible: false, ..SlaveSpec::voting("neural_research", SlaveKind::Model) },
         // Concepts (all families; SMC and candles split into sub-families)
         SlaveSpec::voting("concept_smc_structure", SlaveKind::Concept),
         SlaveSpec::voting("concept_smc_zones", SlaveKind::Concept),
