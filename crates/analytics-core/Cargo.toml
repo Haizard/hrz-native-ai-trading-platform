@@ -7,7 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-chrono = { workspace = true }
+# `clock` is unnecessary for timestamp math and pulls wasm-bindgen JS imports
+# into the sandbox guest. Wasmtime rejects those browser-only imports at startup.
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

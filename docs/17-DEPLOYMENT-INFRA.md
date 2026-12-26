@@ -52,6 +52,16 @@ Two failure modes were measured through the Hostless API/MCP:
   the build and a restarting web process; cancel stale `DEPLOYMENT_STARTED`
   deployments before starting a new one.
 
+## Wasmtime guest preflight
+
+The release gateway embeds the `sandbox-guest` WASM module. Before installing a
+new gateway binary, run
+`cargo test --release -p sandbox --lib allowlist::tests::the_shipped_interpreter_is_allowed`.
+This loads the exact embedded module and checks its imports against the sandbox
+allowlist. A native release build can compile successfully while the guest still
+fails this runtime check. Keep browser-only WASM bindings out of the guest's
+feature graph.
+
 ## CI/CD (set up in Phase 0, per `02-ROADMAP.md`)
 - On every PR: `fmt`, `clippy`, `test`, the wasm test target, the sandbox guest's
   dependency graph, and the **chart engine** — `xtask build-frontend` builds the wasm
