@@ -44,7 +44,7 @@
       "volume.poor_extreme", "volume.poc",
     ],
     lifecycle_box: [
-      "pa.alchemist_msnr", "pa.apa",
+      "pa.alchemist_msnr", "pa.apa", "pa.flipping_markets",
       "pa.range_contraction", "pa.level_rejection", "pa.compression_breakout",
       "sd.zone_tested", "sd.zone_compression", "sd.proximal_distal",
       "session.opening_gap",
@@ -243,6 +243,28 @@
       line(s.retest_ns, s.entry, up ? "APA BUY" : "APA SELL", color, end);
       mark(s.retest_ns, s.entry, up ? "BUY · retest" : "SELL · retest", color, up);
       if (s.fta) box(s.fta.origin_ns, end, s.fta.low, s.fta.high, "First trouble area", gold);
+    }
+    return out;
+  }
+
+  /// Draw Flipping Markets zones and completed-candle entry brackets.
+  function flippingMarkets(analysis, now, chartTf) {
+    if (!analysis) return [];
+    const out=[], bull=0xff26a69a, bear=0xffef5350, gold=0xffffb74d;
+    for (const f of analysis.frames || []) {
+      for (const z of (f.zones || []).slice(-12)) {
+        const up=z.direction==="bullish", color=up?bull:bear;
+        out.push({type:"lifecycle_box",from_ns:z.origin_ns,to_ns:z.mitigated_ns||now,low:z.low,high:z.high,
+          label:`FM ${f.timeframe} ${up?"demand":"supply"}${z.inefficiency?" · IFC":""}${z.mitigated_ns?" · mitigated":" · fresh"}`,color,state:z.mitigated_ns?"confirmed":"forming"});
+      }
+      if(f.timeframe===chartTf) for(const s of (f.setups||[]).slice(-6)) {
+        const up=s.direction==="bullish",color=up?bull:bear,end=s.at_ns+6*900e9;
+        out.push({type:"lifecycle_box",from_ns:s.zone_origin_ns,to_ns:end,low:s.zone_low,high:s.zone_high,label:`FM ${s.module} zone`,color,state:"confirmed"});
+        out.push({type:"lifecycle_box",from_ns:s.at_ns,to_ns:end,low:Math.min(s.entry,s.stop),high:Math.max(s.entry,s.stop),label:"SL",color:bear,state:"confirmed"});
+        out.push({type:"lifecycle_box",from_ns:s.at_ns,to_ns:end,low:Math.min(s.entry,s.target),high:Math.max(s.entry,s.target),label:"TP",color:gold,state:"confirmed"});
+        out.push({type:"level_run",from_ns:s.at_ns,until_ns:end,price:s.entry,label:up?"FM BUY":"FM SELL",color});
+        out.push({type:"candle_mark",at_ns:s.at_ns,price:s.entry,label:up?"BUY · FM retest":"SELL · FM retest",color,below:up});
+      }
     }
     return out;
   }
@@ -706,5 +728,5 @@
     }
   }
 
-  return { rgba, from, alchemist, apa, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
+  return { rgba, from, alchemist, apa, flippingMarkets, paint, shapeOf, claimsNoPrice, SHAPE_MEMBERS };
 });

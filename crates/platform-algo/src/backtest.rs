@@ -361,7 +361,7 @@ fn slave_specs_for(ids: &[String]) -> Vec<SlaveSpec> {
             s.enabled = enabled;
             if !enabled {
                 s.vote_eligible = false;
-            } else if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology") {
+            } else if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology" | "flipping_markets") {
                 s.vote_eligible = true;
             }
             s
@@ -502,7 +502,8 @@ fn compute_reports_for_all_slaves_with_progress(
     let mut all_specs: Vec<SlaveSpec> = crate::config::default_v1_slaves();
     for s in &mut all_specs {
         if s.id == "apa_trading_physiology" && !include_apa { s.enabled = false; s.vote_eligible = false; }
-        if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology") {
+        if s.id == "flipping_markets" && !include_apa { s.enabled = false; s.vote_eligible = false; }
+        if matches!(s.id.as_str(), "alchemist_msnr" | "apa_trading_physiology" | "flipping_markets") {
             // Paper replay evaluates the setup before a bot opts into its vote.
             s.vote_eligible = s.enabled;
         }
@@ -621,7 +622,7 @@ pub fn run_backtest_with_neural(
     if bundles.is_empty() {
         return Err("no usable symbol series for backtest".into());
     }
-    let include_apa = request.candidate.slave_ids.iter().any(|id| id == "apa_trading_physiology");
+    let include_apa = request.candidate.slave_ids.iter().any(|id| id == "apa_trading_physiology" || id == "flipping_markets");
     let report_cache = compute_reports_for_all_slaves_with_progress(&bundles, min_completed, replay,
         include_apa, &mut |_, _| true)?;
     run_backtest_with_cache(request, &bundles, &report_cache, warnings)
@@ -831,7 +832,7 @@ fn run_backtest_with_cache(
 pub fn generate_candidates(base: &SearchRequest) -> Vec<StrategyCandidate> {
     let universe: Vec<String> = base.slave_universe.clone().unwrap_or_else(|| {
         crate::config::default_v1_slaves().into_iter()
-            .filter(|s| s.enabled && (s.vote_eligible || s.id == "apa_trading_physiology"))
+            .filter(|s| s.enabled && (s.vote_eligible || s.id == "apa_trading_physiology" || s.id == "flipping_markets"))
             .map(|s| s.id).collect()
     });
     let mut out: Vec<StrategyCandidate> = Vec::new();
@@ -984,7 +985,7 @@ pub fn run_search_with_progress(
     }
     let report_cache =
         compute_reports_for_all_slaves_with_progress(&bundles, min_completed, None,
-            candidates.iter().any(|c| c.slave_ids.iter().any(|id| id == "apa_trading_physiology")), &mut |done, total| {
+            candidates.iter().any(|c| c.slave_ids.iter().any(|id| id == "apa_trading_physiology" || id == "flipping_markets")), &mut |done, total| {
             progress("preparing_reports", done, total)
         })?;
 

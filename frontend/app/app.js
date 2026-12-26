@@ -4082,6 +4082,9 @@ function createChartPane(root, hooks = {}) {
         ...(priceFrameConcepts().has("pa.alchemist_msnr") && alchemistStudy
           && alchemistStudy.symbol === el("symbol").value && alchemistStudy.timeframe === el("timeframe").value
           ? ConceptShapes.alchemist(alchemistStudy.analysis, alchemistStudy.as_of_ns, el("timeframe").value) : []),
+        ...(priceFrameConcepts().has("pa.flipping_markets") && flippingMarketsStudy
+          && flippingMarketsStudy.symbol === el("symbol").value && flippingMarketsStudy.timeframe === el("timeframe").value
+          ? ConceptShapes.flippingMarkets(flippingMarketsStudy.analysis, flippingMarketsStudy.as_of_ns, el("timeframe").value) : []),
       ],
       // The broker-aware convexity pane shares the existing supply/demand zone
       // rendering path; only its bounded price bands are sent to the scene.
@@ -6597,6 +6600,7 @@ function createChartPane(root, hooks = {}) {
   let conceptEvents = [];        // the enabled concepts' events
   let alchemistStudy = null;
   let apaStudy = null;
+  let flippingMarketsStudy = null;
   let conceptEventRequestId = 0;
   // The whole scan, enabled or not. The route answers for the instrument, and the
   // panel's preview needs the concepts the trader has *not* switched on -- so the
@@ -6756,7 +6760,7 @@ function createChartPane(root, hooks = {}) {
     const symbol = el("symbol") && el("symbol").value;
     const timeframe = el("timeframe") && el("timeframe").value;
     const wanted = requestedConceptIds();
-    if (!symbol || !timeframe || wanted.size === 0) { conceptEvents = []; alchemistStudy = null; apaStudy = null; return; }
+    if (!symbol || !timeframe || wanted.size === 0) { conceptEvents = []; alchemistStudy = null; apaStudy = null; flippingMarketsStudy = null; return; }
     const apaFlight = wanted.has("pa.apa")
       ? api(`/apa/scan?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`).catch(() => null)
       : Promise.resolve(null);
@@ -6814,16 +6818,17 @@ function createChartPane(root, hooks = {}) {
         counts.set(key, count + 1);
         return true;
       }).reverse();
-      const [study, apa] = await Promise.all([alchemistFlight, apaFlight]);
+      const [study, apa, flipping] = await Promise.all([alchemistFlight, apaFlight, flippingFlight]);
       if (requestId === conceptEventRequestId
           && symbol === (el("symbol") && el("symbol").value)
           && timeframe === (el("timeframe") && el("timeframe").value)) {
         conceptEvents = nextEvents;
         alchemistStudy = study ? { ...study, symbol, timeframe } : null;
         apaStudy = apa ? { ...apa, symbol, timeframe } : null;
+        flippingMarketsStudy = flipping ? { ...flipping, symbol, timeframe } : null;
       }
     } catch {
-      if (requestId === conceptEventRequestId) { conceptEvents = []; alchemistStudy = null; apaStudy = null; }
+      if (requestId === conceptEventRequestId) { conceptEvents = []; alchemistStudy = null; apaStudy = null; flippingMarketsStudy = null; }
     }
   }
 

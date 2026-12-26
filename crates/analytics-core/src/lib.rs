@@ -62,6 +62,7 @@ pub mod disciplines;
 pub mod error;
 pub mod events;
 pub mod fibonacci;
+pub mod flipping_markets;
 pub mod footprint;
 pub mod forecast;
 pub mod harmonics;

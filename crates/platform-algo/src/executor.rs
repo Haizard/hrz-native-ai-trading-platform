@@ -498,7 +498,7 @@ fn setup_bracket(
     };
     for report in &decision.slave_reports {
         // A chart/research-only Alchemist report must not alter execution brackets.
-        if matches!(report.slave_id.as_str(), "alchemist_msnr" | "apa_trading_physiology") && !report.vote_eligible {
+        if matches!(report.slave_id.as_str(), "alchemist_msnr" | "apa_trading_physiology" | "flipping_markets") && !report.vote_eligible {
             continue;
         }
         if let Some((stop, target)) = setup_from_report(report, wanted, fill_price) {

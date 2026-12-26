@@ -224,6 +224,32 @@ pub async fn apa_scan(
     Ok(Json(APAResponse { analysis, as_of_ns: now, unavailable }))
 }
 
+/// Query for the Flipping Markets multi-timeframe chart study.
+#[derive(Debug, Deserialize)]
+pub struct FlippingMarketsQuery { pub symbol: String, pub timeframe: Option<String> }
+
+/// Analysis and unavailable requested/source timeframes.
+#[derive(Debug, Serialize)]
+pub struct FlippingMarketsResponse { pub analysis: analytics_core::flipping_markets::Analysis, pub as_of_ns: i64, pub unavailable: Vec<String> }
+
+/// Scan H4, M15, M5 and M1 closed candles for the book's multi-timeframe plan.
+pub async fn flipping_markets_scan(State(state): State<AppState>, Query(query): Query<FlippingMarketsQuery>) -> Result<Json<FlippingMarketsResponse>, ApiError> {
+    use analytics_core::types::Timeframe;
+    let symbol = query.symbol.trim().to_uppercase();
+    if symbol.is_empty() { return Err(ApiError::bad_request("SYMBOL_REQUIRED", "symbol is required")); }
+    let mut tfs = vec![Timeframe::H4, Timeframe::M15, Timeframe::M5, Timeframe::M1];
+    if let Some(raw) = query.timeframe { let tf: Timeframe = raw.parse().map_err(|_| ApiError::bad_request("TIMEFRAME_UNKNOWN", raw))?; if !tfs.contains(&tf) { tfs.push(tf); } }
+    let now = crate::now_ns(); let mut series = Vec::new(); let mut unavailable = Vec::new();
+    for batch in tfs.chunks(4) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for &tf in batch { let windows=state.windows.clone(); let symbol=symbol.clone(); tasks.spawn(async move { let result=windows.candles_capped(&symbol,tf,now.saturating_sub(500*tf.nanos()),now,500).await; (tf,result.map(|w|w.candles).ok()) }); }
+        while let Some(result)=tasks.join_next().await { if let Ok((tf,Some(candles)))=result { if candles.is_empty(){unavailable.push(tf.to_string())}else{series.push((tf,candles));} } else if let Ok((tf,None))=result { unavailable.push(tf.to_string()); } }
+    }
+    if series.is_empty(){return Err(ApiError::unavailable(format!("no Flipping Markets candle data for {symbol}")));}
+    let analysis=tokio::task::spawn_blocking(move||analytics_core::flipping_markets::analyze(&series,now)).await.map_err(|e|ApiError::unavailable(format!("Flipping Markets analysis failed: {e}")))?;
+    Ok(Json(FlippingMarketsResponse{analysis,as_of_ns:now,unavailable}))
+}
+
 /// `GET /concept-events`: the live stream in the contract shape.
 pub async fn concept_events(
     State(state): State<AppState>,

@@ -6,6 +6,7 @@ pub mod alchemist;
 /// APA Trading Physiology setup adapter.
 pub mod apa;
 pub mod disciplines;
+pub mod flipping_markets;
 pub mod heatmap;
 pub mod kronos;
 pub mod markov;
@@ -32,6 +33,7 @@ pub fn default_slaves() -> Vec<Box<dyn Slave>> {
     slaves.push(Box::new(models::SpecializedStrategySlave));
     slaves.push(Box::new(alchemist::AlchemistSlave));
     slaves.push(Box::new(apa::ApaSlave));
+    slaves.push(Box::new(flipping_markets::FlippingMarketsSlave));
     slaves.push(Box::new(models::StateSpaceCouplingSlave));
     slaves.push(Box::new(models::ResearchComplexitySlave));
     slaves.push(Box::new(models::ResearchAdvancedSlave));

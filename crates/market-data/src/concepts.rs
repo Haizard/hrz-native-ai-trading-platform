@@ -317,6 +317,18 @@ const CONVEXITY_PARAMS: &[ConceptParam] = &[ConceptParam {
 pub fn concept_registry() -> &'static [ConceptSpec] {
     &[
         ConceptSpec {
+            id: "pa.flipping_markets",
+            version: "1.0.0",
+            library: Library::PriceAction,
+            name: "Flipping Markets 2.0",
+            description: "Multi-timeframe supply/demand zones, inefficiency, structure breaks and retest setups from the Flipping Markets Trading Plan.",
+            parameters: &[],
+            required_channels: DataChannels::CANDLES,
+            pane: false,
+            overlay: false,
+            event_kinds: &[],
+        },
+        ConceptSpec {
             id: "pa.apa",
             version: "1.0.0",
             library: Library::PriceAction,

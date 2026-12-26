@@ -479,7 +479,7 @@ fn config_from_row(
         }
     }
     if row.mode != "paper" {
-        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos" || s.id == "alchemist_msnr" || s.id == "apa_trading_physiology") {
+        for spec in cfg.slaves.iter_mut().filter(|s| s.id == "neural_research" || s.id == "kronos" || s.id == "alchemist_msnr" || s.id == "apa_trading_physiology" || s.id == "flipping_markets") {
             spec.vote_eligible = false;
         }
     }
@@ -1780,6 +1780,8 @@ pub struct UpdateConfigRequest {
     pub alchemist_vote_enabled: Option<bool>,
     /// Opt in to APA setup votes for paper bots.
     pub apa_vote_enabled: Option<bool>,
+    /// Opt in to Flipping Markets setup votes for paper bots.
+    pub flipping_markets_vote_enabled: Option<bool>,
     /// Enable pretrained Kronos votes for paper bots.
     pub kronos_vote_enabled: Option<bool>,
     /// Opt in to preliminary neural votes for paper bots only.
@@ -1906,12 +1908,15 @@ pub async fn update_config(
         None => None,
     };
 
-    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() || req.alchemist_vote_enabled.is_some() || req.apa_vote_enabled.is_some() {
+    let slaves = if req.neural_vote_enabled.is_some() || req.kronos_vote_enabled.is_some() || req.alchemist_vote_enabled.is_some() || req.apa_vote_enabled.is_some() || req.flipping_markets_vote_enabled.is_some() {
         if req.apa_vote_enabled == Some(true) && bot.mode != "paper" {
             return Err(ApiError::bad_request("APA_VOTE_DISABLED", "APA voting requires a paper bot"));
         }
         if req.alchemist_vote_enabled == Some(true) && bot.mode != "paper" {
             return Err(ApiError::bad_request("ALCHEMIST_VOTE_DISABLED", "Alchemist voting requires a paper bot"));
+        }
+        if req.flipping_markets_vote_enabled == Some(true) && bot.mode != "paper" {
+            return Err(ApiError::bad_request("FLIPPING_MARKETS_VOTE_DISABLED", "Flipping Markets voting requires a paper bot"));
         }
         if req.neural_vote_enabled == Some(true) && (bot.mode != "paper" || !crate::platform_neural::configured()) {
             return Err(ApiError::bad_request("NEURAL_VOTE_DISABLED", "neural voting requires a configured worker and a paper bot"));
@@ -1920,7 +1925,7 @@ pub async fn update_config(
             return Err(ApiError::bad_request("KRONOS_VOTE_DISABLED", "Kronos voting requires a paper bot"));
         }
         let mut specs = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
-        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled), ("alchemist_msnr", req.alchemist_vote_enabled), ("apa_trading_physiology", req.apa_vote_enabled)] {
+        for (id, enabled) in [("neural_research", req.neural_vote_enabled), ("kronos", req.kronos_vote_enabled), ("alchemist_msnr", req.alchemist_vote_enabled), ("apa_trading_physiology", req.apa_vote_enabled), ("flipping_markets", req.flipping_markets_vote_enabled)] {
             if let (Some(spec), Some(enabled)) = (specs.iter_mut().find(|s| s.id == id), enabled) {
                 spec.vote_eligible = enabled;
                 if enabled { spec.enabled = true; }
