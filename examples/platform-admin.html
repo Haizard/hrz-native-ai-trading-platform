@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Platform Bot Performance - HRZ Admin (preview)</title>
+  <link rel="stylesheet" href="/assets/styles/tokens.css" />
+  <link rel="stylesheet" href="/assets/styles/luxalgo-theme.css" />
+  <link rel="stylesheet" href="/assets/admin/performance.css" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+</head>
+<body class="pa">
+  <header class="pa-top">
+    <a class="pa-brand" href="/">HRZ</a>
+    <span class="pa-slash">/</span>
+    <span class="pa-crumb">Platform Bot</span>
+    <span class="pa-adminTag">Admin</span>
+    <span class="pa-grow"></span>
+    <span class="pa-badge on" id="paBadge">Active · Paper · Scheduler on</span>
+    <button type="button" class="pa-ghost" id="paRefresh">Refresh</button>
+    <a class="pa-link" href="/">Open terminal</a>
+  </header>
+
+  <main class="pa-main">
+    <section class="pa-hero">
+      <div>
+        <p class="pa-kicker">Operator performance</p>
+        <h1>Platform bot performance</h1>
+        <p class="pa-sub">
+          Platform-owned paper-first algo bot. All metrics below come from the isolated
+          <code>platform_algo_*</code> ledger and are visible only to platform administrators.
+          <span id="paUpdated"> Last updated 2026-12-26 08:57 UTC.</span>
+        </p>
+      </div>
+      <div class="pa-heroTools">
+        <label class="pa-selectLabel" for="paBot">Bot
+          <select id="paBot">
+            <option>platform-master · binance · paper · active</option>
+          </select>
+        </label>
+        <span class="pa-auto" id="paAuto">Auto-refresh 30s</span>
+      </div>
+    </section>
+
+    <section class="pa-metaStrip" id="paMeta">
+      <span class="pa-chip good"><span>Status</span>active</span>
+      <span class="pa-chip"><span>Mode</span>paper</span>
+      <span class="pa-chip"><span>Venue</span>binance</span>
+      <span class="pa-chip good"><span>Scheduler</span>on</span>
+      <span class="pa-chip"><span>Run</span>idle</span>
+      <span class="pa-chip"><span>Cadence</span>60s</span>
+      <span class="pa-chip"><span>Universe</span>BTCUSDT</span>
+      <span class="pa-chip"><span>Capital</span>$50,000.00</span>
+      <span class="pa-chip good"><span>Latest run</span>ok · 2026-12-26 08:55 UTC</span>
+    </section>
+
+    <div id="paDashboard">
+      <section class="pa-kpis" id="paKpis">
+        <div class="pa-kpi">
+          <div class="pa-kpi__label">Equity</div>
+          <div class="pa-kpi__value up">$50,312.40</div>
+          <div class="pa-kpi__sub">Capital $50,000.00 · Fees $84.20</div>
+        </div>
+        <div class="pa-kpi">
+          <div class="pa-kpi__label">Realized PnL</div>
+          <div class="pa-kpi__value up">+$312.40</div>
+          <div class="pa-kpi__sub">Today +$312.40 · 7d +$312.40 · 30d +$312.40</div>
+        </div>
+        <div class="pa-kpi">
+          <div class="pa-kpi__label">Return</div>
+          <div class="pa-kpi__value up">+0.62%</div>
+          <div class="pa-kpi__sub">Realized PnL on capital since inception</div>
+        </div>
+        <div class="pa-kpi">
+          <div class="pa-kpi__label">Win rate</div>
+          <div class="pa-kpi__value">64.3%</div>
+          <div class="pa-kpi__sub">9W / 5L of 14 closed</div>
+        </div>
+      </section>
+
+      <div class="pa-two">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Equity curve</h2>
+              <div class="pa-sub">Capital plus cumulative realized PnL on closed positions</div>
+            </div>
+          </div>
+          <div class="pa-chart" id="paEquity"></div>
+        </section>
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Daily PnL</h2>
+              <div class="pa-sub">Realized PnL by UTC day</div>
+            </div>
+          </div>
+          <div id="paDaily"></div>
+        </section>
+      </div>
+
+      <div class="pa-stack">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Open positions</h2>
+              <div class="pa-sub">Current platform paper exposure</div>
+            </div>
+          </div>
+          <div class="pa-scroll" id="paOpen"></div>
+        </section>
+      </div>
+
+      <div class="pa-two pa-two--even">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Symbol performance</h2>
+              <div class="pa-sub">Closed trades grouped by symbol</div>
+            </div>
+          </div>
+          <div class="pa-scroll" id="paSymbols"></div>
+        </section>
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Exit reasons</h2>
+              <div class="pa-sub">How closed trades exited</div>
+            </div>
+          </div>
+          <div class="pa-scroll" id="paExits"></div>
+        </section>
+      </div>
+
+      <div class="pa-stack">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Closed trades</h2>
+              <div class="pa-sub">Most recent realized positions</div>
+            </div>
+          </div>
+          <div class="pa-scroll" id="paClosed"></div>
+        </section>
+      </div>
+
+      <div class="pa-stack">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Decisions</h2>
+              <div class="pa-sub">Master decision mix and recent top-down analyses</div>
+            </div>
+          </div>
+          <div class="pa-mix" id="paDecisionMix"></div>
+          <div class="pa-scroll" id="paReasons"></div>
+          <div class="pa-scroll" id="paDecisions"></div>
+        </section>
+      </div>
+
+      <div class="pa-two pa-two--even">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Slave health</h2>
+              <div class="pa-sub">Persisted slave reports, voting, vetoes and availability</div>
+            </div>
+          </div>
+          <div class="pa-scroll" id="paSlaves"></div>
+        </section>
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Run history</h2>
+              <div class="pa-sub">Scheduler and manual analysis cycles</div>
+            </div>
+          </div>
+          <div class="pa-miniStats" id="paRunStats"></div>
+          <div class="pa-scroll" id="paRuns"></div>
+        </section>
+      </div>
+
+      <div class="pa-stack">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Orders</h2>
+              <div class="pa-sub">Recent paper and gated live orders</div>
+            </div>
+          </div>
+          <div class="pa-miniStats" id="paOrderStats"></div>
+          <div class="pa-scroll" id="paOrders"></div>
+        </section>
+      </div>
+
+      <div class="pa-stack">
+        <section class="pa-card">
+          <div class="pa-cardHead">
+            <div>
+              <h2>Self-backtest / edge search</h2>
+              <div class="pa-sub">Deterministic paper replay over stored candles. Tests slave combinations and settings to find a winning backtest edge. No live orders.</div>
+            </div>
+            <button type="button" class="pa-ghost" id="paRunSearch">Run edge search</button>
+          </div>
+          <div class="pa-miniStats" id="paSearchStats"></div>
+          <pre class="pa-scroll" id="paSearchResult" style="white-space:pre-wrap;margin:0;padding:12px 0 0;max-height:320px;overflow:auto;font-size:12px;color:var(--text-3);">No search run yet.</pre>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const W = 860, H = 260, padL = 68, padR = 16, padT = 14, padB = 26;
+      const capital = 50000;
+      const curve = [
+        { equity: 50000, closed_at: Date.UTC(2026, 11, 1) },
+        { equity: 50120, closed_at: Date.UTC(2026, 11, 3) },
+        { equity: 49880, closed_at: Date.UTC(2026, 11, 5) },
+        { equity: 50180, closed_at: Date.UTC(2026, 11, 7) },
+        { equity: 50312.4, closed_at: Date.UTC(2026, 11, 9) }
+      ];
+
+      const equityBox = document.getElementById('paEquity');
+      if (equityBox && curve.length) {
+        let min = capital, max = capital;
+        for (const p of curve) {
+          if (p.equity < min) min = p.equity;
+          if (p.equity > max) max = p.equity;
+        }
+        if (max === min) { max += 1; min -= 1; }
+        const padding = (max - min) * 0.08;
+        min -= padding; max += padding;
+
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+        svg.setAttribute('role', 'img');
+        svg.setAttribute('aria-label', 'Equity curve');
+
+        const x = i => padL + (curve.length === 1 ? (W - padL - padR) / 2 : (i * (W - padL - padR)) / (curve.length - 1));
+        const y = v => padT + ((max - v) * (H - padT - padB)) / (max - min);
+
+        for (let g = 0; g <= 4; g++) {
+          const value = min + ((max - min) * g) / 4;
+          const yy = y(value);
+          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+          line.setAttribute('x1', padL); line.setAttribute('x2', W - padR);
+          line.setAttribute('y1', yy); line.setAttribute('y2', yy);
+          line.setAttribute('class', 'pa-eq-grid');
+          svg.appendChild(line);
+
+          const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          label.setAttribute('x', padL - 8);
+          label.setAttribute('y', yy + 3);
+          label.setAttribute('text-anchor', 'end');
+          label.setAttribute('class', 'pa-eq-axis');
+          label.textContent = '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          svg.appendChild(label);
+        }
+
+        if (capital >= min && capital <= max) {
+          const cy = y(capital);
+          const base = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+          base.setAttribute('x1', padL); base.setAttribute('x2', W - padR);
+          base.setAttribute('y1', cy); base.setAttribute('y2', cy);
+          base.setAttribute('class', 'pa-eq-baseline');
+          svg.appendChild(base);
+
+          const capLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          capLabel.setAttribute('x', W - padR);
+          capLabel.setAttribute('y', cy - 5);
+          capLabel.setAttribute('text-anchor', 'end');
+          capLabel.setAttribute('class', 'pa-eq-axis');
+          capLabel.textContent = 'capital $' + capital.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          svg.appendChild(capLabel);
+        }
+
+        const points = curve.map((p, i) => [x(i), y(p.equity)]);
+        let d = '';
+        for (let i = 0; i < points.length; i++) d += (i === 0 ? 'M' : 'L') + points[i][0].toFixed(1) + ' ' + points[i][1].toFixed(1) + ' ';
+
+        if (points.length > 1) {
+          const area = d + 'L' + points[points.length - 1][0].toFixed(1) + ' ' + (H - padB).toFixed(1) + ' L' + points[0][0].toFixed(1) + ' ' + (H - padB).toFixed(1) + ' Z';
+          const areaEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          areaEl.setAttribute('d', area);
+          areaEl.setAttribute('class', 'pa-eq-area');
+          svg.appendChild(areaEl);
+        }
+
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        line.setAttribute('d', d);
+        line.setAttribute('class', 'pa-eq-line');
+        svg.appendChild(line);
+
+        const last = points[points.length - 1];
+        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('cx', last[0]);
+        dot.setAttribute('cy', last[1]);
+        dot.setAttribute('r', 3.5);
+        dot.setAttribute('class', 'pa-eq-dot');
+        svg.appendChild(dot);
+
+        const first = curve[0], tail = curve[curve.length - 1];
+        const firstLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        firstLabel.setAttribute('x', padL);
+        firstLabel.setAttribute('y', H - 8);
+        firstLabel.setAttribute('text-anchor', 'start');
+        firstLabel.setAttribute('class', 'pa-eq-axis');
+        firstLabel.textContent = new Date(first.closed_at).toISOString().slice(5, 16).replace('T', ' ');
+        svg.appendChild(firstLabel);
+
+        const lastLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        lastLabel.setAttribute('x', W - padR);
+        lastLabel.setAttribute('y', H - 8);
+        lastLabel.setAttribute('text-anchor', 'end');
+        lastLabel.setAttribute('class', 'pa-eq-axis');
+        lastLabel.textContent = new Date(tail.closed_at).toISOString().slice(5, 16).replace('T', ' ');
+        svg.appendChild(lastLabel);
+
+        equityBox.appendChild(svg);
+      }
+
+      const daily = [
+        { day: '23', pnl: 120, trades: 3, wins: 2 },
+        { day: '24', pnl: -40, trades: 2, wins: 1 },
+        { day: '25', pnl: 80, trades: 3, wins: 2 },
+        { day: '26', pnl: 152.4, trades: 4, wins: 3 }
+      ];
+
+      const dailyBox = document.getElementById('paDaily');
+      if (dailyBox && daily.length) {
+        const maxAbs = Math.max(...daily.map(r => Math.abs(r.pnl)), 1);
+        const summary = document.createElement('div');
+        summary.className = 'pa-barSummary';
+        summary.innerHTML = '<span>Last ' + daily.length + ' day' + (daily.length === 1 ? '' : 's') + ': +$' + daily.reduce((s, r) => s + r.pnl, 0).toFixed(2) + '</span><span>' + daily[0].day + ' -> ' + daily[daily.length - 1].day + '</span>';
+        dailyBox.appendChild(summary);
+
+        const wrap = document.createElement('div');
+        wrap.className = 'pa-bars';
+        const labelEvery = Math.max(1, Math.ceil(daily.length / 6));
+        daily.forEach((r, i) => {
+          const col = document.createElement('div');
+          col.className = 'pa-barCol';
+          const track = document.createElement('div');
+          track.className = 'pa-barTrack';
+          track.title = r.day + ': +$' + r.pnl.toFixed(2) + ' · ' + r.trades + ' trades · ' + r.wins + 'W';
+          const bar = document.createElement('div');
+          bar.className = 'pa-bar ' + (r.pnl >= 0 ? 'pos' : 'neg');
+          bar.style.height = Math.max(2, (Math.abs(r.pnl) / maxAbs) * 48).toFixed(1) + '%';
+          track.appendChild(bar);
+          const showLabel = i === 0 || i === daily.length - 1 || i % labelEvery === 0;
+          const label = document.createElement('div');
+          label.className = 'pa-barLabel';
+          label.textContent = showLabel ? r.day : '';
+          col.appendChild(track);
+          col.appendChild(label);
+          wrap.appendChild(col);
+        });
+        dailyBox.appendChild(wrap);
+      }
+
+      const openBox = document.getElementById('paOpen');
+      if (openBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th class="num">Value</th><th>Opened</th></tr></thead><tbody>' +
+          '<tr><td>BTCUSDT</td><td><span class="pa-pill long">Long</span></td><td class="num">0.2500</td><td class="num">64,180.00</td><td class="num">63,940.00</td><td class="num">64,720.00</td><td class="num">$16,045.00</td><td class="mono dim">2026-12-26 08:55 UTC</td></tr>' +
+          '<tr><td>ETHUSDT</td><td><span class="pa-pill short">Short</span></td><td class="num">5.0000</td><td class="num">2,420.00</td><td class="num">2,450.00</td><td class="num">2,380.00</td><td class="num">$12,100.00</td><td class="mono dim">2026-12-26 08:42 UTC</td></tr>' +
+          '</tbody>';
+        openBox.appendChild(empty('No open positions.'));
+        openBox.innerHTML = '';
+        openBox.appendChild(table);
+      }
+
+      const symbolsBox = document.getElementById('paSymbols');
+      if (symbolsBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Symbol</th><th class="num">Trades</th><th class="num">Win rate</th><th class="num">PnL</th><th class="num">Gross + / -</th></tr></thead><tbody>' +
+          '<tr><td>BTCUSDT</td><td class="num">11</td><td class="num">64.3%</td><td class="num up">+$312.40</td><td class="num dim">+$1,040.00 / -$727.60</td></tr>' +
+          '<tr><td>ETHUSDT</td><td class="num">3</td><td class="num">66.7%</td><td class="num down">-$24.80</td><td class="num dim">+$120.00 / -$144.80</td></tr>' +
+          '</tbody>';
+        symbolsBox.appendChild(empty('No closed trades yet.'));
+        symbolsBox.innerHTML = '';
+        symbolsBox.appendChild(table);
+      }
+
+      const exitsBox = document.getElementById('paExits');
+      if (exitsBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Exit reason</th><th class="num">Trades</th><th class="num">PnL</th></tr></thead><tbody>' +
+          '<tr><td class="mono">target_hit</td><td class="num">6</td><td class="num up">+$210.00</td></tr>' +
+          '<tr><td class="mono">stop_loss</td><td class="num">5</td><td class="num down">-$180.00</td></tr>' +
+          '<tr><td class="mono">time_exit</td><td class="num">3</td><td class="num up">+$18.40</td></tr>' +
+          '</tbody>';
+        exitsBox.appendChild(empty('No closed trades yet.'));
+        exitsBox.innerHTML = '';
+        exitsBox.appendChild(table);
+      }
+
+      const closedBox = document.getElementById('paClosed');
+      if (closedBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Closed</th><th>Symbol</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th>Reason</th></tr></thead><tbody>' +
+          '<tr><td class="mono dim">2026-12-26 08:55</td><td class="mono">BTCUSDT</td><td><span class="pa-pill long">Long</span></td><td class="num">64,180.00</td><td class="num">64,720.00</td><td class="num up">+$135.00</td><td class="mono dim">target_hit</td></tr>' +
+          '<tr><td class="mono dim">2026-12-26 08:42</td><td class="mono">ETHUSDT</td><td><span class="pa-pill short">Short</span></td><td class="num">2,420.00</td><td class="num">2,450.00</td><td class="num down">-$24.80</td><td class="mono dim">stop_loss</td></tr>' +
+          '</tbody>';
+        closedBox.appendChild(empty('No closed trades yet.'));
+        closedBox.innerHTML = '';
+        closedBox.appendChild(table);
+      }
+
+      const decisionMix = document.getElementById('paDecisionMix');
+      if (decisionMix) {
+        decisionMix.innerHTML = '';
+        const pills = [
+          ['BUY', 9],
+          ['SELL', 5],
+          ['WAIT', 24],
+          ['NO_TRADE', 2]
+        ];
+        for (const [k, c] of pills) {
+          const el = document.createElement('span');
+          el.className = 'pa-mixPill';
+          el.innerHTML = '<span class="pa-pill">' + k + '</span><strong>' + c + '</strong>';
+          decisionMix.appendChild(el);
+        }
+        const sampled = document.createElement('span');
+        sampled.className = 'pa-mixPill';
+        sampled.innerHTML = 'Sampled: <strong>40</strong>';
+        decisionMix.appendChild(sampled);
+      }
+
+      const reasonsBox = document.getElementById('paReasons');
+      if (reasonsBox) {
+        const list = document.createElement('div');
+        list.className = 'pa-barsList';
+        const items = [
+          { key: 'liquidity_sweep_detected', count: 12 },
+          { key: 'delta_imbalance', count: 9 },
+          { key: 'structure_change', count: 8 },
+          { key: 'insufficient_confidence', count: 6 }
+        ];
+        const max = Math.max(...items.map(i => i.count), 1);
+        for (const item of items) {
+          const row = document.createElement('div');
+          row.className = 'pa-barRow';
+          row.innerHTML = '<div class="pa-barRow__label">' + item.key + '</div><div class="pa-barRow__track"><div class="pa-barRow__fill" style="width:' + Math.max(3, (item.count / max) * 100).toFixed(1) + '%"></div></div><div class="pa-barRow__count">' + item.count + '</div>';
+          list.appendChild(row);
+        }
+        reasonsBox.appendChild(empty('No decision reasons recorded yet.'));
+        reasonsBox.innerHTML = '';
+        reasonsBox.appendChild(list);
+      }
+
+      const decisionsBox = document.getElementById('paDecisions');
+      if (decisionsBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Time</th><th>Symbol</th><th>Decision</th><th class="num">Score</th><th class="num">Conf</th><th>Used sources</th><th>Explanation</th></tr></thead><tbody>' +
+          '<tr><td class="mono dim">2026-12-26 08:54</td><td class="mono">BTCUSDT</td><td><span class="pa-pill buy">BUY</span></td><td class="num">0.612</td><td class="num">0.78</td><td class="grow mono dim" title="5m, 15m, 1h">5m, 15m, 1h</td><td class="grow dim">Prior low swept and reclaimed on positive delta.</td></tr>' +
+          '</tbody>';
+        decisionsBox.appendChild(empty('No decisions recorded yet.'));
+        decisionsBox.innerHTML = '';
+        decisionsBox.appendChild(table);
+      }
+
+      const slavesBox = document.getElementById('paSlaves');
+      if (slavesBox) {
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Slave</th><th class="num">Reports</th><th class="num">Voting</th><th class="num">Vetoes</th><th class="num">Unavailable</th><th class="num">Avg conf</th><th>Last seen</th></tr></thead><tbody>' +
+          '<tr><td class="mono">slave-01</td><td class="num">1,240</td><td class="num">92%</td><td class="num">3</td><td class="num">1%</td><td class="num">0.81</td><td class="mono dim">2026-12-26 08:55 UTC</td></tr>' +
+          '</tbody>';
+        slavesBox.appendChild(empty('No persisted slave reports yet.'));
+        slavesBox.innerHTML = '';
+        slavesBox.appendChild(table);
+      }
+
+      const runsBox = document.getElementById('paRuns');
+      if (runsBox) {
+        const stats = document.getElementById('paRunStats');
+        if (stats) {
+          stats.innerHTML = '';
+          const add = (label, value) => {
+            const chip = document.createElement('span');
+            chip.className = 'pa-miniStat';
+            chip.innerHTML = label + ' <strong>' + value + '</strong>';
+            stats.appendChild(chip);
+          };
+          add('Sampled', 18);
+          add('OK', 15);
+          add('Errors', 0);
+          add('Running', 1);
+          add('Avg duration', '412 ms');
+          add('Latest', 'ok · 2026-12-26 08:55 UTC');
+        }
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Started</th><th>Status</th><th class="num">Symbols</th><th class="num">Decisions</th><th class="num">Duration</th><th>Error</th></tr></thead><tbody>' +
+          '<tr><td class="mono dim">2026-12-26 08:55</td><td><span class="pa-pill ok">ok</span></td><td class="num">3</td><td class="num">40</td><td class="num">412 ms</td><td class="grow dim">-</td></tr>' +
+          '<tr><td class="mono dim">2026-12-26 08:50</td><td><span class="pa-pill ok">ok</span></td><td class="num">3</td><td class="num">38</td><td class="num">398 ms</td><td class="grow dim">-</td></tr>' +
+          '</tbody>';
+        runsBox.appendChild(empty('No runs recorded yet.'));
+        runsBox.innerHTML = '';
+        runsBox.appendChild(table);
+      }
+
+      const ordersBox = document.getElementById('paOrders');
+      if (ordersBox) {
+        const stats = document.getElementById('paOrderStats');
+        if (stats) {
+          stats.innerHTML = '';
+          const add = (label, value) => {
+            const chip = document.createElement('span');
+            chip.className = 'pa-miniStat';
+            chip.innerHTML = label + ' <strong>' + value + '</strong>';
+            stats.appendChild(chip);
+          };
+          add('Sampled', 40);
+          add('paper', 14);
+          add('gated_live', 0);
+        }
+        const table = document.createElement('table');
+        table.className = 'pa-table';
+        table.innerHTML = '<thead><tr><th>Time</th><th>Symbol</th><th>Action</th><th>Side</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Notional</th><th>Status</th><th>Mode</th><th>Reason</th></tr></thead><tbody>' +
+          '<tr><td class="mono dim">2026-12-26 08:55</td><td class="mono">BTCUSDT</td><td class="mono dim">buy</td><td><span class="pa-pill buy">Buy</span></td><td class="num">0.2500</td><td class="num">64,180.00</td><td class="num">$16,045.00</td><td><span class="pa-pill filled">Filled</span></td><td><span class="pa-pill paper">paper</span></td><td class="grow dim">signal: liquidity_sweep</td></tr>' +
+          '</tbody>';
+        ordersBox.appendChild(empty('No orders recorded yet.'));
+        ordersBox.innerHTML = '';
+        ordersBox.appendChild(table);
+      }
+    })();
+  </script>
+</body>
+</html>
