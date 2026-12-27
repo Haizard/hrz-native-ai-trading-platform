@@ -15641,6 +15641,13 @@ function paintBrokerGuidance() {
   const venue = brokerCatalog.find((v) => v.venue === el("brokerVenue").value);
   const guidance = el("brokerGuidance");
   if (!venue) { guidance.textContent = ""; return; }
+  const isDeriv = venue.venue === "deriv";
+  const keyInput = el("brokerKey");
+  const secretInput = el("brokerSecret");
+  keyInput.placeholder = isDeriv ? "Deriv API token (Read + Trade)" : "API key";
+  secretInput.closest(".row").hidden = isDeriv;
+  secretInput.disabled = isDeriv;
+  if (isDeriv) secretInput.value = "";
   guidance.innerHTML = "";
   const link = Object.assign(document.createElement("a"), {
     href: venue.keys_url,
@@ -15720,8 +15727,11 @@ async function connectBroker() {
   const label = el("brokerLabel").value.trim();
   const apiKey = el("brokerKey").value.trim();
   const apiSecret = el("brokerSecret").value.trim();
-  if (!venue || !label || !apiKey || !apiSecret) {
-    msg.textContent = "pick a venue, name the account, and paste both key and secret";
+  const needsSecret = venue !== "deriv";
+  if (!venue || !label || !apiKey || (needsSecret && !apiSecret)) {
+    msg.textContent = needsSecret
+      ? "pick a venue, name the account, and paste both key and secret"
+      : "name the account and paste a Deriv API token with Read and Trade scopes";
     return;
   }
   msg.textContent = "connecting…";
