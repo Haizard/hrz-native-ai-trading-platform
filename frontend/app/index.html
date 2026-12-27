@@ -3094,6 +3094,11 @@
         <button id="wlClear" class="hrz-btn hrz-btn--ghost hrz-btn--sm hrz-btn--icon"
                 type="button" hidden title="Back to the full list" aria-label="Clear the search"><span data-icon="close" aria-hidden="true"></span></button>
       </div>
+      <div class="wlVenueFilters" id="wlVenueFilters" role="group" aria-label="Filter symbols by venue">
+        <button type="button" class="on" data-venue="all">All venues</button>
+        <button type="button" data-venue="binance">Binance</button>
+        <button type="button" data-venue="deriv">Deriv</button>
+      </div>
       <div id="wlTags" class="wlTags" hidden></div>
       <div class="row wlHead">
         <span id="wlCount" class="muted"></span>
@@ -4410,9 +4415,10 @@
         <div id="brokerConnectCards" class="brokerConnectCards"></div>
         <div id="brokerGuidance" class="brokerGuidance"></div>
         <div class="row brokerLegacyFields">
-          <input id="brokerLabel" placeholder="Account label, e.g. Demo" aria-label="Account label" />
-          <input id="brokerKey" type="password" placeholder="API key or token" autocomplete="off" aria-label="API key or token" />
-          <input id="brokerSecret" type="password" placeholder="API secret" autocomplete="off" aria-label="API secret" />
+          <div class="brokerFormHeading"><span id="brokerSetupLogo" class="brokerLogo"></span><div><strong id="brokerSetupTitle">Connect a broker</strong><small id="brokerSetupSubtitle">Select a provider to continue</small></div></div>
+          <label class="brokerField"><span>Account name</span><input id="brokerLabel" placeholder="e.g. Main account" aria-label="Account name" /></label>
+          <label id="brokerKeyField" class="brokerField"><span id="brokerKeyLabel">API key</span><input id="brokerKey" type="password" placeholder="API key" autocomplete="off" aria-label="API key" /></label>
+          <label id="brokerSecretField" class="brokerField"><span>API secret</span><input id="brokerSecret" type="password" placeholder="API secret" autocomplete="off" aria-label="API secret" /></label>
           <button id="brokerConnect" class="primary">Connect account</button>
         </div>
         <span id="brokerMsg" class="brokerMessage" aria-live="polite"></span>

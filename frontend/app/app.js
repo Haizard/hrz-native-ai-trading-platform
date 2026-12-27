@@ -15071,6 +15071,7 @@ let watchlistTickTimer = 0;
 /// from here while a query stands, and from the page's instruments when it
 /// does not. `null` means no search is on screen.
 let watchlistSearch = null;
+let watchlistVenueFilter = "all";
 
 /// Prices for everything the list is currently showing. One request covers
 /// favorites, search results and the active symbol, because the route takes a
@@ -15111,8 +15112,14 @@ async function fetchWatchlistTickers() {
 /// broken watchlist: five rows where the venue trades thousands. `MARKET_SYMBOLS`
 /// warms feeds and seeds this list until the index lands; it is not a permission.
 function watchlistRows() {
+  const belongsToVenue = (symbol) => {
+    if (watchlistVenueFilter === "all") return true;
+    if (watchlistVenueFilter === "deriv") return symbol.startsWith("DERIV:") || symbol.startsWith("DERIV-FX:");
+    if (watchlistVenueFilter === "binance") return !symbol.startsWith("DERIV:") && !symbol.startsWith("DERIV-FX:");
+    return false;
+  };
   if (watchlistSearch) {
-    return watchlistSearch.results.map((r) => ({ symbol: r.symbol, trading: r.trading }));
+    return watchlistSearch.results.filter((r) => belongsToVenue(r.symbol)).map((r) => ({ symbol: r.symbol, trading: r.trading }));
   }
   const seen = new Set();
   const rows = [];
@@ -15121,7 +15128,7 @@ function watchlistRows() {
     ...coverage.map((entry) => entry.symbol),
     ...watchlistUniverse,
   ]) {
-    if (!seen.has(symbol)) {
+    if (belongsToVenue(symbol) && !seen.has(symbol)) {
       seen.add(symbol);
       rows.push({ symbol });
     }
@@ -15275,6 +15282,24 @@ function renderWatchlist() {
 
     const sym = document.createElement("span");
     sym.className = "wlSym";
+    const baseSymbol = row.symbol.startsWith("DERIV-FX:") ? row.symbol.slice(9).split("/")[0]
+      : row.symbol.startsWith("DERIV:") ? row.symbol.slice(6).replace(/[^A-Za-z0-9]/g, "")
+      : row.symbol.replace(/(USDT|USDC|BUSD|BTC|ETH|USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD)$/i, "");
+    const icon = document.createElement("img");
+    icon.className = "wlAssetIcon";
+    icon.alt = "";
+    icon.loading = "lazy";
+    icon.src = `https://cdn.jsdelivr.net/gh/atomiclabs/cryptocurrency-icons@master/32/color/${encodeURIComponent(baseSymbol.toLowerCase())}.png`;
+    const monogram = document.createElement("span");
+    monogram.className = "wlAssetMonogram";
+    monogram.hidden = true;
+    monogram.textContent = (baseSymbol || row.symbol).replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase();
+    icon.onerror = () => { icon.remove(); monogram.hidden = false; };
+    sym.append(icon);
+    sym.append(monogram);
+    const symbolName = document.createElement("span");
+    symbolName.textContent = row.symbol;
+    sym.append(symbolName);
     sym.textContent = row.symbol;
     if (row.trading === false) sym.title = "the venue is not currently accepting orders for this symbol";
 
@@ -15622,6 +15647,7 @@ async function loadBrokerCatalog() {
     } catch (e) {
       el("brokerGuidance").textContent =
         `the venue list is unavailable on this deployment (${e.message})`;
+      paintBrokerCards();
       return;
     }
   }
@@ -15653,7 +15679,12 @@ function paintBrokerCards() {
     button.setAttribute("aria-pressed", String(el("brokerVenue").value === provider.venue));
     button.disabled = !provider.ready;
     button.title = provider.ready ? `Connect ${provider.name}` : "Available after cTrader app approval and connector setup";
-    const logo = Object.assign(document.createElement("span"), { className: "brokerLogo", textContent: provider.name === "cTrader" ? "c" : provider.name.slice(0, 1).toUpperCase() });
+    const logo = document.createElement("span"); logo.className = `brokerLogo brokerLogo--${provider.venue}`;
+    const brand = document.createElement("img"); brand.alt = ""; brand.loading = "lazy";
+    const brandSlug = provider.venue === "binance_testnet" ? "binance" : provider.venue;
+    brand.src = `https://cdn.simpleicons.org/${brandSlug}/${provider.venue === "binance" || provider.venue === "binance_testnet" ? "F0B90B" : "FF444F"}`;
+    brand.onerror = () => { brand.remove(); logo.textContent = provider.name === "cTrader" ? "c" : provider.name.slice(0, 1).toUpperCase(); };
+    logo.append(brand);
     const text = document.createElement("span"); text.className = "brokerCardText";
     const name = document.createElement("strong"); name.textContent = provider.name;
     const note = document.createElement("small"); note.textContent = provider.note;
@@ -15662,6 +15693,16 @@ function paintBrokerCards() {
     button.append(logo, text, arrow);
     if (provider.ready) button.onclick = () => {
       el("brokerVenue").value = provider.venue;
+      el("brokerLabel").value = ""; el("brokerKey").value = ""; el("brokerSecret").value = "";
+      el("brokerSetupTitle")?.replaceChildren(document.createTextNode(`Connect ${provider.name}`));
+      el("brokerSetupSubtitle")?.replaceChildren(document.createTextNode(provider.note));
+      el("brokerKeyLabel").textContent = provider.venue === "deriv" ? "Deriv API token" : "API key";
+      el("brokerKey").placeholder = provider.venue === "deriv" ? "Paste your Deriv API token" : "Paste your API key";
+      el("brokerSecretField").hidden = provider.venue === "deriv";
+      el("brokerConnect").textContent = `Connect ${provider.name}`;
+      el("brokerSetupLogo").replaceChildren(logo.cloneNode(true));
+      el("brokerLegacyFields");
+      document.querySelector(".brokerLegacyFields")?.classList.add("is-open");
       paintBrokerGuidance(); paintBrokerCards();
     };
     host.append(button);
@@ -15676,7 +15717,7 @@ function paintBrokerGuidance() {
   const keyInput = el("brokerKey");
   const secretInput = el("brokerSecret");
   keyInput.placeholder = isDeriv ? "Deriv API token (Read + Trade)" : "API key";
-  secretInput.closest(".row").hidden = isDeriv;
+  secretInput.closest(".brokerField").hidden = isDeriv;
   secretInput.disabled = isDeriv;
   if (isDeriv) secretInput.value = "";
   guidance.innerHTML = "";
@@ -19190,6 +19231,15 @@ el("authorChips").addEventListener("click", (event) => {
   // Broker + AI model settings.
   el("brokerVenue").addEventListener("change", paintBrokerGuidance);
   el("brokerConnect").addEventListener("click", connectBroker);
+  el("wlVenueFilters")?.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-venue]");
+    if (!button) return;
+    watchlistVenueFilter = button.dataset.venue;
+    el("wlVenueFilters").querySelectorAll("button").forEach((item) => item.classList.toggle("on", item === button));
+    watchlistTickers.clear();
+    renderWatchlist();
+    fetchWatchlistTickers();
+  });
   el("aiProvider").addEventListener("change", paintAiModelHints);
   el("aiSave").addEventListener("click", saveAiModel);
   el("aiClear").addEventListener("click", clearAiModel);

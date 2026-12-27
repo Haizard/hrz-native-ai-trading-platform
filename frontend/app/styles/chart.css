@@ -544,6 +544,31 @@
   font-size: var(--text-xs);
 }
 
+.wlVenueFilters {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding: 1px 0 8px;
+  scrollbar-width: none;
+}
+.wlVenueFilters::-webkit-scrollbar { display: none; }
+.wlVenueFilters button {
+  flex: 0 0 auto;
+  min-height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 9px;
+  color: var(--text-3);
+  background: var(--bg-panel);
+  font: 600 9px/1 var(--font-ui);
+  cursor: pointer;
+}
+.wlVenueFilters button.on {
+  border-color: var(--accent-line);
+  color: var(--text-1);
+  background: var(--accent-soft);
+}
+
 .wlSearch input::placeholder {
   color: var(--text-3);
 }
@@ -670,6 +695,20 @@
   border-left-color: transparent;
   border-radius: 0;
 }
+
+.wlSym { display:inline-flex; align-items:center; gap:7px; min-width:0; }
+.wlSym > span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wlAssetIcon, .wlAssetMonogram {
+  display:inline-grid;
+  place-items:center;
+  flex:0 0 22px;
+  width:22px;
+  height:22px;
+  border-radius:50%;
+  background:var(--bg-raised);
+  object-fit:cover;
+}
+.wlAssetMonogram { color:var(--text-2); font:700 8px/1 var(--font-ui); }
 
 /* Direction belongs in the change figure, not in a coloured bar down the side
    of every row -- 2,000 rows of green and red edges read as noise, not data. */
