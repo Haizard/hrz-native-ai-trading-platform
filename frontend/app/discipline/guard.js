@@ -48,6 +48,7 @@
       !entitled ? "off" : cfg && cfg.enabled ? (state && state.breached ? "off" : "on") : ""
     );
     $("dgUpgrade").hidden = entitled;
+    $("dgGrid").hidden = !entitled;
     $("dgDay").textContent = state ? state.day_key : "";
     $("dgRealized").textContent = state ? `${Number(state.realized_r).toFixed(2)}R` : "0.00R";
     $("dgRealized").className = state && state.realized_r <= -(cfg ? cfg.daily_max_loss_r : 3) ? "bad" : "good";
@@ -102,11 +103,20 @@
     } catch (err) {
       if (err.status === 401) {
         setBadge("Sign in required", "off");
+        $("dgUpgrade").hidden = true;
+        $("dgGrid").hidden = true;
+      } else if (err.status === 402) {
+        entitled = false;
+        setBadge("Paid plan required", "off");
+        $("dgUpgrade").hidden = false;
+        $("dgGrid").hidden = true;
       } else {
         setBadge("Unavailable", "off");
       }
-      $("dgError").textContent = err.message;
-      $("dgError").hidden = false;
+      if (err.status !== 402) {
+        $("dgError").textContent = err.message;
+        $("dgError").hidden = false;
+      }
     }
   }
 

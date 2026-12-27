@@ -71,9 +71,17 @@ function setToken(value) {
   if (value) localStorage.setItem(TOKEN_KEY, value);
   else localStorage.removeItem(TOKEN_KEY);
   paintSession();
+  if (value) void loadBilling();
 }
 
 let platformAdminProbe = 0;
+
+/// Paid-only navigation stays hidden until the server returns current
+/// entitlements. The API remains authoritative for every action.
+function paintDisciplineGuardLink() {
+  const link = el("disciplineGuardLink");
+  if (link) link.hidden = !Boolean(billingFeatures()?.discipline_guard);
+}
 
 /// The platform performance dashboard is operator-only. The link stays hidden
 /// unless the server's fail-closed `/platform/algo/whoami` accepts this session.
@@ -101,6 +109,7 @@ function paintSession() {
   el("signinToggle").textContent = value ? "Sign out" : "Sign in";
   applyAuthGate();
   paintPlatformAdminLink();
+  paintDisciplineGuardLink();
   if (!value) {
     // Entitlements belong to the account. A shell that kept the last user's
     // plan would hold their pane cap and feature gates after they left.
@@ -16707,6 +16716,7 @@ function paintBillingPlans() {
 }
 
 function refreshBillingPane() {
+  paintDisciplineGuardLink();
   paintBillingModeNote();
   paintBillingCurrent();
   paintBillingPlans();
@@ -16740,6 +16750,7 @@ async function loadBilling() {
       refreshBillingPane();
       // The plan's pane ceiling and feature gates live in the layout controls.
       syncLayoutControls();
+      paintDisciplineGuardLink();
     }
   })();
   return billingLoad;

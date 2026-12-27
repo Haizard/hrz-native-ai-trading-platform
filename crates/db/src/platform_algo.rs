@@ -1544,6 +1544,20 @@ pub async fn insert_account_snapshot(pool: &PgPool, bot_id: Uuid, venue: &str, b
     Ok(id)
 }
 
+/// Load the newest exchange account snapshot for Telegram/status summaries.
+pub async fn latest_account_snapshot(pool: &PgPool, bot_id: Uuid) -> Result<Option<serde_json::Value>, DbError> {
+    let row = sqlx::query("SELECT venue,balances,positions,drift,has_drift,created_at FROM platform_algo_account_snapshots WHERE bot_id=$1 ORDER BY created_at DESC LIMIT 1")
+        .bind(bot_id).fetch_optional(pool).await?;
+    Ok(row.map(|r| serde_json::json!({
+        "venue": r.try_get::<String,_>("venue").unwrap_or_default(),
+        "balances": r.try_get::<serde_json::Value,_>("balances").unwrap_or(serde_json::json!({})),
+        "positions": r.try_get::<serde_json::Value,_>("positions").unwrap_or(serde_json::json!([])),
+        "drift": r.try_get::<serde_json::Value,_>("drift").unwrap_or(serde_json::json!([])),
+        "has_drift": r.try_get::<bool,_>("has_drift").unwrap_or(false),
+        "created_at": r.try_get::<DateTime<Utc>,_>("created_at").ok().map(|dt| dt.timestamp()),
+    })))
+}
+
 /// List recent operator actions for a bot.
 pub async fn list_operator_actions(pool: &PgPool, bot_id: Uuid, limit: i64) -> Result<Vec<serde_json::Value>, DbError> {
     let rows = sqlx::query("SELECT id,actor,action,details,created_at FROM platform_algo_operator_actions WHERE bot_id=$1 ORDER BY created_at DESC LIMIT $2")

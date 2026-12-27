@@ -34,6 +34,27 @@ pub enum Verdict {
     },
 }
 
+/// Guard routes fail closed if billing is unavailable. A missing billing
+/// service cannot establish that an account has a paid entitlement.
+async fn require_paid_guard(state: &AppState, user_id: Uuid) -> Result<(), ApiError> {
+    let Some(entitlements) = enforce_feature(state, user_id, Feature::DisciplineGuard).await? else {
+        return Err(ApiError::coded(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "BILLING_UNAVAILABLE",
+            "Discipline Guard access cannot be verified right now",
+        ));
+    };
+    if entitlements.features.discipline_guard {
+        Ok(())
+    } else {
+        Err(ApiError::coded(
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            "PLAN_FEATURE_REQUIRED",
+            "Discipline Guard requires an eligible paid plan",
+        ))
+    }
+}
+
 impl Verdict {
     /// Whether trading is allowed.
     #[must_use]
@@ -285,8 +306,8 @@ pub async fn get_status(
     State(state): State<AppState>,
     user: UserContext,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_paid_guard(&state, user.user_id).await?;
     let database = state.db.as_ref().ok_or_else(|| ApiError::internal("database unavailable"))?;
-    let entitled = enforce_feature(&state, user.user_id, Feature::DisciplineGuard).await.is_ok();
     let config = db::discipline_guard::get_config(database.pool(), user.user_id).await
         .map_err(|e| ApiError::internal(format!("could not read guard config: {e}")))?;
     let day_key = config.as_ref().map_or_else(
@@ -300,7 +321,7 @@ pub async fn get_status(
         .await
         .map_err(|e| ApiError::internal(format!("could not read guard events: {e}")))?;
     Ok(Json(serde_json::json!({
-        "entitled": entitled,
+        "entitled": true,
         "config": config,
         "state": daily,
         "events": events,
@@ -367,7 +388,7 @@ pub async fn put_config(
     user: UserContext,
     ApiJson(req): ApiJson<ConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    enforce_feature(&state, user.user_id, Feature::DisciplineGuard).await?;
+    require_paid_guard(&state, user.user_id).await?;
     let input = req.validate()?;
     let database = state.db.as_ref().ok_or_else(|| ApiError::internal("database unavailable"))?;
     // A user cannot weaken or deactivate the guard while a breach is active.
@@ -412,7 +433,7 @@ pub async fn get_events(
     user: UserContext,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    enforce_feature(&state, user.user_id, Feature::DisciplineGuard).await?;
+    require_paid_guard(&state, user.user_id).await?;
     let database = state.db.as_ref().ok_or_else(|| ApiError::internal("database unavailable"))?;
     let events = db::discipline_guard::list_events(
         database.pool(),

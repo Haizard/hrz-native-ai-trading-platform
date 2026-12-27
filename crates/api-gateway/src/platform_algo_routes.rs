@@ -248,6 +248,33 @@ fn decision_db_str(decision: TradeDecision) -> &'static str {
     }
 }
 
+/// Deliver a concise platform-bot activity digest to the deployment's Telegram
+/// chat. Missing configuration and Telegram outages never affect a trading run.
+fn notify_platform_algo_telegram(text: String) {
+    let token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
+    let chat_id = std::env::var("TELEGRAM_CHAT_ID").ok();
+    let (Some(token), Some(chat_id)) = (token, chat_id) else { return; };
+    if token.trim().is_empty() || chat_id.trim().is_empty() { return; }
+    let base = std::env::var("TELEGRAM_API_BASE")
+        .unwrap_or_else(|_| "https://api.telegram.org".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let text: String = text.chars().take(3800).collect();
+    tokio::spawn(async move {
+        let result = reqwest::Client::new()
+            .post(format!("{base}/bot{token}/sendMessage"))
+            .json(&serde_json::json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true}))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await;
+        match result {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => tracing::warn!(status = %response.status(), "platform algo Telegram notification was rejected"),
+            Err(_) => tracing::warn!("platform algo Telegram notification failed"),
+        }
+    });
+}
+
 const PLATFORM_BOT_NAME: &str = "platform-master";
 
 #[derive(Debug, Deserialize)]
@@ -898,6 +925,7 @@ pub async fn run_once_inner(
     let mut live_orders_sent_this_run: u32 = 0;
 
     let mut decisions = Vec::new();
+    let mut telegram_activity = Vec::new();
     let mut errors = Vec::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let econ_events = load_recent_econ_concepts(&state, now_ns);
@@ -1076,6 +1104,16 @@ pub async fn run_once_inner(
                                     match send_live_market_order(&bot_cfg.venue, symbol, &client_order_id, side, qty, bar.close).await {
                                         Ok(sent) => {
                                             live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
+                                            telegram_activity.push(format!(
+                                                "LIVE {} {} {} qty {:.8} @ {:.8} · status {} · order {}",
+                                                if open.is_some() { "close" } else { "open" },
+                                                symbol,
+                                                side.as_str(),
+                                                sent.quantity,
+                                                bar.close,
+                                                sent.status,
+                                                sent.venue_order_id.as_deref().unwrap_or("pending")
+                                            ));
                                             // Persist live order (idempotent by client_order_id).
                                             if let (Some(db), Some(bot_id), Some(run_id)) = (db.as_ref(), bot_id, run_id) {
                                                 let order_row = db::platform_algo::NewPlatformOrder {
@@ -1167,6 +1205,22 @@ pub async fn run_once_inner(
                     None => (ExecutionOutcome::no_action("no finest candle for execution"), "paper"),
                 };
                 record_execution(&state.metrics, &outcome);
+                if execution_mode_label == "paper" {
+                    if let Some(position) = outcome.opened.as_ref() {
+                        telegram_activity.push(format!(
+                            "PAPER opened {} {} qty {:.8} @ {:.8} · SL {:.8} · TP {:.8}",
+                            symbol, position.side.as_str(), position.quantity,
+                            position.entry_price, position.stop_loss, position.take_profit
+                        ));
+                    }
+                    if let Some(trade) = outcome.closed.as_ref() {
+                        telegram_activity.push(format!(
+                            "PAPER closed {} {} qty {:.8} @ {:.8} · realized P/L {:+.2} · fees {:.2} · {}",
+                            symbol, trade.side.as_str(), trade.quantity, trade.exit_price,
+                            trade.realized_pnl, trade.fees, trade.exit_reason
+                        ));
+                    }
+                }
 
                 if let (Some(db), Some(bot_id), Some(run_id)) =
                     (db.as_ref(), bot_id, run_id)
@@ -1257,6 +1311,54 @@ pub async fn run_once_inner(
                 "error": format!("{e}")
             }));
         }
+    }
+
+    let status_every_sec = std::env::var("PLATFORM_ALGO_TELEGRAM_STATUS_SEC")
+        .ok().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 60).unwrap_or(3600);
+    static LAST_TELEGRAM_STATUS_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let last_status = LAST_TELEGRAM_STATUS_NS.load(std::sync::atomic::Ordering::Relaxed);
+    let send_status = now_ns.saturating_sub(last_status) >= status_every_sec.saturating_mul(1_000_000_000);
+    if !telegram_activity.is_empty() || send_status {
+        LAST_TELEGRAM_STATUS_NS.store(now_ns, std::sync::atomic::Ordering::Relaxed);
+        let mut lines = vec![format!(
+            "Platform algo · {} · {} · run {} · {} symbols · {:.1}s",
+            bot_cfg.venue, if matches!(bot_cfg.mode, platform_algo::BotMode::Live) { "LIVE" } else { "PAPER" },
+            run_status, decisions.len(), duration_secs
+        )];
+        lines.extend(telegram_activity);
+        let realized = portfolio.realized_pnl();
+        let unrealized = portfolio.unrealized_pnl(&last_prices);
+        if matches!(bot_cfg.mode, platform_algo::BotMode::Paper) {
+            lines.push(format!(
+                "Paper account · equity {:.2} · starting capital {:.2} · realized P/L {:+.2} · unrealized P/L {:+.2} · open positions {}",
+                portfolio.equity(&last_prices), bot_cfg.capital, realized, unrealized,
+                portfolio.open_positions().len()
+            ));
+        } else {
+            lines.push(format!(
+                "Live account · configured allocation {:.2} · open platform positions {} · realized P/L {:+.2}. Exchange balance is reported only by a fresh account snapshot.",
+                bot_cfg.capital, portfolio.open_positions().len(), realized
+            ));
+            if let (Some(db), Some(bot_id)) = (db.as_ref(), bot_id) {
+                if let Ok(Some(snapshot)) = db::platform_algo::latest_account_snapshot(db.pool(), bot_id).await {
+                    let age_seconds = snapshot.get("created_at").and_then(serde_json::Value::as_i64)
+                        .map(|at| (now_ns / 1_000_000_000).saturating_sub(at));
+                    let freshness = match age_seconds {
+                        Some(age) if age <= 300 => "fresh",
+                        Some(_) => "stale",
+                        None => "age unknown",
+                    };
+                    let balances = snapshot.get("balances").cloned().unwrap_or(serde_json::json!({}));
+                    let positions = snapshot.get("positions").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+                    lines.push(format!(
+                        "Exchange account snapshot ({freshness}) · age {}s · balances {} · broker positions {} · drift {}",
+                        age_seconds.unwrap_or(-1), balances, positions,
+                        if snapshot.get("has_drift").and_then(serde_json::Value::as_bool).unwrap_or(false) { "detected" } else { "clear" }
+                    ));
+                }
+            }
+        }
+        notify_platform_algo_telegram(lines.join("\n"));
     }
 
     Ok(Json(serde_json::json!({
@@ -2359,12 +2461,18 @@ pub fn spawn(state: AppState) {
         .unwrap_or(300);
     let venue = default_venue();
     tracing::info!(?symbols, %ladder, cadence = env_cadence, %venue, "platform algo scheduler enabled");
+    let lab_state = state.clone();
+    let trading_venue = venue.clone();
+    let trading_symbols = symbols.clone();
+    let trading_ladder = ladder.clone();
+    let lab_enabled = std::env::var("PLATFORM_ALGO_LAB_ENABLED")
+        .ok().as_deref().map(|v| v != "false" && v != "0").unwrap_or(true);
     tokio::spawn(async move {
         if let Some(db) = state.db.as_ref() { jobs::restore(db).await; }
         // Prefer the persisted bot cadence when a row exists; env is the
         // bootstrap default before the first run creates the bot.
         let cadence = if let Some(db) = state.db.as_ref() {
-            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue)
+            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &trading_venue)
                 .await
                 .ok()
                 .flatten()
@@ -2378,9 +2486,9 @@ pub fn spawn(state: AppState) {
             tick.tick().await;
             match run_scheduled_once(
                 state.clone(),
-                &venue,
-                symbols.clone(),
-                &ladder,
+                &trading_venue,
+                trading_symbols.clone(),
+                &trading_ladder,
                 200,
             )
             .await
@@ -2389,10 +2497,24 @@ pub fn spawn(state: AppState) {
                     tracing::info!(result=%v, "platform algo run complete");
                     // Best-effort auto-reconcile for live bot orders.
                     if let Some(db) = state.db.as_ref() {
-                        if let Ok(Some(bot)) = db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue).await {
+                        if let Ok(Some(bot)) = db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &trading_venue).await {
                             if bot.mode == "live" {
                                 match reconcile_live_orders_for_bot(db, &bot).await {
-                                    Ok(r) => tracing::info!(result=%r, "platform algo live reconcile complete"),
+                                    Ok(r) => {
+                                        let fills = r.get("details").and_then(serde_json::Value::as_array)
+                                            .into_iter().flatten().filter(|item| {
+                                                item.get("status_changed").and_then(serde_json::Value::as_bool) == Some(true)
+                                                    && item.get("status").and_then(serde_json::Value::as_str) == Some("filled")
+                                            }).map(|item| {
+                                                let pnl = item.get("realized_pnl").and_then(serde_json::Value::as_f64)
+                                                    .map(|v| format!(" · realized P/L {v:+.2}")).unwrap_or_default();
+                                                format!("LIVE {} {} {} qty {} @ {}{}", item.get("action").and_then(serde_json::Value::as_str).unwrap_or("order"), item.get("symbol").and_then(serde_json::Value::as_str).unwrap_or("?"), item.get("side").and_then(serde_json::Value::as_str).unwrap_or("?"), item.get("filled_qty").and_then(serde_json::Value::as_f64).unwrap_or(0.0), item.get("avg_price").and_then(serde_json::Value::as_f64).unwrap_or(0.0), pnl)
+                                            }).collect::<Vec<_>>();
+                                        if !fills.is_empty() {
+                                            notify_platform_algo_telegram(format!("Platform algo live fills\n{}", fills.join("\n")));
+                                        }
+                                        tracing::info!(result=%r, "platform algo live reconcile complete");
+                                    }
                                     Err(e) => tracing::warn!(error=?e, "platform algo live reconcile failed"),
                                 }
                             }
@@ -2406,6 +2528,65 @@ pub fn spawn(state: AppState) {
             }
         }
     });
+    if lab_enabled {
+        let lab_cadence = std::env::var("PLATFORM_ALGO_LAB_CADENCE_SEC")
+            .ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v >= 21_600).unwrap_or(86_400);
+        tracing::info!(cadence = lab_cadence, "autonomous platform strategy lab enabled");
+        tokio::spawn(async move {
+            // Let the first scheduled market cycle create/restore the bot first.
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            loop {
+                let Some(database) = lab_state.db.as_ref() else {
+                    tracing::warn!("autonomous platform lab skipped: database is unavailable");
+                    tokio::time::sleep(std::time::Duration::from_secs(lab_cadence)).await;
+                    continue;
+                };
+                match db::platform_algo::find_bot_by_name(database.pool(), PLATFORM_BOT_NAME, &venue).await {
+                    Ok(Some(bot)) => {
+                        let lab_symbols = symbols_from_json(&bot.symbol_universe).unwrap_or_else(|| symbols.clone())
+                            .into_iter().take(8).collect::<Vec<_>>();
+                        let lab_ladder = ladder_from_json(&bot.ladder).filter(|v| parse_ladder(v).is_ok())
+                            .unwrap_or_else(|| ladder.clone());
+                        let neural_architectures = if crate::platform_neural::configured() {
+                            let raw = std::env::var("PLATFORM_ALGO_LAB_NEURAL_ARCHITECTURES")
+                                .unwrap_or_else(|_| "cnn,transformer,lstm,gru,ohlc_encoder".into());
+                            let requested = raw.split(',').map(|v| v.trim().to_ascii_lowercase())
+                                .filter(|v| !v.is_empty()).collect::<Vec<_>>();
+                            if crate::platform_neural::valid_architectures(&requested) { requested } else { Vec::new() }
+                        } else { Vec::new() };
+                        let train_request = jobs::TrainBySymbol {
+                            symbols: lab_symbols.clone(), timeframe: Some("15m".into()),
+                            lookback_bars: Some(2500), config: None,
+                            neural_architectures: (!neural_architectures.is_empty()).then_some(neural_architectures),
+                            neural_epochs: Some(5),
+                        };
+                        if let Err(error) = jobs::train(
+                            State(lab_state.clone()), PlatformAdmin, Json(train_request),
+                        ).await {
+                            tracing::warn!(error = %error.message(), "autonomous lab training job could not start");
+                        }
+                        let search_request = PlatformSearchRequest {
+                            bot_id: Some(bot.id), venue: Some(venue.clone()), symbols: Some(lab_symbols),
+                            ladder: Some(lab_ladder), lookback_bars: Some(400),
+                            min_completed_candles: Some(30), train_fraction: Some(0.7),
+                            objective: Some(platform_algo::BacktestObjective::EdgeScore),
+                            max_candidates: Some(48), execution: None, slave_universe: None,
+                            auto_promote_qualified: Some(true),
+                        };
+                        match backtest_search(
+                            State(lab_state.clone()), PlatformAdmin, Json(search_request),
+                        ).await {
+                            Ok(Json(job)) => tracing::info!(result = %job, "autonomous strategy lab started"),
+                            Err(error) => tracing::warn!(error = %error.message(), "autonomous strategy lab could not start"),
+                        }
+                    }
+                    Ok(None) => tracing::info!("autonomous platform lab waiting for first platform bot cycle"),
+                    Err(error) => tracing::warn!(%error, "autonomous platform lab could not load bot"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(lab_cadence)).await;
+            }
+        });
+    }
 }
 
 /// Request body for live arm.
@@ -2795,6 +2976,7 @@ pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::pl
             match report {
                 Ok(report) => {
                     let status = report.status.as_str().to_ascii_lowercase();
+                    let mut realized_pnl = None;
                     let mut venue_response = serde_json::json!({
                         "client_order_id": report.client_order_id,
                         "exchange_order_id": report.exchange_order_id,
@@ -2872,7 +3054,7 @@ pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::pl
                             } else if order.action.eq_ignore_ascii_case("exit") {
                                 if let Ok(Some(pos)) = db::platform_algo::get_open_position(database.pool(), bot.id, &order.symbol).await {
                                     let pnl = (fill_price - pos.entry_price) * pos.quantity - fee_total - pos.entry_fee;
-                                    let _ = db::platform_algo::close_position(
+                                    if db::platform_algo::close_position(
                                         database.pool(),
                                         pos.id,
                                         fill_price,
@@ -2881,12 +3063,14 @@ pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::pl
                                         "live_reconcile",
                                         Some(order.id),
                                         now_fill_ns,
-                                    ).await;
+                                    ).await.is_ok() {
+                                        realized_pnl = Some(pnl);
+                                    }
                                 }
                             }
                         }
                     }
-                    details.push(serde_json::json!({"order_id": order.id, "client_order_id": order.client_order_id, "symbol": symbol, "status": status, "venue_order_id": report.exchange_order_id, "filled_qty": report.filled_qty, "avg_price": report.avg_price}));
+                    details.push(serde_json::json!({"order_id": order.id, "client_order_id": order.client_order_id, "symbol": symbol, "action": order.action, "side": order.side, "status": status, "status_changed": prev_status != status, "venue_order_id": report.exchange_order_id, "filled_qty": report.filled_qty, "avg_price": report.avg_price, "realized_pnl": realized_pnl}));
                 }
                 Err(e) => {
                     details.push(serde_json::json!({"order_id": order.id, "client_order_id": order.client_order_id, "symbol": symbol, "status": "query_failed", "error": format!("{e}")}));
@@ -3157,6 +3341,101 @@ pub struct PlatformSearchRequest {
     pub max_candidates: Option<usize>,
     pub execution: Option<platform_algo::BacktestExecutionConfig>,
     pub slave_universe: Option<Vec<String>>,
+    /// Let the autonomous lab promote a qualifying result. Live bot promotion
+    /// additionally requires PLATFORM_ALGO_LAB_AUTO_APPLY_LIVE=true and all
+    /// existing live order gates.
+    pub auto_promote_qualified: Option<bool>,
+}
+
+/// The configured LLM may choose a bounded research subset. Search generation,
+/// holdout evaluation and promotion remain deterministic and validate every id.
+async fn lab_controller_universe(state: &AppState, allowed: &[String]) -> Option<Vec<String>> {
+    let agent = state.agent.as_ref()?;
+    if allowed.len() < 4 { return None; }
+    let prompt = format!(
+        "You are the research controller for a systematic trading lab. Choose 8 to 24 distinct slave IDs from this allowlist for the next experiment. Return only JSON: {{\"slave_universe\":[\"id\"]}}. Do not suggest trade actions, risk changes, or claim profitability. Allowlist: {}",
+        serde_json::to_string(allowed).ok()?
+    );
+    let request = ai_agent::llm_client::LlmRequest {
+        system: Some("Research orchestration only. The deterministic backtester and chronological holdout decide whether a candidate is retained. Never claim an edge from in-sample results.".into()),
+        messages: vec![ai_agent::llm_client::Message::user(prompt)],
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: 512,
+        temperature: 0.0,
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8), agent.llm().complete(request),
+    ).await.ok()?.ok()?;
+    let text = response.text();
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    let parsed: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let requested = parsed.get("slave_universe")?.as_array()?;
+    let allow: HashSet<&str> = allowed.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let selected: Vec<String> = requested.iter().filter_map(serde_json::Value::as_str)
+        .filter(|id| allow.contains(id) && seen.insert((*id).to_string()))
+        .map(str::to_string).collect();
+    (selected.len() >= 4).then_some(selected)
+}
+
+async fn apply_lab_candidate(
+    database: &db::Database,
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+    candidate: &platform_algo::StrategyCandidate,
+    report: &platform_algo::BacktestReport,
+) -> Result<(), String> {
+    if bot.status != "active" || bot.kill_switch {
+        return Err("automatic promotion requires an active bot with its kill switch clear".into());
+    }
+    if bot.mode == "live" {
+        if std::env::var("PLATFORM_ALGO_LAB_AUTO_APPLY_LIVE").ok().as_deref() != Some("true") {
+            return Err("live auto-promotion is disabled by PLATFORM_ALGO_LAB_AUTO_APPLY_LIVE".into());
+        }
+        let arm = db::platform_algo::get_live_arm(database.pool(), bot.id).await
+            .map_err(|e| format!("could not read live arm: {e}"))?
+            .map(|a| platform_algo::live::LiveArmState {
+                bot_id: a.bot_id.to_string(), armed: a.armed, dry_run: a.dry_run,
+                expires_at_ns: a.expires_at, max_notional_usd: a.max_notional_usd,
+                max_orders_per_run: a.max_orders_per_run.max(0) as u32, reason: a.reason,
+            });
+        let gate = platform_algo::live::evaluate_live_gates(
+            &platform_algo::live::LiveGateConfig::from_env(), arm.as_ref(), true,
+            &bot.venue, chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            bot.capital * (bot.max_position_pct / 100.0), 0,
+        );
+        if !gate.allow_live_send {
+            return Err(format!("live auto-promotion blocked by live gates: {}", gate.reasons.join("; ")));
+        }
+    } else if bot.mode != "paper" {
+        return Err("unsupported bot execution mode".into());
+    }
+    let mut specs = config_from_row(bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
+    let selected: HashSet<&str> = candidate.slave_ids.iter().map(String::as_str).collect();
+    if selected.is_empty() || selected.iter().any(|id| !specs.iter().any(|spec| spec.id.as_str() == *id)) {
+        return Err("candidate contains an empty or unknown slave selection".into());
+    }
+    for spec in &mut specs { spec.enabled = selected.contains(spec.id.as_str()); }
+    let updated = db::platform_algo::apply_strategy_candidate(
+        database.pool(), bot.id,
+        Some(serde_json::to_value(&specs).map_err(|e| e.to_string())?),
+        Some(serde_json::to_value(&candidate.fusion).map_err(|e| e.to_string())?),
+        None, None, None, None, None, None,
+    ).await.map_err(|e| e.to_string())?;
+    if !updated { return Err("platform bot disappeared before candidate promotion".into()); }
+    let details = serde_json::json!({
+        "candidate": candidate,
+        "train": &report.train,
+        "holdout": &report.holdout,
+        "combined": &report.combined,
+        "promotion": if bot.mode == "live" { "live_gates_passed_holdout_pass" } else { "paper_holdout_pass" },
+    });
+    db::platform_algo::record_operator_action(
+        database.pool(), Some(bot.id), "platform-auto-lab",
+        if bot.mode == "live" { "live_candidate_promoted" } else { "paper_candidate_promoted" }, details,
+    ).await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn load_backtest_series(
@@ -3341,6 +3620,21 @@ pub async fn backtest_search(
     let symbols = resolve_backtest_symbols(&bot, req.symbols)?;
     let ladder = resolve_backtest_ladder(&bot, req.ladder)?;
     let lookback_bars = req.lookback_bars.unwrap_or(500).clamp(60, 5000);
+    let auto_promote_qualified = req.auto_promote_qualified.unwrap_or(false);
+    let (lab_universe, allowed_universe) = if auto_promote_qualified && req.slave_universe.is_none() {
+        let allowed = config_from_row(&bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default())
+            .slaves.into_iter().map(|spec| spec.id).collect::<Vec<_>>();
+        (lab_controller_universe(&state, &allowed).await, Some(allowed))
+    } else { (None, None) };
+    let lab_controller = if lab_universe.is_some() { "llm" } else { "deterministic_fallback" };
+    // Keep every registered slave in the search universe. The model-selected
+    // focus is first, so bounded candidate generation explores its solos first
+    // while still measuring the all-slaves candidate and other families.
+    let prioritized_universe = allowed_universe.map(|allowed| {
+        let mut ids = lab_universe.unwrap_or_default();
+        for id in allowed { if !ids.contains(&id) { ids.push(id); } }
+        ids
+    });
     let request = platform_algo::SearchRequest {
         symbols: symbols.clone(),
         ladder: ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect(),
@@ -3359,7 +3653,7 @@ pub async fn backtest_search(
                 require_data_quality: true,
             },
         }),
-        slave_universe: req.slave_universe,
+        slave_universe: req.slave_universe.or(prioritized_universe),
     };
 
     let job_id = uuid::Uuid::new_v4().to_string();
@@ -3389,6 +3683,7 @@ pub async fn backtest_search(
     let bot_id = bot.id;
     let venue = bot.venue.clone();
     let task_state = state.clone();
+    let task_database = Arc::clone(&database);
     let task_job = Arc::clone(&job);
     tokio::spawn(async move {
         let loaded = load_backtest_series(&task_state, &symbols, &ladder, lookback_bars).await;
@@ -3428,10 +3723,35 @@ pub async fn backtest_search(
             })
         })
         .await;
-        let mut guard = lock_search_job(&task_job);
-        guard.finished_at_ns = Some(search_job_now_ns());
         match worker {
             Ok(Ok(report)) => {
+                let min_trades = std::env::var("PLATFORM_ALGO_LAB_MIN_HOLDOUT_TRADES")
+                    .ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| *v >= 1).unwrap_or(10);
+                let max_drawdown = std::env::var("PLATFORM_ALGO_LAB_MAX_HOLDOUT_DRAWDOWN_PCT")
+                    .ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(20.0);
+                let qualifying = auto_promote_qualified.then(|| report.ranked.iter().find(|r| {
+                    r.holdout.closed_trades >= min_trades
+                        && r.holdout.net_return_pct > 0.0
+                        && r.holdout.max_drawdown_pct <= max_drawdown
+                        && r.combined.net_return_pct > 0.0
+                })).flatten();
+                let promotion = if let Some(candidate_report) = qualifying {
+                    match db::platform_algo::get_bot(task_database.pool(), bot_id).await {
+                        Ok(Some(current)) => match apply_lab_candidate(&task_database, &current, &candidate_report.candidate, candidate_report).await {
+                            Ok(()) => {
+                                let target = if current.mode == "live" { "live" } else { "paper" };
+                                let note = format!("{target} edge candidate promoted: {} · holdout {:+.2}% · {} trades · drawdown {:.2}%", candidate_report.candidate.name, candidate_report.holdout.net_return_pct, candidate_report.holdout.closed_trades, candidate_report.holdout.max_drawdown_pct);
+                                notify_platform_algo_telegram(format!("Platform algo lab\n{note}"));
+                                Some(serde_json::json!({"status":format!("promoted_to_{target}"),"candidate":candidate_report.candidate.name,"holdout_net_return_pct":candidate_report.holdout.net_return_pct,"holdout_trades":candidate_report.holdout.closed_trades,"holdout_max_drawdown_pct":candidate_report.holdout.max_drawdown_pct}))
+                            }
+                            Err(error) => Some(serde_json::json!({"status":"not_promoted","reason":error})),
+                        },
+                        Ok(None) => Some(serde_json::json!({"status":"not_promoted","reason":"platform bot no longer exists"})),
+                        Err(error) => Some(serde_json::json!({"status":"not_promoted","reason":format!("bot reload failed: {error}")})),
+                    }
+                } else if auto_promote_qualified {
+                    Some(serde_json::json!({"status":"no_candidate_passed_holdout","minimum_holdout_trades":min_trades,"maximum_holdout_drawdown_pct":max_drawdown}))
+                } else { None };
                 let best = report.ranked.first().map(|r| serde_json::json!({
                     "name": r.candidate.name,
                     "objective_score": r.combined.objective_score,
@@ -3445,6 +3765,8 @@ pub async fn backtest_search(
                     "fusion": r.candidate.fusion,
                     "execution": r.candidate.execution,
                 }));
+                let mut guard = lock_search_job(&task_job);
+                guard.finished_at_ns = Some(search_job_now_ns());
                 guard.status = "ok";
                 guard.phase = "done";
                 guard.result = Some(serde_json::json!({
@@ -3455,10 +3777,14 @@ pub async fn backtest_search(
                     "evaluated": report.evaluated,
                     "warnings": report.warnings,
                     "best": best,
+                    "lab_controller": lab_controller,
+                    "promotion": promotion,
                     "ranked": report.ranked.into_iter().take(20).collect::<Vec<_>>(),
                 }));
             }
             Ok(Err(message)) => {
+                let mut guard = lock_search_job(&task_job);
+                guard.finished_at_ns = Some(search_job_now_ns());
                 if message.contains("cancelled") {
                     guard.status = "cancelled";
                     guard.error = Some("Search cancelled.".to_string());
@@ -3468,6 +3794,8 @@ pub async fn backtest_search(
                 }
             }
             Err(join_error) => {
+                let mut guard = lock_search_job(&task_job);
+                guard.finished_at_ns = Some(search_job_now_ns());
                 guard.status = "error";
                 guard.error = Some(format!("search worker failed: {join_error}"));
             }

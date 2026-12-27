@@ -926,9 +926,8 @@ pub async fn discipline_guard_page() -> Result<axum::response::Response, StatusC
 
 /// The operator-only platform bot performance dashboard at `/platform-admin`.
 ///
-/// The page itself is static; every data route it calls is guarded by
-/// [`platform_algo_routes::PlatformAdmin`], so non-operators can load the shell
-/// but never see platform data.
+/// The page is a static shell; every data route it calls requires
+/// [`platform_algo_routes::PlatformAdmin`].
 ///
 /// # Errors
 /// 404 when the page is not present beside the binary.
