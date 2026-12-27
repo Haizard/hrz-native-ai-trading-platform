@@ -51,7 +51,9 @@ arm, environment gates, notional cap, venue allowlist, and dry-run controls all
 pass.
 
 When `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are configured, the gateway
-sends trade open/close activity and periodic account summaries. Paper equity is
+sends trade open/close activity and periodic account summaries. `TELEGRAM_CHAT_ID`
+can contain comma-separated IDs so each person who starts the bot can receive a
+private copy without sharing a group. Paper equity is
 marked from the paper ledger. A live balance is labeled unavailable unless the
 platform has received a fresh exchange account snapshot; configured allocation
 is not presented as exchange balance. Telegram delivery is best-effort and does

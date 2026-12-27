@@ -248,29 +248,43 @@ fn decision_db_str(decision: TradeDecision) -> &'static str {
     }
 }
 
-/// Deliver a concise platform-bot activity digest to the deployment's Telegram
-/// chat. Missing configuration and Telegram outages never affect a trading run.
+/// Deliver a concise platform-bot activity digest to each configured Telegram
+/// chat. `TELEGRAM_CHAT_ID` accepts comma-separated private or group chat IDs.
+/// Missing configuration and Telegram outages never affect a trading run.
 fn notify_platform_algo_telegram(text: String) {
     let token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
-    let chat_id = std::env::var("TELEGRAM_CHAT_ID").ok();
-    let (Some(token), Some(chat_id)) = (token, chat_id) else { return; };
-    if token.trim().is_empty() || chat_id.trim().is_empty() { return; }
+    let chat_ids = std::env::var("TELEGRAM_CHAT_ID")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|chat_id| !chat_id.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let Some(token) = token.filter(|value| !value.trim().is_empty()) else { return; };
+    if chat_ids.is_empty() { return; }
     let base = std::env::var("TELEGRAM_API_BASE")
         .unwrap_or_else(|_| "https://api.telegram.org".to_string())
         .trim_end_matches('/')
         .to_string();
     let text: String = text.chars().take(3800).collect();
     tokio::spawn(async move {
-        let result = reqwest::Client::new()
-            .post(format!("{base}/bot{token}/sendMessage"))
-            .json(&serde_json::json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true}))
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await;
-        match result {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => tracing::warn!(status = %response.status(), "platform algo Telegram notification was rejected"),
-            Err(_) => tracing::warn!("platform algo Telegram notification failed"),
+        let client = reqwest::Client::new();
+        for chat_id in chat_ids {
+            let result = client
+                .post(format!("{base}/bot{token}/sendMessage"))
+                .json(&serde_json::json!({"chat_id": chat_id, "text": text.clone(), "disable_web_page_preview": true}))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await;
+            match result {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => tracing::warn!(status = %response.status(), "platform algo Telegram notification was rejected"),
+                Err(_) => tracing::warn!("platform algo Telegram notification failed"),
+            }
         }
     });
 }
