@@ -4,6 +4,35 @@
 
 #brokerGuidance { font-size: 12px; margin: 2px 0 8px; }
 
+.brokerPageHead { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; margin:8px 0 18px; }
+.brokerPageHead h2 { margin:4px 0 5px; font-size:20px; }
+.brokerPageHead p { margin:0; max-width:480px; line-height:1.5; }
+.brokerEyebrow { color:var(--accent); font:700 10px/1 var(--font-mono,monospace); letter-spacing:.12em; }
+.brokerSecure { flex:none; border:1px solid var(--line); border-radius:999px; padding:6px 9px; color:var(--muted); font-size:10px; }
+.brokerSecure span { color:var(--up); font-size:9px; margin-right:5px; }
+.brokerSection { border:1px solid var(--line); border-radius:12px; background:var(--panel-2); padding:14px; margin:12px 0; }
+.brokerSectionHead { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+.brokerSectionHead h3 { margin:0; font-size:13px; }
+.brokerSectionHead p { color:var(--muted); font-size:11px; margin:3px 0 0; }
+.brokerConnectCards { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:9px; }
+.brokerConnectCard { width:100%; text-align:left; display:flex; align-items:center; gap:10px; min-height:62px; padding:10px; border:1px solid var(--line); border-radius:9px; color:var(--text); background:var(--panel); cursor:pointer; transition:border-color .15s,transform .15s,background .15s; }
+.brokerConnectCard:hover { border-color:var(--accent); transform:translateY(-1px); }
+.brokerConnectCard[aria-pressed="true"] { border-color:var(--accent); background:color-mix(in srgb,var(--accent) 8%,var(--panel)); }
+.brokerLogo { width:34px; height:34px; display:grid; place-items:center; flex:none; border-radius:9px; background:var(--panel-2); font-weight:750; font-size:15px; }
+.brokerCardText { min-width:0; display:grid; gap:3px; }
+.brokerCardText strong { font-size:12px; }
+.brokerCardText small { color:var(--muted); font-size:10px; }
+.brokerArrow { margin-left:auto; color:var(--muted); }
+.brokerGuidance { color:var(--muted); font-size:11px; line-height:1.5; padding-top:10px; }
+.brokerGuidance a { color:var(--accent); }
+.brokerAccounts { min-height:22px; }
+.brokerRow { gap:10px; padding:10px 0; }
+.brokerRow .venue { flex:1; }
+.brokerMessage { display:block; min-height:16px; color:var(--muted); font-size:11px; margin-top:8px; }
+.brokerFootnote { color:var(--muted); font-size:10px; line-height:1.5; margin:12px 2px; }
+.brokerLegacyFields { margin-top:10px; }
+@media (max-width:560px) { .brokerPageHead { display:block; } .brokerSecure { display:inline-block; margin-top:10px; } .brokerLegacyFields { display:grid; } }
+
 .brokerRow {
   display: flex; gap: 8px; align-items: center; padding: 8px 0;
   border-bottom: 1px solid var(--line);

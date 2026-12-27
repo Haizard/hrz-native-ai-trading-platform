@@ -4396,33 +4396,29 @@
     </div>
   </div>
   <div class="pane" id="pane-brokers" hidden>
-      <h2>Broker connections</h2>
-      <p class="muted">
-        Connect exchange API credentials. Deriv uses an API token, not your
-        account password. Credentials are sealed with the platform's
-        key-encryption key before storage and never shown again — the venue
-        itself is asked to verify them.
-      </p>
-      <div id="brokerList"><p class="empty">Sign in to see your connected accounts.</p></div>
-
-      <h3 class="section">Connect an account</h3>
-      <div class="row">
-        <select id="brokerVenue" title="Which exchange"></select>
+      <div class="brokerPageHead">
+        <div><span class="brokerEyebrow">ACCOUNTS</span><h2>Broker connections</h2>
+        <p class="muted">Link a trading account to view it and place orders from your workspace.</p></div>
+        <span class="brokerSecure"><span aria-hidden="true">●</span> Encrypted connection</span>
       </div>
-      <div id="brokerGuidance" class="muted"></div>
-      <div class="row">
-        <input id="brokerLabel" placeholder="Account name, e.g. main" />
-      </div>
-      <div class="row">
-        <input id="brokerKey" type="password" placeholder="API key" autocomplete="off" />
-      </div>
-      <div class="row">
-        <input id="brokerSecret" type="password" placeholder="API secret" autocomplete="off" />
-      </div>
-      <div class="row">
-        <button id="brokerConnect" class="primary">Connect</button>
-        <span id="brokerMsg" class="muted"></span>
-      </div>
+      <section class="brokerSection">
+        <div class="brokerSectionHead"><div><h3>Connected accounts</h3><p>Accounts you authorized for this platform.</p></div></div>
+        <div id="brokerList" class="brokerAccounts"><p class="empty">Sign in to see your connected accounts.</p></div>
+      </section>
+      <section class="brokerSection">
+        <div class="brokerSectionHead"><div><h3>Connect a broker</h3><p>Choose a provider and authorize access on its secure sign-in page.</p></div></div>
+        <div id="brokerConnectCards" class="brokerConnectCards"></div>
+        <div id="brokerGuidance" class="brokerGuidance"></div>
+        <div class="row brokerLegacyFields">
+          <input id="brokerLabel" placeholder="Account label, e.g. Demo" aria-label="Account label" />
+          <input id="brokerKey" type="password" placeholder="API key or token" autocomplete="off" aria-label="API key or token" />
+          <input id="brokerSecret" type="password" placeholder="API secret" autocomplete="off" aria-label="API secret" />
+          <button id="brokerConnect" class="primary">Connect account</button>
+        </div>
+        <span id="brokerMsg" class="brokerMessage" aria-live="polite"></span>
+        <select id="brokerVenue" title="Broker provider" hidden></select>
+      </section>
+      <p class="brokerFootnote">You approve access with the broker. We never need your broker password. Trading access is used only for account features you enable.</p>
     </div>
 
     <!--

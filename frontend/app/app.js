@@ -15635,6 +15635,37 @@ async function loadBrokerCatalog() {
     );
   }
   paintBrokerGuidance();
+  paintBrokerCards();
+}
+
+function paintBrokerCards() {
+  const host = el("brokerConnectCards");
+  if (!host) return;
+  host.replaceChildren();
+  const providers = [
+    ...brokerCatalog.map((venue) => ({ ...venue, ready: true, note: "API connection" })),
+    { venue: "ctrader", name: "cTrader", ready: false, note: "App approval pending" },
+  ];
+  for (const provider of providers) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "brokerConnectCard";
+    button.setAttribute("aria-pressed", String(el("brokerVenue").value === provider.venue));
+    button.disabled = !provider.ready;
+    button.title = provider.ready ? `Connect ${provider.name}` : "Available after cTrader app approval and connector setup";
+    const logo = Object.assign(document.createElement("span"), { className: "brokerLogo", textContent: provider.name === "cTrader" ? "c" : provider.name.slice(0, 1).toUpperCase() });
+    const text = document.createElement("span"); text.className = "brokerCardText";
+    const name = document.createElement("strong"); name.textContent = provider.name;
+    const note = document.createElement("small"); note.textContent = provider.note;
+    text.append(name, note);
+    const arrow = Object.assign(document.createElement("span"), { className: "brokerArrow", textContent: provider.ready ? "→" : "·" });
+    button.append(logo, text, arrow);
+    if (provider.ready) button.onclick = () => {
+      el("brokerVenue").value = provider.venue;
+      paintBrokerGuidance(); paintBrokerCards();
+    };
+    host.append(button);
+  }
 }
 
 function paintBrokerGuidance() {
