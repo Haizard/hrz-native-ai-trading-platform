@@ -3208,6 +3208,9 @@
           <span data-icon="refresh"></span>
         </button>
       </div>
+      <div class="barGroup" data-bar-group="replay">
+        <button id="barReplay" class="hrz-btn hrz-btn--ghost hrz-btn--sm" type="button" aria-expanded="false" aria-controls="barReplayPanel" title="Replay historical candles one at a time">Replay</button>
+      </div>
       <div class="barGroup" data-bar-group="indicators">
         <span class="barChip" id="barIndicator" hidden>
           <span class="barChipDot" aria-hidden="true"></span>
@@ -3257,6 +3260,19 @@
           <span data-icon="more-horizontal"></span>
         </button>
       </div>
+    </div>
+    <div id="barReplayPanel" class="barReplayPanel" hidden>
+      <div class="barReplayPanel__title"><strong>Bar replay</strong><span id="barReplayStatus">Choose a candle to start</span></div>
+      <label>Start at <input id="barReplayAt" type="datetime-local" /></label>
+      <div class="barReplayPanel__controls">
+        <button id="barReplayStart" type="button" class="primary">Start replay</button>
+        <button id="barReplayPrev" type="button" aria-label="Previous candle" title="Previous candle">◀</button>
+        <button id="barReplayPlay" type="button" aria-pressed="false">Play</button>
+        <button id="barReplayNext" type="button" aria-label="Next candle" title="Next candle">▶</button>
+        <button id="barReplayExit" type="button">Exit replay</button>
+      </div>
+      <label class="barReplaySpeed">Step interval <select id="barReplaySpeed"><option value="1000">1 second</option><option value="500" selected>0.5 second</option><option value="150">0.15 second</option></select></label>
+      <p>Indicators and chart overlays update against the candles revealed so far.</p>
     </div>
     <!-- The rail and the wall are one row: the rail is a column of icons down
          the left, the wall takes everything that is left. They share a wrapper
@@ -4074,8 +4090,11 @@
 
       <h2>Backtest</h2>
       <div class="row">
-        <input id="btFrom" value="2026-09-10" />
-        <input id="btTo" value="2026-09-12" />
+        <label>Symbol
+          <input id="btSymbol" type="text" autocomplete="off" spellcheck="false" placeholder="Use the active chart symbol" />
+        </label>
+        <label>From <input id="btFrom" type="date" /></label>
+        <label>To <input id="btTo" type="date" /></label>
         <label class="bt-cost">Market slippage (bps/order)
           <input id="btSlippage" type="number" min="0" max="10000" step="0.5" value="2" />
         </label>

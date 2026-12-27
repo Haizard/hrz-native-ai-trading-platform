@@ -104,6 +104,26 @@
   font-weight: 500;
 }
 
+.barReplayPanel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+  color: var(--text-1);
+}
+
+.barReplayPanel[hidden] { display: none; }
+.barReplayPanel__title { display: flex; flex-direction: column; gap: 3px; min-width: 170px; }
+.barReplayPanel__title span, .barReplayPanel p { margin: 0; color: var(--text-3); font-size: var(--text-2xs); }
+.barReplayPanel label { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--text-xs); }
+.barReplayPanel input, .barReplayPanel select { min-height: 30px; }
+.barReplayPanel__controls { display: flex; align-items: center; gap: 6px; }
+.barReplayPanel__controls button { min-height: 30px; padding: 0 10px; }
+.barReplayPanel p { flex-basis: 100%; }
+
 /* ---- Drawing rail -------------------------------------------------------- */
 
 .globalTools {

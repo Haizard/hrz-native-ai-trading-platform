@@ -3679,6 +3679,55 @@ function createChartPane(root, hooks = {}) {
   }
 
   let candles = [];
+  let replayCandles = null;
+  let replayIndex = -1;
+  let replayTimer = 0;
+  let replayInterval = 500;
+  function paintReplay() {
+    const status = document.getElementById("barReplayStatus");
+    if (!status) return;
+    if (!replayCandles) { status.textContent = "Choose a candle to start"; return; }
+    const candle = replayCandles[replayIndex];
+    status.textContent = `${replayIndex + 1} / ${replayCandles.length} candles · ${new Date(candle.open_time ?? candle.time).toLocaleString()}`;
+    document.getElementById("barReplayPlay").textContent = replayTimer ? "Pause" : "Play";
+    document.getElementById("barReplayPlay").setAttribute("aria-pressed", String(Boolean(replayTimer)));
+  }
+  function stopReplayTimer() { if (replayTimer) clearInterval(replayTimer); replayTimer = 0; paintReplay(); }
+  function showReplayIndex(index) {
+    if (!replayCandles) return false;
+    replayIndex = Math.max(0, Math.min(replayCandles.length - 1, index));
+    candles = replayCandles.slice(0, replayIndex + 1);
+    followLive = false;
+    stopFootprintPoll();
+    resetViewport();
+    render();
+    paintReplay();
+    return true;
+  }
+  function startReplay(timestamp) {
+    if (!candles.length) return false;
+    replayCandles = replayCandles || candles.slice();
+    const first = replayCandles[0].open_time ?? replayCandles[0].time;
+    const last = replayCandles[replayCandles.length - 1].open_time ?? replayCandles[replayCandles.length - 1].time;
+    if (!Number.isFinite(timestamp) || timestamp < first || timestamp > last) return false;
+    let index = replayCandles.findIndex((c) => (c.open_time ?? c.time) >= timestamp);
+    if (index < 0) index = replayCandles.length - 1;
+    stopReplayTimer();
+    return showReplayIndex(index);
+  }
+  function exitReplay() {
+    stopReplayTimer();
+    if (!replayCandles) return;
+    candles = replayCandles;
+    replayCandles = null;
+    replayIndex = -1;
+    resetViewport();
+    render();
+    paintReplay();
+    followLive = true;
+    if (el("mode").value === "footprint") startFootprintPoll();
+    if (visible) connectLive();
+  }
   let quoteProfileState = { key: "", points: [], truncated: false };
   // The trade-level ladders, when the mode asks for them and the window has
   // trades. Kept beside `candles` rather than inside them: a footprint needs both
@@ -3975,6 +4024,8 @@ function createChartPane(root, hooks = {}) {
     // happened off screen is lost -- it simply was not paid for twice.
     if (!visible) return;
     const wrap = el("chart").parentElement;
+    const replayLastTime = candles[candles.length - 1]?.open_time ?? candles[candles.length - 1]?.time;
+    const replayCutoff = replayCandles ? replayLastTime + (timeframeNanos(el("timeframe").value) || 0) : Infinity;
     const request = {
       candles,
       width: wrap.clientWidth,
@@ -4003,8 +4054,12 @@ function createChartPane(root, hooks = {}) {
       // The live price, for the last-price line the engine positions and this
       // shell colours. From the feed's own forming bar -- the live price *is*
       // that bar's last trade -- and null whenever there is not one yet.
-      last_price: livePrice(),
-      footprint: footprint ? footprint.candles : [],
+      last_price: replayCandles ? null : livePrice(),
+      footprint: footprint
+        ? (replayCandles
+            ? footprint.candles.filter((bar) => (bar.open_time ?? bar.time) <= (candles[candles.length - 1]?.open_time ?? candles[candles.length - 1]?.time))
+            : footprint.candles)
+        : [],
       footprint_trades: footprint ? (footprint.observations ?? footprint.trades ?? 0) : 0,
       footprint_basis: footprint?.basis || "executed_trades",
       // The user's drawings, with the one being placed appended. A point may be
@@ -4061,11 +4116,11 @@ function createChartPane(root, hooks = {}) {
       // -- and short-circuiting on `thesis &&` is exactly what would hide it,
       // because the read that throws is the one after the guard.
       overlays: [
-        ...(thesis && thesis.symbol === el("symbol").value ? thesisOverlays(thesis) : []),
+        ...(!replayCandles && thesis && thesis.symbol === el("symbol").value ? thesisOverlays(thesis) : []),
         // Core Analytics setups arrive from GET /scan/multiscale in the chart
         // engine's own overlay shape. The symbol check lives here because this
         // is where the chart's instrument is known; the engine only sees prices.
-        ...(multiscaleScan && multiscaleScan.symbol === el("symbol").value
+        ...(!replayCandles && multiscaleScan && multiscaleScan.symbol === el("symbol").value
           ? multiscaleScan.overlays
           : []),
       ],
@@ -4075,20 +4130,26 @@ function createChartPane(root, hooks = {}) {
       // withheld: their events carry a measurement (RSI's 30/70), not a price,
       // and a mark at 70 on a BTC chart is a level that does not exist.
       concept_shapes: [
-        ...ConceptShapes.from(conceptEvents, priceFrameConcepts(), conceptAliasesForRequest()),
-        ...(priceFrameConcepts().has("pa.apa") && apaStudy
+        ...ConceptShapes.from(
+          replayCandles
+            ? conceptEvents.filter((event) => event.event_time_ns < replayCutoff)
+            : conceptEvents,
+          priceFrameConcepts(),
+          conceptAliasesForRequest(),
+        ),
+        ...(!replayCandles && priceFrameConcepts().has("pa.apa") && apaStudy
           && apaStudy.symbol === el("symbol").value && apaStudy.timeframe === el("timeframe").value
           ? ConceptShapes.apa(apaStudy.analysis, apaStudy.as_of_ns, el("timeframe").value) : []),
-        ...(priceFrameConcepts().has("pa.alchemist_msnr") && alchemistStudy
+        ...(!replayCandles && priceFrameConcepts().has("pa.alchemist_msnr") && alchemistStudy
           && alchemistStudy.symbol === el("symbol").value && alchemistStudy.timeframe === el("timeframe").value
           ? ConceptShapes.alchemist(alchemistStudy.analysis, alchemistStudy.as_of_ns, el("timeframe").value) : []),
-        ...(priceFrameConcepts().has("pa.flipping_markets") && flippingMarketsStudy
+        ...(!replayCandles && priceFrameConcepts().has("pa.flipping_markets") && flippingMarketsStudy
           && flippingMarketsStudy.symbol === el("symbol").value && flippingMarketsStudy.timeframe === el("timeframe").value
           ? ConceptShapes.flippingMarkets(flippingMarketsStudy.analysis, flippingMarketsStudy.as_of_ns, el("timeframe").value) : []),
       ],
       // The broker-aware convexity pane shares the existing supply/demand zone
       // rendering path; only its bounded price bands are sent to the scene.
-      broker_zones: brokerConvexityZonesForRequest(),
+      broker_zones: replayCandles ? [] : brokerConvexityZonesForRequest(),
       // The profile's edge, in the engine's own spelling. Assigned only when
       // set: absent means Right, which keeps every existing request byte-identical.
       ...(profileLeft ? { profile_anchor: "left" } : {}),
@@ -4107,17 +4168,19 @@ function createChartPane(root, hooks = {}) {
       profile_show_stats: el("profileShowStats").checked,
       profile_show_volume_at_level: el("profileShowVolumeAtLevel").checked,
       structure_profile_bins: Number(el("structureProfileBins").value || 20),
-      profile_quotes: quoteProfileState.points,
+      profile_quotes: replayCandles
+        ? quoteProfileState.points.filter((point) => point.time <= (candles[candles.length - 1]?.open_time ?? candles[candles.length - 1]?.time))
+        : quoteProfileState.points,
       profile_quotes_truncated: quoteProfileState.truncated,
       // The forecast cone (docs/35): present only when the toggle is on, so an
       // off request is byte-identical to a pre-forecast one. The empty object
       // asks for the engine's defaults (30 bars out, 500 paths).
       ...(forecastOn() ? { forecast: volScaleValue() === 1 ? {} : { vol_scale: volScaleValue() } } : {}),
-      indicator,
+      indicator: replayCandles && !(indicator && Array.isArray(indicator.concepts) && indicator.concepts.length) ? null : indicator,
       // The frozen older revision, drawn faded behind the live layer. Sent as
       // its own request field so the engine positions it with the same frame
       // everything else uses -- a second indicator field would double-paint.
-      diff_indicator: diffIndicator,
+      diff_indicator: replayCandles ? null : diffIndicator,
     };
     // The live layer. An attached indicator that carries its document's
     // concepts is sent as a **definition**, not a snapshot: the engine
@@ -5009,6 +5072,9 @@ function createChartPane(root, hooks = {}) {
   }
 
   function resetSeries() {
+    stopReplayTimer();
+    replayCandles = null;
+    replayIndex = -1;
     resetViewport();
     candles = [];
     quoteProfileState = { key: "", points: [], truncated: false };
@@ -6271,6 +6337,7 @@ function createChartPane(root, hooks = {}) {
   /// hundred charts, and a hundred sockets for a handful of series would be a
   /// hundred copies of one stream.
   function connectLive() {
+    if (replayCandles) return;
     // Ask for the series only while the pane is on the page. `refresh()` ends
     // here, and a refresh started before a close arrives after it: the
     // subscription would be the channel's last listener, so closing the pane
@@ -6384,6 +6451,9 @@ function createChartPane(root, hooks = {}) {
       return;
     }
     if (event.type !== "data") return;
+    // Keep the historical snapshot stable while the market channel continues
+    // serving other panes. Exit replay resumes this same subscription.
+    if (replayCandles) return;
 
     const incoming = event.frame;
     // Replace the last candle if it is the same bucket, append a newer one,
@@ -8356,6 +8426,26 @@ function createChartPane(root, hooks = {}) {
       stopFootprintPoll();
       applyGesture({ kind: "pan", time: (targetIndex - currentCenter) / count, price: 0 });
       return true;
+    },
+    replayStart: startReplay,
+    replayStep(delta) { return showReplayIndex(replayIndex + delta); },
+    replayToggle() {
+      if (!replayCandles) return;
+      if (replayTimer) stopReplayTimer();
+      else {
+        replayTimer = setInterval(() => {
+          if (replayIndex >= replayCandles.length - 1) { stopReplayTimer(); return; }
+          showReplayIndex(replayIndex + 1);
+        }, replayInterval);
+        paintReplay();
+      }
+    },
+    replayExit: exitReplay,
+    replaySetInterval(value) { replayInterval = Math.max(80, Math.min(5000, Number(value) || 500)); },
+    replayRange() {
+      const source = replayCandles || candles;
+      if (!source.length) return null;
+      return { first: source[0].open_time ?? source[0].time, last: source[source.length - 1].open_time ?? source[source.length - 1].time };
     },
     refresh,
     connectLive,
@@ -12236,7 +12326,7 @@ async function runGeneratedDraft(button) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        symbol: activeSymbol() || "BTCUSDT",
+        symbol: el("btSymbol").value.trim() || activeSymbol() || "BTCUSDT",
         from: el("btFrom").value,
         to: el("btTo").value,
         source_timeframe: activeTimeframe() || "1m",
@@ -14376,11 +14466,23 @@ async function runBacktest() {
   }
   el("backtestOut").innerHTML = `<p class="empty">Running…</p>`;
   try {
+    if (!el("btSymbol").value.trim()) el("btSymbol").value = activeSymbol();
+    if (!el("btFrom").value || !el("btTo").value) {
+      const to = new Date();
+      const from = new Date(to);
+      from.setDate(from.getDate() - 30);
+      const isoDay = (date) => date.toISOString().slice(0, 10);
+      if (!el("btFrom").value) el("btFrom").value = isoDay(from);
+      if (!el("btTo").value) el("btTo").value = isoDay(to);
+    }
+    if (!el("btSymbol").value.trim() || !el("btFrom").value || !el("btTo").value || el("btFrom").value > el("btTo").value) {
+      throw new Error("Choose a symbol and a valid date range.");
+    }
     const created = await api(`/strategies/${savedStrategyId}/backtest`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        symbol: activeSymbol(),
+        symbol: el("btSymbol").value.trim(),
         from: el("btFrom").value,
         to: el("btTo").value,
         source_timeframe: activeTimeframe() || "1m",
@@ -14427,7 +14529,7 @@ async function runGoalSearch() {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        symbol: activeSymbol() || "BTCUSDT",
+        symbol: el("btSymbol").value.trim() || activeSymbol() || "BTCUSDT",
         from: el("btFrom").value,
         to: el("btTo").value,
         source_timeframe: activeTimeframe() || "1m",
@@ -19231,6 +19333,32 @@ el("authorChips").addEventListener("click", (event) => {
   // Broker + AI model settings.
   el("brokerVenue").addEventListener("change", paintBrokerGuidance);
   el("brokerConnect").addEventListener("click", connectBroker);
+  el("barReplay").addEventListener("click", () => {
+    const panel = el("barReplayPanel");
+    panel.hidden = !panel.hidden;
+    el("barReplay").setAttribute("aria-expanded", String(!panel.hidden));
+    const range = activePane?.replayRange();
+    if (range) {
+      const local = (ns) => {
+        const d = new Date(ns / 1e6);
+        return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      };
+      el("barReplayAt").min = local(range.first);
+      el("barReplayAt").max = local(range.last);
+      el("barReplayAt").value = local(range.first);
+    }
+  });
+  el("barReplayStart").addEventListener("click", () => {
+    const value = el("barReplayAt").value;
+    if (!activePane || !value || !activePane.replayStart(new Date(value).getTime() * 1e6)) {
+      el("barReplayStatus").textContent = "Choose a time inside the loaded history window.";
+    }
+  });
+  el("barReplayPrev").addEventListener("click", () => activePane?.replayStep(-1));
+  el("barReplayNext").addEventListener("click", () => activePane?.replayStep(1));
+  el("barReplayPlay").addEventListener("click", () => activePane?.replayToggle());
+  el("barReplayExit").addEventListener("click", () => activePane?.replayExit());
+  el("barReplaySpeed").addEventListener("change", () => activePane?.replaySetInterval(el("barReplaySpeed").value));
   el("wlVenueFilters")?.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-venue]");
     if (!button) return;
