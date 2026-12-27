@@ -70,7 +70,7 @@
       <span data-icon="chart" data-icon-size="18"></span>
     </button>
     <button type="button" class="topNav__btn" data-dest="indicator-workspace" aria-label="Indicator Workspace" title="Indicator Workspace" disabled>
-      <span data-icon="sparkles" data-icon-size="18"></span>
+      <span data-icon="sliders" data-icon-size="18"></span>
     </button>
   </nav>
 
@@ -99,7 +99,7 @@
       <span data-icon="activity" data-icon-size="18"></span>
     </button>
     <a class="topNav__btn" href="/symbol-chat" aria-label="Symbol rooms" title="Symbol rooms" target="_blank" rel="noopener">
-      <span data-icon="community" data-icon-size="18"></span>
+      <span data-icon="messages-square" data-icon-size="18"></span>
     </a>
     <a class="topNav__btn" href="/news" aria-label="News and events" title="News and events" target="_blank" rel="noopener">
       <span data-icon="calendar-days" data-icon-size="18"></span>
@@ -109,7 +109,7 @@
     </a>
     <!-- Revealed only when /platform/algo/whoami accepts the signed-in account. -->
     <a class="topNav__btn" id="platformAdminLink" href="/platform-admin" aria-label="Platform bot performance (admin)" title="Platform bot performance (admin)" target="_blank" rel="noopener" hidden>
-      <span data-icon="activity" data-icon-size="18"></span>
+      <span data-icon="shield" data-icon-size="18"></span>
     </a>
   </nav>
 
@@ -3087,35 +3087,58 @@
        out), so a removed list is one click from returning. -->
   <section id="sideWatch" aria-label="Watchlist">
     <div class="pane" id="pane-watchlist" hidden>
-      <div class="row wlSearch">
-        <span class="wlSearch__icon" data-icon="search" aria-hidden="true"></span>
-        <input id="wlSearch" class="hrz-input" aria-label="Search every venue symbol"
-               placeholder="Search every symbol (e.g. SOL, PEPE)" />
-        <button id="wlClear" class="hrz-btn hrz-btn--ghost hrz-btn--sm hrz-btn--icon"
-                type="button" hidden title="Back to the full list" aria-label="Clear the search"><span data-icon="close" aria-hidden="true"></span></button>
-      </div>
-      <div class="wlVenueFilters" id="wlVenueFilters" role="group" aria-label="Filter symbols by venue">
-        <button type="button" class="on" data-venue="all">All venues</button>
-        <button type="button" data-venue="binance">Binance</button>
-        <button type="button" data-venue="deriv">Deriv</button>
-      </div>
-      <div id="wlTags" class="wlTags" hidden></div>
-      <div class="row wlHead">
-        <span id="wlCount" class="muted"></span>
-        <span id="wlSource" class="muted"></span>
-        <button type="button" class="railHide" id="railHide" title="Hide the watchlist rail"
-                aria-label="Hide the watchlist rail"><span data-icon="panel-left" aria-hidden="true"></span></button>
-      </div>
-      <div class="wlColumns" aria-hidden="true">
-        <span>Symbol</span>
-        <span>Last</span>
-        <span>Chg</span>
-      </div>
-      <div id="wlRows"></div>
-      <p class="empty" id="wlEmpty" hidden></p>
-      <h2 class="wlSectionTitle">Auto setups</h2>
-      <p class="muted">Deterministic pending entries from your watchlist, refreshed every minute.</p>
-      <div id="autoSetups"></div>
+      <section class="railSec railSec--symbols" id="wlSymbols">
+        <header class="railSec__bar wlHead">
+          <button type="button" class="railSec__toggle" id="wlSymbolsToggle"
+                  aria-expanded="true" aria-controls="wlSymbolsBody">
+            <span class="railSec__icon" data-icon="chart" data-icon-size="13" aria-hidden="true"></span>
+            <span class="railSec__title">Symbols</span>
+            <span id="wlCount" class="muted railSec__count"></span>
+            <span class="railSec__chevron" data-icon="chevron-down" aria-hidden="true"></span>
+          </button>
+          <span id="wlSource" class="muted railSec__meta"></span>
+          <button type="button" class="railHide" id="railHide" title="Hide the watchlist rail"
+                  aria-label="Hide the watchlist rail"><span data-icon="panel-left" aria-hidden="true"></span></button>
+        </header>
+        <div class="railSec__body" id="wlSymbolsBody">
+          <div class="row wlSearch">
+            <span class="wlSearch__icon" data-icon="search" aria-hidden="true"></span>
+            <input id="wlSearch" class="hrz-input" aria-label="Search every venue symbol"
+                   placeholder="Search every symbol (e.g. SOL, PEPE)" />
+            <button id="wlClear" class="hrz-btn hrz-btn--ghost hrz-btn--sm hrz-btn--icon"
+                    type="button" hidden title="Back to the full list" aria-label="Clear the search"><span data-icon="close" aria-hidden="true"></span></button>
+          </div>
+          <div class="wlVenueFilters" id="wlVenueFilters" role="group" aria-label="Filter symbols by venue">
+            <button type="button" class="on" data-venue="all">All venues</button>
+            <button type="button" data-venue="binance">Binance</button>
+            <button type="button" data-venue="deriv">Deriv</button>
+          </div>
+          <div id="wlTags" class="wlTags" hidden></div>
+          <div class="wlColumns" aria-hidden="true">
+            <span>Symbol</span>
+            <span>Last</span>
+            <span>Chg</span>
+          </div>
+          <div id="wlRows"></div>
+          <p class="empty" id="wlEmpty" hidden></p>
+        </div>
+      </section>
+      <section class="wlAuto railSec" id="wlAuto" aria-labelledby="wlAutoTitle">
+        <button type="button" class="wlAuto__head railSec__toggle" id="wlAutoToggle"
+                aria-expanded="true" aria-controls="wlAutoBody">
+          <span class="wlAuto__icon" data-icon="zap" data-icon-size="13" aria-hidden="true"></span>
+          <span class="wlAuto__title" id="wlAutoTitle">Auto setups</span>
+          <span class="wlAuto__count" id="autoSetupsCount" hidden></span>
+          <span class="wlAuto__live" title="Refreshed every minute"><i aria-hidden="true"></i>Live</span>
+          <span class="railSec__chevron" data-icon="chevron-down" aria-hidden="true"></span>
+        </button>
+        <div class="railSec__body wlAuto__body" id="wlAutoBody">
+          <p class="wlAuto__desc">Deterministic pending entries from your watchlist, refreshed every minute.</p>
+          <div id="autoSetups" class="wlAuto__list" aria-live="polite"></div>
+        </div>
+        <div class="railGrip" id="railResizeAuto" role="separator" aria-orientation="horizontal"
+             aria-label="Drag to resize Auto setups" title="Drag to resize"></div>
+      </section>
     </div>
     <!--
       The Library: everything the chat agents built, one click to use. Its
@@ -3123,14 +3146,17 @@
       the rail -- the count stays visible, which is the one thing worth
       knowing without expanding it.
     -->
-    <div class="pane libCard" id="libCard">
-      <button type="button" class="libToggle" id="libToggle"
+    <div class="pane libCard railSec" id="libCard">
+      <div class="railGrip" id="railResizeLib" role="separator" aria-orientation="horizontal"
+           aria-label="Drag to resize Library" title="Drag to resize"></div>
+      <button type="button" class="libToggle railSec__toggle" id="libToggle"
               aria-expanded="true" aria-controls="libBody">
+        <span class="libToggle__icon" data-icon="layers" data-icon-size="13" aria-hidden="true"></span>
         <span class="libToggle__title">Library</span>
-        <span id="libCount" class="muted"></span>
-        <span data-icon="chevron-down" aria-hidden="true"></span>
+        <span id="libCount" class="libCount"></span>
+        <span class="libToggle__chevron railSec__chevron" data-icon="chevron-down" aria-hidden="true"></span>
       </button>
-      <div id="libBody">
+      <div class="railSec__body" id="libBody">
         <div class="libFilters" id="libFilters">
           <button type="button" data-filter="all" class="on">All</button>
           <button type="button" data-filter="indicator">Indicators</button>
@@ -3677,7 +3703,7 @@
         <div class="dockPanel ws-code-panel" id="dockCode" hidden>
           <div class="pineHead">
             <div class="pineHead__left">
-              <span class="pineHead__icon" data-icon="code-2" aria-hidden="true"></span>
+              <span class="pineHead__icon" data-icon="code-xml" aria-hidden="true"></span>
               <strong>Pine Editor</strong>
               <span class="pineHead__meta" id="wsCodeWorkspaceName">Select an indicator workspace to view its source.</span>
             </div>

@@ -5,6 +5,8 @@
   const TOKEN_KEY = "atp.token";
   const token = () => localStorage.getItem(TOKEN_KEY) || "";
   let entitled = false;
+  let resetHour = 0;
+  let clockTimer = 0;
 
   async function call(path, options = {}) {
     const headers = Object.assign({ "content-type": "application/json" }, options.headers || {});
@@ -29,6 +31,59 @@
     b.className = "dg-badge" + (cls ? " " + cls : "");
   }
 
+  function clampPct(used, limit) {
+    if (!(limit > 0)) return 0;
+    return Math.max(0, Math.min(100, (used / limit) * 100));
+  }
+
+  function meterState(pct, failed) {
+    if (failed) return "fail";
+    if (pct >= 67) return "warn";
+    return "ok";
+  }
+
+  function setMeter(prefix, used, limit, pct, failed) {
+    const meter = $(prefix + "Meter");
+    if (meter) meter.dataset.state = meterState(pct, failed);
+    const fill = $(prefix + "Fill");
+    if (fill) fill.style.width = pct.toFixed(1) + "%";
+    const pctEl = $(prefix + "Pct");
+    if (pctEl) pctEl.textContent = Math.round(pct) + "%";
+  }
+
+  function setRule(id, state, detail) {
+    const row = $(id);
+    if (!row) return;
+    row.dataset.state = state;
+    const label = row.querySelector(".dg-ruleState");
+    if (label) label.textContent = state === "pass" ? "PASS" : state === "warn" ? "AT RISK" : state === "off" ? "OFF" : "FAILED";
+    if (detail) {
+      const small = row.querySelector("small");
+      if (small) small.textContent = detail;
+    }
+  }
+
+  function startClock() {
+    const tick = () => {
+      const now = new Date();
+      const next = new Date(Date.UTC(
+        now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), resetHour, 0, 0
+      ));
+      if (next.getTime() <= now.getTime()) next.setUTCDate(next.getUTCDate() + 1);
+      const diff = Math.max(0, next.getTime() - now.getTime());
+      const h = Math.floor(diff / 3600000);
+      const m = Math.floor((diff % 3600000) / 60000);
+      const s = Math.floor((diff % 60000) / 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      const countdown = $("dgResetCountdown");
+      if (countdown) countdown.textContent = `${pad(h)}:${pad(m)}:${pad(s)}`;
+      const meta = $("dgResetMeta");
+      if (meta) meta.textContent = `Resets at ${pad(resetHour)}:00 UTC`;
+    };
+    tick();
+    if (!clockTimer) clockTimer = setInterval(tick, 1000);
+  }
+
   function renderState(data) {
     const cfg = data.config;
     const state = data.state;
@@ -43,26 +98,103 @@
       $("dgResetHour").value = cfg.daily_reset_utc_hour;
       $("dgResetNote").textContent = `Daily reset at ${String(cfg.daily_reset_utc_hour).padStart(2, "0")}:00 UTC. Breaches unlock automatically at the next reset; there is no manual override.`;
     }
+    resetHour = cfg ? cfg.daily_reset_utc_hour : 0;
+    startClock();
+
+    const enabled = Boolean(cfg && cfg.enabled);
+    const breached = Boolean(state && state.breached);
+
     setBadge(
-      !entitled ? "Paid plan required" : cfg && cfg.enabled ? (state && state.breached ? "LOCKED" : "GUARD ACTIVE") : "Guard off",
-      !entitled ? "off" : cfg && cfg.enabled ? (state && state.breached ? "off" : "on") : ""
+      !entitled ? "Paid plan required" : enabled ? (breached ? "LOCKED" : "GUARD ACTIVE") : "Guard off",
+      !entitled ? "off" : enabled ? (breached ? "off" : "on") : ""
     );
     $("dgUpgrade").hidden = entitled;
     $("dgGrid").hidden = !entitled;
-    $("dgDay").textContent = state ? state.day_key : "";
-    $("dgRealized").textContent = state ? `${Number(state.realized_r).toFixed(2)}R` : "0.00R";
-    $("dgRealized").className = state && state.realized_r <= -(cfg ? cfg.daily_max_loss_r : 3) ? "bad" : "good";
-    $("dgTrades").textContent = state ? String(state.trade_count) : "0";
-    $("dgConsec").textContent = state ? String(state.consecutive_losses) : "0";
-    $("dgLocked").textContent = state && state.breached ? "YES" : "NO";
-    $("dgLocked").className = state && state.breached ? "bad" : "good";
+
+    const statusText = $("dgStatusText");
+    const statusDot = $("dgStatusDot");
+    if (statusText) {
+      statusText.textContent = !enabled
+        ? "Guard is off — no rules are enforced"
+        : breached
+          ? "Trading is locked until the next daily reset"
+          : "Protected — rules are enforced on every bot";
+    }
+    if (statusDot) statusDot.dataset.state = !enabled ? "off" : breached ? "fail" : "ok";
+
+    $("dgDay").textContent = state && state.day_key ? state.day_key : "—";
+    const realized = state ? Number(state.realized_r) : 0;
+    const trades = state ? Number(state.trade_count) : 0;
+    const consec = state ? Number(state.consecutive_losses) : 0;
+    const maxLoss = cfg ? Number(cfg.daily_max_loss_r) : 3;
+    const maxTrades = cfg ? Number(cfg.max_trades_per_day) : 8;
+    const maxConsec = cfg ? Number(cfg.max_consecutive_losses) : 3;
+
+    $("dgRealized").textContent = `${realized >= 0 ? "+" : ""}${realized.toFixed(2)}R`;
+    $("dgRealized").className = realized < 0 ? "bad" : "good";
+    $("dgTrades").textContent = String(trades);
+    $("dgConsec").textContent = String(consec);
+    $("dgLocked").textContent = breached ? "YES" : "NO";
+    $("dgLocked").className = breached ? "bad" : "good";
+
+    // Daily loss budget.
+    const lossUsed = Math.max(0, -realized);
+    const lossPct = clampPct(lossUsed, maxLoss);
+    const lossFailed = lossUsed >= maxLoss;
+    $("dgLossUsed").textContent = `${lossUsed.toFixed(2)}R`;
+    $("dgLossLimit").textContent = `${maxLoss.toFixed(2)}R`;
+    setMeter("dgLoss", lossUsed, maxLoss, lossPct, lossFailed);
+    $("dgLossRemaining").textContent = lossFailed
+      ? "Daily loss limit reached"
+      : `${(maxLoss - lossUsed).toFixed(2)}R loss room left`;
+
+    // Trade budget.
+    const tradesPct = clampPct(trades, maxTrades);
+    const tradesFailed = trades >= maxTrades;
+    $("dgTradesUsed").textContent = String(trades);
+    $("dgTradesLimit").textContent = String(maxTrades);
+    setMeter("dgTrades", trades, maxTrades, tradesPct, tradesFailed);
+    $("dgTradesRemaining").textContent = tradesFailed
+      ? "Daily trade limit reached"
+      : `${maxTrades - trades} trade${maxTrades - trades === 1 ? "" : "s"} left`;
+
+    // Consecutive loss budget.
+    const consecPct = clampPct(consec, maxConsec);
+    const consecFailed = consec >= maxConsec;
+    $("dgConsecUsed").textContent = String(consec);
+    $("dgConsecLimit").textContent = String(maxConsec);
+    setMeter("dgConsec", consec, maxConsec, consecPct, consecFailed);
+    $("dgConsecRemaining").textContent = consecFailed
+      ? "Loss-streak limit reached"
+      : `${maxConsec - consec} more loss${maxConsec - consec === 1 ? "" : "es"} before lock`;
+
+    // Rule checklist.
+    const active = enabled;
+    setRule("dgRuleLoss", !active ? "off" : lossFailed ? "fail" : lossPct >= 67 ? "warn" : "pass",
+      `${lossUsed.toFixed(2)}R of ${maxLoss.toFixed(2)}R used`);
+    setRule("dgRuleTrades", !active ? "off" : tradesFailed ? "fail" : tradesPct >= 67 ? "warn" : "pass",
+      `${trades} of ${maxTrades} trades used`);
+    setRule("dgRuleConsec", !active ? "off" : consecFailed ? "fail" : consecPct >= 67 ? "warn" : "pass",
+      `${consec} of ${maxConsec} losses reached`);
+    if (cfg) {
+      const panicDetail = $("dgRulePanicDetail");
+      if (panicDetail) {
+        panicDetail.textContent = `${cfg.panic_max_trades} trades inside ${cfg.panic_window_sec}s triggers a lock`;
+      }
+    }
+    setRule("dgRulePanic", !active ? "off" : breached && state.breach_code === "PANIC_TRADING" ? "fail" : "pass",
+      null);
+
     if (state && state.breach_reason) {
       $("dgReason").textContent = state.breach_reason;
       $("dgReason").hidden = false;
     } else {
       $("dgReason").hidden = true;
     }
+
     const events = Array.isArray(data.events) ? data.events : [];
+    const countEl = $("dgEventCount");
+    if (countEl) countEl.textContent = `${events.length} event${events.length === 1 ? "" : "s"}`;
     const box = $("dgEvents");
     box.replaceChildren();
     if (!events.length) {
@@ -148,5 +280,6 @@
   });
 
   $("dgRefresh").addEventListener("click", refresh);
+  startClock();
   refresh();
 })();

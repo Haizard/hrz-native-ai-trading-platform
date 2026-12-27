@@ -9242,18 +9242,18 @@ function setActive(pane) {
 /// back to the generic chart mark, so a new group is an odd icon rather than a
 /// blank square.
 const TOOL_GROUP_ICONS = {
-  lines: "trending-up",
-  channels: "align-horizontal-justify-center",
-  pitchforks: "git-branch",
+  lines: "route",
+  channels: "columns-2",
+  pitchforks: "git-fork",
   shapes: "shapes",
-  fibonacci: "pencil-ruler",
+  fibonacci: "ratio",
   gann: "grid",
-  patterns: "diamond",
+  patterns: "component",
   elliott: "activity",
   cyclic: "repeat",
-  measurement: "ruler",
+  measurement: "move-diagonal",
   positions: "square",
-  annotation: "sticky-note",
+  annotation: "square-pen",
 };
 
 /// An icon for the rail, with a lettered fallback: a sprite that failed to load
@@ -9282,75 +9282,75 @@ const TOOL_ICONS = {
   vline: "move-vertical",
   crossline: "crosshair",
   infoline: "info",
-  regression: "activity",
+  regression: "chart-line",
   arrow: "arrow-up-right",
-  arrow_mark_up: "arrow-up-right",
-  arrow_mark_down: "arrow-down-right",
-  angle: "trending-up",
-  rect: "square",
-  demand_zone: "rectangle-horizontal",
-  supply_zone: "rectangle-horizontal",
+  arrow_mark_up: "arrow-up",
+  arrow_mark_down: "arrow-down",
+  angle: "drafting-compass",
+  rect: "square-dashed",
+  demand_zone: "arrow-up-from-line",
+  supply_zone: "arrow-down-to-line",
   take_profit_zone: "target",
-  arc: "circle",
+  arc: "circle-dashed",
   circle: "circle",
   triangle: "triangle",
-  rotated_rect: "square",
-  ellipse: "circle",
+  rotated_rect: "rotate-cw",
+  ellipse: "egg",
   polyline: "pen-line",
-  curve: "pen-line",
+  curve: "spline",
   double_curve: "waves",
   brush: "brush",
   highlighter: "highlighter",
   fib: "pencil-ruler",
-  fib_extension: "pencil-ruler",
-  trend_fib_extension: "pencil-ruler",
-  trend_fib_time: "pencil-ruler",
+  fib_extension: "chevrons-right",
+  trend_fib_extension: "chart-spline",
+  trend_fib_time: "calendar-range",
   fib_time_zone: "calendar-days",
-  fib_channel: "pencil-ruler",
-  fib_fan: "pencil-ruler",
-  pitchfan: "pencil-ruler",
-  fib_arcs: "pencil-ruler",
-  fib_circles: "circle",
-  fib_spiral: "pencil-ruler",
-  fib_wedge: "pencil-ruler",
-  gann_box: "grid",
-  gann_fan: "grid",
-  gann_square: "grid",
-  gann_square_fixed: "grid",
-  xabcd: "diamond",
+  fib_channel: "columns-3",
+  fib_fan: "fan",
+  pitchfan: "radar",
+  fib_arcs: "orbit",
+  fib_circles: "circle-dot",
+  fib_spiral: "rotate-ccw",
+  fib_wedge: "chevrons-up",
+  gann_box: "box",
+  gann_fan: "compass",
+  gann_square: "grid-2x2",
+  gann_square_fixed: "layout-grid",
+  xabcd: "pentagon",
   abcd_pattern: "diamond",
-  cypher: "diamond",
-  head_shoulders: "activity",
-  three_drives: "activity",
-  triangle_pattern: "triangle",
-  elliott_impulse: "activity",
-  elliott_correction: "activity",
-  elliott_triangle: "triangle",
-  elliott_double_combo: "activity",
-  elliott_triple_combo: "activity",
-  cyclic_lines: "repeat",
-  time_cycles: "calendar-days",
-  sine_line: "waves",
-  price_range: "ruler",
-  date_range: "calendar-days",
-  forecast: "trending-up",
-  fixed_range_vp: "layers",
-  anchored_vp: "layers",
-  anchored_vwap: "activity",
+  cypher: "hexagon",
+  head_shoulders: "person-standing",
+  three_drives: "chevrons-down",
+  triangle_pattern: "play",
+  elliott_impulse: "move-up",
+  elliott_correction: "move-down",
+  elliott_triangle: "traffic-cone",
+  elliott_double_combo: "combine",
+  elliott_triple_combo: "merge",
+  cyclic_lines: "refresh-ccw",
+  time_cycles: "calendar-clock",
+  sine_line: "audio-waveform",
+  price_range: "arrow-up-down",
+  date_range: "calendar",
+  forecast: "chart-no-axes-combined",
+  fixed_range_vp: "chart-column",
+  anchored_vp: "anchor",
+  anchored_vwap: "chart-no-axes-column",
   measure: "ruler",
-  dateprice_range: "ruler",
+  dateprice_range: "scan",
   channel: "align-horizontal-justify-center",
-  disjoint_channel: "align-horizontal-justify-center",
-  flat_top_bottom: "align-horizontal-justify-center",
+  disjoint_channel: "ungroup",
+  flat_top_bottom: "align-vertical-justify-center",
   pitchfork: "git-branch",
-  schiff_pitchfork: "git-branch",
-  modified_schiff_pitchfork: "git-branch",
-  inside_pitchfork: "git-branch",
-  position_long: "arrow-up-right",
-  position_short: "arrow-down-right",
+  schiff_pitchfork: "git-commit-horizontal",
+  modified_schiff_pitchfork: "square-split-horizontal",
+  inside_pitchfork: "git-merge",
+  position_long: "circle-arrow-up",
+  position_short: "circle-arrow-down",
   text_note: "type",
   sticky_note: "sticky-note",
-  callout: "info",
+  callout: "message-square-text",
   price_label: "tag",
   flag_mark: "flag",
   icon_mark: "star",
@@ -11676,21 +11676,53 @@ async function loadAutoSetups() {
   try {
     const res = await api("/auto-setups?active=true&limit=30");
     const setups = res.setups || [];
+    const count = el("autoSetupsCount");
+    if (count) {
+      count.textContent = setups.length ? String(setups.length) : "";
+      count.hidden = !setups.length;
+    }
+    const price = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(2) : "—";
+    };
     host.innerHTML = setups.length
       ? setups
-          .map(
-            (setup) => `<div class="watchRow" style="flex-direction:column;align-items:flex-start">
-              <div class="watchRowMain"><span class="wlSym">${escapeHtml(setup.symbol)}</span>
-                <span class="status pass">${escapeHtml(setup.status)}</span>
-                <span class="muted">${escapeHtml(setup.direction)} · ${setup.timeframe}</span></div>
-              <span class="muted">entry ${Number(setup.entry_low).toFixed(2)}–${Number(setup.entry_high).toFixed(2)}
-                · stop ${Number(setup.stop_low).toFixed(2)} · target ${Number(setup.target_high).toFixed(2)}</span>
-            </div>`
-          )
+          .map((setup) => {
+            const dir = String(setup.direction || "").toLowerCase();
+            const bearish = dir.startsWith("bear") || dir.startsWith("short");
+            const status = String(setup.status || "Pending");
+            const statusKey = status.toLowerCase().replace(/[^a-z]/g, "");
+            return `<article class="setupCard ${bearish ? "is-short" : "is-long"}">
+              <header class="setupCard__head">
+                <span class="setupCard__sym">${escapeHtml(setup.symbol)}</span>
+                <span class="setupCard__tf">${escapeHtml(setup.timeframe || "")}</span>
+                <span class="setupCard__dir">${bearish ? "Short" : "Long"}</span>
+              </header>
+              <div class="setupCard__levels">
+                <div class="setupLevel setupLevel--entry"><span>Entry</span><b>${price(setup.entry_low)}–${price(setup.entry_high)}</b></div>
+                <div class="setupLevel setupLevel--stop"><span>Stop</span><b>${price(setup.stop_low)}</b></div>
+                <div class="setupLevel setupLevel--target"><span>Target</span><b>${price(setup.target_high)}</b></div>
+              </div>
+              <footer class="setupCard__foot">
+                <span class="setupCard__status status-${statusKey}"><i aria-hidden="true"></i>${escapeHtml(status)}</span>
+                <span class="setupCard__hint">${escapeHtml(setup.direction || "")}</span>
+              </footer>
+            </article>`;
+          })
           .join("")
-      : `<p class="empty">No pending setups. The engine scans your watchlist every minute.</p>`;
+      : `<div class="wlAuto__empty">
+          <span class="wlAuto__emptyIcon" data-icon="radar" data-icon-size="17" aria-hidden="true"></span>
+          <p><strong>No pending setups</strong><span>The engine scans your watchlist every minute.</span></p>
+        </div>`;
+    paintIcons(host);
   } catch {
-    host.innerHTML = `<p class="muted">Auto setups unavailable.</p>`;
+    const count = el("autoSetupsCount");
+    if (count) count.hidden = true;
+    host.innerHTML = `<div class="wlAuto__empty">
+      <span class="wlAuto__emptyIcon" data-icon="warning" data-icon-size="17" aria-hidden="true"></span>
+      <p><strong>Auto setups unavailable</strong><span>Check the connection and try again.</span></p>
+    </div>`;
+    paintIcons(host);
   }
 }
 
@@ -12543,11 +12575,13 @@ function renderLibrary() {
   const shown = libItems.filter((i) => libFilter === "all" || i.type === libFilter);
   el("libEmpty").hidden = shown.length > 0;
   el("libCount").textContent = libItems.length ? `${libItems.length}` : "";
+  const glyph = { indicator: "activity", skill: "sparkles", strategy: "target" };
   el("libRows").innerHTML = shown.map((i) => {
     // Shipped skills are the deployment's, not the user's: they get no delete.
     const deletable = !(i.type === "skill" && !i.owned);
     return `
     <div class="libRow" data-type="${i.type}" data-id="${i.id}" title="${i.type === "indicator" ? "Attach to the active chart" : i.type === "skill" ? "Pin for the next question" : "Load as the working draft"}">
+      <span class="libGlyph" data-icon="${glyph[i.type] || "circle"}" data-icon-size="13" aria-hidden="true"></span>
       <div class="libBody">
         <div class="libName">${escapeHtml(i.name)}</div>
         <div class="libMeta">${escapeHtml(i.meta || "")}</div>
@@ -12556,6 +12590,7 @@ function renderLibrary() {
       ${deletable ? `<button type="button" class="libDel" title="Delete this ${i.type}" aria-label="Delete ${escapeHtml(i.name)}">×</button>` : ""}
     </div>`;
   }).join("");
+  paintIcons(el("libRows"));
 }
 
 /// The × on a library row. Indicators, skills and strategies each have their
@@ -15300,7 +15335,6 @@ function renderWatchlist() {
   const empty = el("wlEmpty");
   const tags = el("wlTags");
   const favorites = watchlistFavorites();
-  const favoriteSet = new Set(favorites);
   const rows = watchlistRows();
   // The clear affordance exists only while a query stands: a button for a
   // state that cannot happen is noise above the list.
@@ -15336,7 +15370,7 @@ function renderWatchlist() {
   if (!rows.length) {
     empty.textContent = watchlistSearch
       ? `nothing on the venue matches "${watchlistSearch.query}".`
-      : "star a row to pin it here, or search every symbol the venue lists.";
+      : "Search every symbol the venue lists to find an instrument.";
   }
 
   // The meta row is one line in a narrow rail, so it says the count and the
@@ -15366,26 +15400,8 @@ function renderWatchlist() {
     // arrows before a single number is read.
     if (up !== null) line.dataset.dir = up ? "up" : "down";
 
-    const star = document.createElement("button");
-    star.type = "button";
-    star.className = "star";
-    star.setAttribute("aria-pressed", String(favoriteSet.has(row.symbol)));
-    // A real glyph, styled by `aria-pressed` below, so the rail reads the same
-    // as every other icon control instead of mixing in two Unicode star chars.
-    if (window.HRZUI && HRZUI.icon) star.appendChild(HRZUI.icon("star", { size: 14 }));
-    else star.textContent = favoriteSet.has(row.symbol) ? "★" : "☆";
-    star.title = favoriteSet.has(row.symbol) ? "remove from favorites" : "add to favorites";
-    // Not a click on the row: charting and favoriting are different intents
-    // about the same row, so one must not trigger the other.
-    star.onclick = (event) => {
-      event.stopPropagation();
-      toggleFavorite(row.symbol);
-      renderWatchlist();
-    };
-
-    // The row's body is a button of its own rather than the row being one:
-    // the star is a second control beside it, and a button inside a button is
-    // not reachable by a keyboard or announced by a screen reader.
+    // The row's body is the button: each symbol now shows its own asset icon,
+    // so the separate star control is gone and the row is one target.
     const main = document.createElement("button");
     main.type = "button";
     main.className = "watchRowMain";
@@ -15405,13 +15421,14 @@ function renderWatchlist() {
     monogram.className = "wlAssetMonogram";
     monogram.hidden = true;
     monogram.textContent = (baseSymbol || row.symbol).replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase();
+    monogram.style.background = symbolBrandColor(String(baseSymbol || row.symbol).toUpperCase());
     icon.onerror = () => { icon.remove(); monogram.hidden = false; };
     sym.append(icon);
     sym.append(monogram);
     const symbolName = document.createElement("span");
+    symbolName.className = "wlSymName";
     symbolName.textContent = row.symbol;
     sym.append(symbolName);
-    sym.textContent = row.symbol;
     if (row.trading === false) sym.title = "the venue is not currently accepting orders for this symbol";
 
     const price = document.createElement("span");
@@ -15453,7 +15470,7 @@ function renderWatchlist() {
       line.classList.add("active");
       main.setAttribute("aria-current", "true");
     }
-    line.append(star, main);
+    line.append(main);
     rowsEl.appendChild(line);
   }
 }
@@ -15524,21 +15541,26 @@ async function setSymbolWatch(symbol, enabled) {
 
 /// The panel version of the watchlist: search venue symbols and watch them.
 let watchPanelQuery = "";
+const SYMBOL_BRAND_COLORS = {
+  BTC: "#f7931a", ETH: "#627eea", BNB: "#f0b90b", SOL: "#14f195", XRP: "#23292f",
+  ADA: "#0033ad", DOGE: "#c2a633", AVAX: "#e84142", LINK: "#375bd2", DOT: "#e6007a",
+  MATIC: "#8247e5", LTC: "#345d9d", TRX: "#eb0029", TON: "#0098ea", ATOM: "#2e3148",
+};
+/// Brand colour for a symbol base, or a stable hashed hue for anything else.
+function symbolBrandColor(base) {
+  let hash = 0;
+  for (const char of base) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return SYMBOL_BRAND_COLORS[base] || `hsl(${hash % 360} 62% 48%)`;
+}
+
 /// A deterministic, offline icon for a symbol. Brand colours for the common
 /// assets; a hashed hue for everything else. No external image host is needed,
 /// so the panel renders identically online and offline.
 function symbolIcon(symbol) {
-  const colors = {
-    BTC: "#f7931a", ETH: "#627eea", BNB: "#f0b90b", SOL: "#14f195", XRP: "#23292f",
-    ADA: "#0033ad", DOGE: "#c2a633", AVAX: "#e84142", LINK: "#375bd2", DOT: "#e6007a",
-    MATIC: "#8247e5", LTC: "#345d9d", TRX: "#eb0029", TON: "#0098ea", ATOM: "#2e3148",
-  };
   const root = String(symbol || "?").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const base = root.replace(/(USDT|USDC|BUSD|FDUSD|TUSD)$/, "") || root || "?";
   const label = base.slice(0, 3);
-  let hash = 0;
-  for (const char of base) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  const color = colors[base] || `hsl(${hash % 360} 62% 48%)`;
+  const color = symbolBrandColor(base);
   return `<span class="wlIcon" style="--icon:${color}" aria-hidden="true">${escapeHtml(label)}</span>`;
 }
 
@@ -15645,19 +15667,69 @@ function wireWatchlist() {
     runWatchlistSearch("");
     input.focus();
   });
-  // The Library starts open: a library nobody has opened is a library nobody
-  // knows is there. Collapsed, the header stays -- its count is the one thing
-  // worth seeing without expanding it.
-  const libToggle = el("libToggle");
-  if (libToggle) {
-    libToggle.addEventListener("click", () => {
-      const body = el("libBody");
+  // Rail sections (Symbols, Auto setups, Library) collapse to their header
+  // and back, and each keeps its own dragged height in localStorage.
+  const rail = el("sideWatch");
+  function wireRailCollapse(toggleId, bodyId) {
+    const toggle = el(toggleId);
+    const body = el(bodyId);
+    if (!toggle || !body) return;
+    toggle.addEventListener("click", () => {
       const opening = body.hidden;
       body.hidden = !opening;
-      libToggle.setAttribute("aria-expanded", String(opening));
-      libToggle.classList.toggle("is-collapsed", !opening);
+      toggle.setAttribute("aria-expanded", String(opening));
+      toggle.classList.toggle("is-collapsed", !opening);
+      const section = toggle.closest(".railSec");
+      if (section) section.classList.toggle("is-collapsed", !opening);
     });
   }
+  wireRailCollapse("wlSymbolsToggle", "wlSymbolsBody");
+  wireRailCollapse("wlAutoToggle", "wlAutoBody");
+  wireRailCollapse("libToggle", "libBody");
+
+  function wireRailResize(gripId, varName, key, bodyId) {
+    const grip = el(gripId);
+    const body = el(bodyId);
+    if (!grip || !body) return;
+    try {
+      const saved = Number(localStorage.getItem(key));
+      if (saved > 0 && rail) rail.style.setProperty(varName, `${saved}px`);
+    } catch { /* private mode: the default height still applies */ }
+    let active = false;
+    let startY = 0;
+    let startH = 0;
+    const clampH = (h) => {
+      const railH = rail ? rail.getBoundingClientRect().height : 600;
+      return Math.max(72, Math.min(Math.max(120, railH - 220), h));
+    };
+    grip.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType !== "touch") return;
+      active = true;
+      startY = event.clientY;
+      startH = body.getBoundingClientRect().height;
+      grip.setPointerCapture?.(event.pointerId);
+      document.body.classList.add("railResizing");
+      event.preventDefault();
+    });
+    grip.addEventListener("pointermove", (event) => {
+      if (!active) return;
+      const next = clampH(startH + (startY - event.clientY));
+      if (rail) rail.style.setProperty(varName, `${next}px`);
+    });
+    const end = (event) => {
+      if (!active) return;
+      active = false;
+      grip.releasePointerCapture?.(event.pointerId);
+      document.body.classList.remove("railResizing");
+      try {
+        localStorage.setItem(key, String(Math.round(body.getBoundingClientRect().height)));
+      } catch { /* private mode: nothing to save */ }
+    };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+  }
+  wireRailResize("railResizeAuto", "--auto-h", "hrz.rail.autoH", "wlAutoBody");
+  wireRailResize("railResizeLib", "--lib-h", "hrz.rail.libH", "libBody");
 
   // Panel watchlist: searching and watching are delegated because the rows are
   // rebuilt on every render.

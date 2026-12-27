@@ -125,24 +125,93 @@ const MAP = {
   "trending-down": "trending-down",
   "rotate-ccw": "rotate-ccw",
   "rotate-cw": "rotate-cw",
+  // Top navigator and chart tools: each button gets its own representative mark.
+  "messages-square": "messages-square",
+  shield: "shield",
+  "move-up-right": "move-up-right",
+  "chart-line": "chart-line",
+  "arrow-down": "arrow-down",
+  "drafting-compass": "drafting-compass",
+  "square-dashed": "square-dashed",
+  "arrow-up-from-line": "arrow-up-from-line",
+  "arrow-down-to-line": "arrow-down-to-line",
+  "circle-dashed": "circle-dashed",
+  egg: "egg",
+  spline: "spline",
+  "chevrons-right": "chevrons-right",
+  "chart-spline": "chart-spline",
+  "calendar-range": "calendar-range",
+  "columns-3": "columns-3",
+  fan: "fan",
+  radar: "radar",
+  orbit: "orbit",
+  "circle-dot": "circle-dot",
+  box: "box",
+  compass: "compass",
+  "grid-2x2": "grid-2x2",
+  "layout-grid": "layout-grid",
+  pentagon: "pentagon",
+  hexagon: "hexagon",
+  component: "component",
+  "person-standing": "person-standing",
+  "chevrons-up": "chevrons-up",
+  "chevrons-down": "chevrons-down",
+  "move-up": "move-up",
+  "move-down": "move-down",
+  "traffic-cone": "traffic-cone",
+  combine: "combine",
+  merge: "merge",
+  "refresh-ccw": "refresh-ccw",
+  "calendar-clock": "calendar-clock",
+  "audio-waveform": "audio-waveform",
+  "arrow-up-down": "arrow-up-down",
+  calendar: "calendar",
+  "chart-no-axes-combined": "chart-no-axes-combined",
+  "chart-column": "chart-column",
+  anchor: "anchor",
+  "chart-no-axes-column": "chart-no-axes-column",
+  "move-diagonal": "move-diagonal",
+  scan: "scan",
+  ungroup: "ungroup",
+  "align-vertical-justify-center": "align-vertical-justify-center",
+  "git-fork": "git-fork",
+  "git-commit-horizontal": "git-commit-horizontal",
+  "git-merge": "git-merge",
+  "circle-arrow-up": "circle-arrow-up",
+  "circle-arrow-down": "circle-arrow-down",
+  "message-square-text": "message-square-text",
+  route: "route",
+  "columns-2": "columns-2",
+  ratio: "ratio",
+  "square-pen": "square-pen",
+  pencil: "pencil",
+  "code-xml": "code-xml",
+  "square-split-horizontal": "square-split-horizontal",
 };
 
 const missing = [];
-const entries = [];
-for (const [name, file] of Object.entries(MAP)) {
-  const response = await fetch(`${BASE}/${file}.svg`);
-  if (!response.ok) {
-    missing.push(`${name} (${file})`);
-    continue;
+const list = Object.entries(MAP);
+const bodies = new Array(list.length);
+let next = 0;
+async function worker() {
+  while (next < list.length) {
+    const index = next++;
+    const [name, file] = list[index];
+    const response = await fetch(`${BASE}/${file}.svg`);
+    if (!response.ok) {
+      missing.push(`${name} (${file})`);
+      continue;
+    }
+    const svg = await response.text();
+    bodies[index] = svg
+      .replace(/^[\s\S]*?<svg[^>]*>/, "")
+      .replace(/<\/svg>[\s\S]*$/, "")
+      .replace(/\s*\n\s*/g, "")
+      .trim();
   }
-  const svg = await response.text();
-  const body = svg
-    .replace(/^[\s\S]*?<svg[^>]*>/, "")
-    .replace(/<\/svg>[\s\S]*$/, "")
-    .replace(/\s*\n\s*/g, "")
-    .trim();
-  entries.push([name, body]);
 }
+await Promise.all(Array.from({ length: 12 }, worker));
+const entries = list.map(([name], i) => [name, bodies[i]]).filter(([, body]) => body !== undefined);
 if (missing.length) {
   console.error(`Lucide ${VERSION} is missing: ${missing.join(", ")}`);
   process.exit(1);
