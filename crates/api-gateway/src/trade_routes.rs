@@ -257,7 +257,7 @@ async fn deriv_adapter_for(
     database: &db::Database,
     user: &UserContext,
     code: &'static str,
-    _multiplier: f64,
+    multiplier: f64,
     broker_account_id: Option<&str>,
 ) -> Result<trading_engine::deriv::DerivAdapter, ApiError> {
     let vault = state.vault.as_ref().ok_or_else(|| {
@@ -283,7 +283,7 @@ async fn deriv_adapter_for(
         .map_err(|e| {
             ApiError::unavailable(format!("the stored credential could not be opened: {e}"))
         })?;
-    let adapter = trading_engine::deriv::DerivAdapter::new(
+    let mut adapter = trading_engine::deriv::DerivAdapter::new(
         ::market_data::deriv_trade::DerivTradingGateway::from_env(),
         selection.account_id,
         credentials.key().to_string(),
@@ -291,6 +291,11 @@ async fn deriv_adapter_for(
         selection.currency,
     )
     .with_environment(selection.environment);
+    // A manual order's chosen ladder rung must actually be the multiplier sent
+    // to the venue; 0.0 means "use the adapter default".
+    if multiplier > 0.0 {
+        adapter = adapter.with_leverage(multiplier);
+    }
     Ok(adapter)
 }
 
