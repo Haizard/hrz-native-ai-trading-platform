@@ -198,6 +198,48 @@ pub struct OpenContract {
     /// The venue's short display name, when reported.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Bid / early-sell price alias some replies use instead of `sell_price`.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub bid_price: Option<f64>,
+    /// Expiry time, unix seconds, when the venue reports one.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub date_expiry: Option<i64>,
+    /// Profit as a percentage of stake, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub profit_percentage: Option<f64>,
+    /// Limit orders attached to the contract (take profit / stop loss), when
+    /// the venue reports them. Multipliers may not have them set.
+    #[serde(default)]
+    pub limit_order: Option<LimitOrder>,
+}
+
+/// Limit orders attached to an open contract.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct LimitOrder {
+    /// Take-profit trigger/value reported by the venue (shape varies).
+    #[serde(default)]
+    pub take_profit: Option<LimitOrderLevel>,
+    /// Stop-loss trigger/value reported by the venue (shape varies).
+    #[serde(default)]
+    pub stop_loss: Option<LimitOrderLevel>,
+}
+
+/// One limit-order level. Deriv replies may include `order_amount` and/or
+/// display/value fields; we keep the useful numbers.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct LimitOrderLevel {
+    /// The order amount/value when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub order_amount: Option<f64>,
+    /// Some replies expose `value` / trigger price.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub value: Option<f64>,
+    /// Display name/value.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Order id/reference when present.
+    #[serde(default)]
+    pub order_date: Option<i64>,
 }
 
 /// Accept an optional contract id encoded as a JSON number or decimal string.

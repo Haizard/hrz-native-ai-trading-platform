@@ -13068,7 +13068,7 @@ function ttCancelOrder(at) {
 // session at the venue, so there is no reason to keep it warm for a page nobody
 // is looking at. Nothing here is fake data: each row is a venue portfolio
 // contract, and failures stay visible as failures instead of an empty list.
-const LIVE_PORTFOLIO_POLL_MS = 8000;
+const LIVE_PORTFOLIO_POLL_MS = 5000;
 const livePortfolio = {
   rows: [],
   errors: [],
@@ -13090,6 +13090,52 @@ function derivShortSymbol(symbol) {
   return raw.replace(/^DERIV:/i, "");
 }
 
+function derivEntryPrice(pos) {
+  const direct = Number(pos.entry_spot ?? pos.entry_tick);
+  if (Number.isFinite(direct) && direct > 0) return { value: direct, estimated: false };
+  // Fallback estimate from mark, stake, multiplier and profit when venue omits
+  // the entry price. This keeps the chart anchored instead of silently dropping
+  // the opening line; label marks it as estimated.
+  const current = Number(pos.current_spot);
+  const profit = Number(pos.profit);
+  const stake = Number(pos.buy_price);
+  const mult = Number(pos.multiplier);
+  const side = pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
+  if (!Number.isFinite(current) || current <= 0) return { value: null, estimated: false };
+  if (!Number.isFinite(profit) || !Number.isFinite(stake) || stake <= 0) return { value: null, estimated: false };
+  if (!Number.isFinite(mult) || mult <= 0) return { value: null, estimated: false };
+  const dir = side === "sell" ? -1 : 1;
+  const denom = 1 + (profit / (stake * mult * dir));
+  if (!Number.isFinite(denom) || Math.abs(denom) < 1e-9) return { value: null, estimated: false };
+  const entry = current / denom;
+  if (!Number.isFinite(entry) || entry <= 0) return { value: null, estimated: false };
+  return { value: entry, estimated: true };
+}
+
+function derivIndicativePnl(pos) {
+  const stake = Number(pos.buy_price);
+  const mult = Number(pos.multiplier);
+  const entry = Number(pos.entry_spot ?? pos.entry_tick);
+  const current = Number(pos.current_spot);
+  const side = pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
+  if (!Number.isFinite(stake) || stake <= 0) return null;
+  if (!Number.isFinite(mult) || mult <= 0) return null;
+  if (!Number.isFinite(entry) || entry <= 0) return null;
+  if (!Number.isFinite(current) || current <= 0) return null;
+  const dir = side === "sell" ? -1 : 1;
+  const raw = stake * mult * ((current - entry) / entry) * dir;
+  // Loss is capped at stake for multipliers; profit is not capped the same way.
+  return Math.max(-stake, raw);
+}
+
+function derivDisplayPnl(pos) {
+  const pnl = pos.profit == null ? null : Number(pos.profit);
+  if (pnl !== null && Number.isFinite(pnl)) return { value: pnl, estimated: false };
+  const est = derivIndicativePnl(pos);
+  if (est !== null && Number.isFinite(est)) return { value: est, estimated: true };
+  return { value: null, estimated: false };
+}
+
 function livePositionsForSymbol(symbol) {
   const wanted = String(symbol || "").toUpperCase();
   if (!wanted) return [];
@@ -13104,20 +13150,23 @@ function livePositionsForSymbol(symbol) {
 function livePositionOverlaysFor(symbol) {
   const overlays = [];
   for (const pos of livePositionsForSymbol(symbol)) {
-    const entry = Number(pos.entry_spot ?? pos.entry_tick);
+    const entryInfo = derivEntryPrice(pos);
+    const entry = entryInfo.value;
     if (!Number.isFinite(entry) || entry <= 0) continue;
     const current = Number(pos.current_spot);
     const hasCurrent = Number.isFinite(current) && current > 0;
     const side =
       pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
     const mult = Number(pos.multiplier);
-    const pnl = pos.profit == null ? null : Number(pos.profit);
+    const pnlInfo = derivDisplayPnl(pos);
+    const pnl = pnlInfo.value;
     const parts = [
       side === "sell" ? "SHORT" : "LONG",
       Number.isFinite(mult) && mult > 0 ? `${mult}x` : null,
       `#${pos.contract_id}`,
+      entryInfo.estimated ? "entry~" : null,
       pnl !== null && Number.isFinite(pnl)
-        ? `${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}`
+        ? `${pnlInfo.estimated ? "~" : ""}${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}`
         : null,
     ].filter(Boolean);
     const span = hasCurrent && Math.abs(current - entry) > 1e-12;
@@ -13128,6 +13177,14 @@ function livePositionOverlaysFor(symbol) {
       band_to: span ? current : null,
       filled: span,
     });
+    const tp = Number(pos.take_profit);
+    if (Number.isFinite(tp) && tp > 0) {
+      overlays.push({ price: tp, label: `TP #${pos.contract_id}`, role: "target" });
+    }
+    const sl = Number(pos.stop_loss);
+    if (Number.isFinite(sl) && sl > 0) {
+      overlays.push({ price: sl, label: `SL #${pos.contract_id}`, role: "stop" });
+    }
   }
   return overlays;
 }
@@ -13164,6 +13221,8 @@ function livePortfolioWanted() {
   return false;
 }
 
+const LIVE_PNL_LAST = new Map();
+
 function paintLivePortfolioDock() {
   const liveRows = el("dockLiveRows");
   if (!liveRows) return;
@@ -13172,32 +13231,45 @@ function paintLivePortfolioDock() {
   let livePnl = 0;
   const html = [];
   for (const pos of rows) {
-    const pnl = pos.profit == null ? null : Number(pos.profit);
+    const pnlInfo = derivDisplayPnl(pos);
+    const pnl = pnlInfo.value;
     if (pnl !== null && Number.isFinite(pnl)) livePnl += pnl;
     const cur = pos.currency || "";
     const side =
       pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
     const mult = Number(pos.multiplier);
-    const entry = Number(pos.entry_spot ?? pos.entry_tick);
+    const entryInfo = derivEntryPrice(pos);
+    const entry = entryInfo.value;
     const now = Number(pos.current_spot);
+    const tp = Number(pos.take_profit);
+    const sl = Number(pos.stop_loss);
     const env = pos.environment ? String(pos.environment).toUpperCase() : "";
     const acct = pos.account_id || "";
     const symbol = pos.symbol
       ? derivShortSymbol(pos.symbol)
       : pos.symbol_code || pos.display_name || pos.longcode || "Deriv contract";
     const stake = pos.buy_price == null ? "-" : `${Number(pos.buy_price).toFixed(2)} ${cur}`.trim();
+    const pnlNum = pnl !== null && Number.isFinite(pnl) ? pnl : null;
+    const lastPnl = LIVE_PNL_LAST.get(String(pos.contract_id));
+    const pnlMove = pnlNum === null || lastPnl == null ? "" : pnlNum > lastPnl ? " upFlash" : pnlNum < lastPnl ? " downFlash" : "";
+    if (pnlNum !== null) LIVE_PNL_LAST.set(String(pos.contract_id), pnlNum);
+    const pct = pos.profit_percentage == null ? null : Number(pos.profit_percentage);
     const pnlText =
-      pnl === null || !Number.isFinite(pnl)
+      pnlNum === null
         ? "-"
-        : `${pnl >= 0 ? "+" : "-"}${Math.abs(pnl).toFixed(2)}${cur ? " " + cur : ""}`;
+        : `${pnlInfo.estimated ? "~" : ""}${pnlNum >= 0 ? "+" : "-"}${Math.abs(pnlNum).toFixed(2)}${cur ? " " + cur : ""}${Number.isFinite(pct) ? ` (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)` : ""}`;
     const canSell = !(pos.is_valid_to_sell != null && Number(pos.is_valid_to_sell) < 1);
+    const expiry = pos.date_expiry ? new Date(Number(pos.date_expiry) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "-";
     html.push(`<div class="dockRow dockRow--live" title="${escapeHtml(pos.longcode || `${symbol} #${pos.contract_id}`)}">
       <span class="mono" title="${escapeHtml(pos.symbol || pos.symbol_code || "")}">${escapeHtml(symbol)} <span class="dockTag ${env === "REAL" ? "real" : "demo"}">${escapeHtml(env || "DERIV")}</span> <span class="muted">${escapeHtml(acct)}</span></span>
       <span class="${side === "buy" ? "up" : "down"}">${side === "buy" ? "LONG" : "SHORT"}${Number.isFinite(mult) && mult > 0 ? " " + mult + "x" : ""}</span>
       <span>${escapeHtml(stake)}</span>
-      <span>${Number.isFinite(entry) && entry > 0 ? fmtPrice(entry) : "-"}</span>
+      <span>${Number.isFinite(entry) && entry > 0 ? `${entryInfo.estimated ? "~" : ""}${fmtPrice(entry)}` : "-"}</span>
       <span>${Number.isFinite(now) && now > 0 ? fmtPrice(now) : "-"}</span>
-      <span class="${pnl === null || !Number.isFinite(pnl) ? "muted" : pnl >= 0 ? "up" : "down"}">${escapeHtml(pnlText)}</span>
+      <span class="mono muted">${Number.isFinite(tp) && tp > 0 ? fmtPrice(tp) : "-"}</span>
+      <span class="mono muted">${Number.isFinite(sl) && sl > 0 ? fmtPrice(sl) : "-"}</span>
+      <span class="${pnlNum === null ? "muted" : pnlNum >= 0 ? "up" : "down"}${pnlMove}">${escapeHtml(pnlText)}</span>
+      <span class="mono muted">${escapeHtml(expiry)}</span>
       <span class="mono muted">#${escapeHtml(pos.contract_id)}</span>
       <button type="button" class="hrz-btn hrz-btn--ghost hrz-btn--sm" data-live-sell="${escapeHtml(pos.contract_id)}" data-broker="${escapeHtml(pos.broker_account_id || "")}" ${canSell ? "" : "disabled"}>Sell</button>
     </div>`);
@@ -13357,12 +13429,18 @@ async function refreshLivePortfolio() {
         r.broker_account_id,
         r.contract_id,
         r.profit,
+        r.profit_percentage,
         r.current_spot,
         r.entry_spot,
+        r.entry_tick,
         r.symbol,
         r.side,
         r.multiplier,
         r.buy_price,
+        r.sell_price,
+        r.take_profit,
+        r.stop_loss,
+        r.date_expiry,
         r.is_valid_to_sell,
         r.account_id,
         r.environment,

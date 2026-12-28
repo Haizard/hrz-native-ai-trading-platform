@@ -119,6 +119,14 @@ pub struct PortfolioEntry {
     pub longcode: Option<String>,
     /// The venue's short display name.
     pub display_name: Option<String>,
+    /// Expiry time, unix seconds, when reported.
+    pub date_expiry: Option<i64>,
+    /// Profit as a percentage of stake, when reported.
+    pub profit_percentage: Option<f64>,
+    /// Take-profit level/value when the venue reports one.
+    pub take_profit: Option<f64>,
+    /// Stop-loss level/value when the venue reports one.
+    pub stop_loss: Option<f64>,
     /// The connected broker row (`/brokers` id) this contract was read from.
     pub broker_account_id: Option<String>,
     /// The selected Deriv loginid on that connection.
@@ -375,6 +383,18 @@ fn portfolio_entry(
         .as_deref()
         .and_then(::market_data::deriv::namespaced_symbol_for);
     let side = deriv_contract_side(contract.contract_type.as_deref());
+    let sell_price = contract.sell_price.or(contract.bid_price);
+    let entry_spot = contract.entry_spot.or(contract.entry_tick);
+    let take_profit = contract
+        .limit_order
+        .as_ref()
+        .and_then(|l| l.take_profit.as_ref())
+        .and_then(|v| v.order_amount.or(v.value));
+    let stop_loss = contract
+        .limit_order
+        .as_ref()
+        .and_then(|l| l.stop_loss.as_ref())
+        .and_then(|v| v.order_amount.or(v.value));
     PortfolioEntry {
         contract_id: contract.contract_id,
         profit: contract.profit,
@@ -385,8 +405,8 @@ fn portfolio_entry(
         contract_type: contract.contract_type,
         side,
         buy_price: contract.buy_price,
-        sell_price: contract.sell_price,
-        entry_spot: contract.entry_spot,
+        sell_price,
+        entry_spot,
         entry_tick: contract.entry_tick,
         current_spot: contract.current_spot,
         multiplier: contract.multiplier,
@@ -395,6 +415,10 @@ fn portfolio_entry(
         currency: contract.currency,
         longcode: contract.longcode,
         display_name: contract.display_name,
+        date_expiry: contract.date_expiry,
+        profit_percentage: contract.profit_percentage,
+        take_profit,
+        stop_loss,
         broker_account_id: Some(context.broker_account_id.clone()),
         account_id: Some(context.account_id.clone()),
         environment: Some(context.environment.clone()),

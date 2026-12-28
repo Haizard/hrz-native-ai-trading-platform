@@ -3679,7 +3679,12 @@
               <span class="spacer"></span>
               <span id="dockLiveStatus" class="muted"></span>
             </div>
-            <div class="dockRows" id="dockLiveRows"></div>
+            <div class="dockRows">
+              <div class="dockRow dockRow--live dockRow--liveHead" aria-hidden="true">
+                <span>Symbol / Account</span><span>Side</span><span>Stake</span><span>Entry</span><span>Current</span><span>TP</span><span>SL</span><span>PnL</span><span>Expiry</span><span>Contract</span><span></span>
+              </div>
+              <div class="dockRows" id="dockLiveRows"></div>
+            </div>
             <p class="empty" id="dockLiveEmpty" hidden>No open Deriv positions.</p>
           </section>
           <section class="dockSection">

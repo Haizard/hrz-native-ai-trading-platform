@@ -1063,7 +1063,89 @@ pub async fn run_once_inner(
                     })
                 }) {
                     Some((_, bar)) => {
-                        if matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
+                        if bot_cfg.venue.eq_ignore_ascii_case("deriv") {
+                            let notional = bot_cfg.capital * (bot_cfg.risk.max_position_pct / 100.0);
+                            let open = portfolio.position_for(symbol).cloned();
+                            // Deriv multipliers are contract entries (MULTUP/MULTDOWN), not spot
+                            // position closes. Only open a MULTUP on a BUY signal when flat.
+                            // Closing existing Deriv contracts requires contract-id sell flow,
+                            // so we fail closed here instead of opening an opposite contract.
+                            let intended_side = match (decision.decision, open.as_ref()) {
+                                (TradeDecision::Buy, None) => Some(platform_algo::OrderSide::Buy),
+                                _ => None,
+                            };
+                            let qty = match (intended_side, open.as_ref()) {
+                                (Some(platform_algo::OrderSide::Buy), None) => notional.max(1.0),
+                                (Some(platform_algo::OrderSide::Sell), Some(_)) => notional.max(1.0),
+                                (Some(platform_algo::OrderSide::Buy), Some(_)) => notional.max(1.0),
+                                _ => 0.0,
+                            };
+                            if let Some(side) = intended_side {
+                                let client_order_id = format!(
+                                    "palgo-deriv-demo-{}-{}-{}-{}-{}",
+                                    bot_key,
+                                    symbol.to_ascii_lowercase(),
+                                    match decision.decision { TradeDecision::Buy => "buy", TradeDecision::Sell => "sell", _ => "na" },
+                                    match side { platform_algo::OrderSide::Buy => "buy", platform_algo::OrderSide::Sell => "sell" },
+                                    bar.bar_close_ns
+                                );
+                                match send_deriv_demo_market_order(&state, bot_cfg.broker_account_ref.as_deref(), symbol, &client_order_id, side, qty).await {
+                                    Ok(sent) => {
+                                        live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
+                                        telegram_activity.push(format!(
+                                            "DERIV DEMO {} {} {} stake {:.2} @ {:.5} · status {} · order {}",
+                                            if open.is_some() { "close" } else { "open" },
+                                            symbol,
+                                            side.as_str(),
+                                            qty,
+                                            bar.close,
+                                            sent.status,
+                                            sent.venue_order_id.as_deref().unwrap_or("pending")
+                                        ));
+                                        if let (Some(db), Some(bot_id), Some(run_id)) = (db.as_ref(), bot_id, run_id) {
+                                            let order_row = db::platform_algo::NewPlatformOrder {
+                                                bot_id,
+                                                run_id: Some(run_id),
+                                                decision_id,
+                                                client_order_id: client_order_id.clone(),
+                                                symbol: symbol.clone(),
+                                                action: match open.as_ref() { Some(_) => "exit".to_string(), None => "entry".to_string() },
+                                                side: match side { platform_algo::OrderSide::Buy => "buy".to_string(), platform_algo::OrderSide::Sell => "sell".to_string() },
+                                                quantity: sent.quantity,
+                                                price: bar.close,
+                                                notional: sent.quantity,
+                                                fee: 0.0,
+                                                status: sent.status.clone(),
+                                                reason: Some("deriv_demo_market_order".to_string()),
+                                                metadata: serde_json::json!({"decision": format!("{:?}", decision.decision), "demo_only": true}),
+                                                filled_at_ns: sent.filled_at_ns,
+                                                execution_mode: "live".to_string(),
+                                                venue_order_id: sent.venue_order_id.clone(),
+                                                live_dry_run: false,
+                                                venue_response: sent.venue_response.clone(),
+                                            };
+                                            if let Err(e) = db::platform_algo::insert_order(db.pool(), &order_row).await {
+                                                errors.push(serde_json::json!({"symbol": symbol, "stage":"deriv_demo_order_persist", "error": format!("{e}")}));
+                                            }
+                                        }
+                                        (
+                                            ExecutionOutcome::blocked(format!("deriv demo order sent: status={} venue_order_id={}", sent.status, sent.venue_order_id.clone().unwrap_or_default())),
+                                            "deriv_demo",
+                                        )
+                                    }
+                                    Err(e) => {
+                                        record_run_error(&state.metrics, "deriv_demo_send");
+                                        record_execution_failure(&state.metrics, "deriv_demo_send");
+                                        (
+                                            ExecutionOutcome::blocked(format!("deriv demo send failed: {e}")),
+                                            "deriv_demo",
+                                        )
+                                    }
+                                }
+                            } else {
+                                (ExecutionOutcome::no_action("no actionable deriv demo order for decision/position state"), "deriv_demo")
+                            }
+                        } else if matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
                             let notional = bot_cfg.capital * (bot_cfg.risk.max_position_pct / 100.0);
                             let gate = platform_algo::live::evaluate_live_gates(
                                 &live_gate_cfg,
@@ -2854,6 +2936,105 @@ fn constraints_cache() -> &'static std::sync::Mutex<std::collections::HashMap<St
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (trading_engine::SymbolConstraints, i64)>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
+async fn send_deriv_demo_market_order(
+    state: &AppState,
+    broker_account_ref: Option<&str>,
+    symbol: &str,
+    client_order_id: &str,
+    side: platform_algo::OrderSide,
+    stake_usd: f64,
+) -> Result<LiveSendResult, String> {
+    if !stake_usd.is_finite() || stake_usd <= 0.0 {
+        return Err("invalid Deriv stake".to_string());
+    }
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| "database unavailable for Deriv platform execution".to_string())?;
+    let vault = state
+        .vault
+        .as_ref()
+        .ok_or_else(|| "BROKER_KEK is not set for Deriv platform execution".to_string())?;
+    let user_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_USER_ID")
+        .map_err(|_| "PLATFORM_ALGO_DERIV_DEMO_USER_ID not set".to_string())?;
+    let broker_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID")
+        .ok()
+        .or_else(|| broker_account_ref.map(str::to_string))
+        .ok_or_else(|| "PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID not set".to_string())?;
+    let user_id = uuid::Uuid::parse_str(user_id_raw.trim()).map_err(|e| format!("invalid PLATFORM_ALGO_DERIV_DEMO_USER_ID: {e}"))?;
+    let broker_id = uuid::Uuid::parse_str(broker_id_raw.trim()).map_err(|e| format!("invalid Deriv broker account id: {e}"))?;
+    let row = db::broker_accounts::get_broker_account(db.pool(), user_id, broker_id)
+        .await
+        .map_err(|e| format!("load Deriv broker account failed: {e}"))?
+        .ok_or_else(|| "configured Deriv broker account not found".to_string())?;
+    if row.venue != "deriv" {
+        return Err("configured broker account is not a Deriv account".to_string());
+    }
+    if row.status != "verified" {
+        return Err(format!("configured Deriv broker account status is {}", row.status));
+    }
+    let selection = crate::broker_routes::resolve_deriv_selection(&row.permissions, None)
+        .map_err(|e| format!("Deriv account selection invalid: {}", e.message()))?;
+    if selection.environment != "demo" {
+        return Err(format!("platform automation refuses non-demo Deriv account ({})", selection.environment));
+    }
+    let stored = db::broker_accounts::broker_account_secrets(db.pool(), user_id, row.id)
+        .await
+        .map_err(|e| format!("load Deriv broker secret failed: {e}"))?
+        .ok_or_else(|| "Deriv broker secret not found".to_string())?;
+    let scope = trading_engine::SecretScope::new(user_id, &stored.venue);
+    let credentials = vault
+        .open_credentials(
+            &scope,
+            &trading_engine::SealedCredentials {
+                key_ciphertext: stored.key_ciphertext,
+                secret_ciphertext: stored.secret_ciphertext,
+                kek_fingerprint: stored.kek_fingerprint,
+            },
+        )
+        .map_err(|e| format!("open Deriv broker secret failed: {e}"))?;
+    let code = ::market_data::deriv::code_for_namespaced(symbol)
+        .ok_or_else(|| format!("`{symbol}` is not a Deriv instrument"))?;
+    let mut adapter = trading_engine::deriv::DerivAdapter::new(
+        ::market_data::deriv_trade::DerivTradingGateway::from_env(),
+        selection.account_id,
+        credentials.key().to_string(),
+        code,
+        selection.currency,
+    )
+    .with_environment(selection.environment.clone());
+    let order = trading_engine::OrderRequest {
+        client_order_id: client_order_id.to_string(),
+        symbol: symbol.to_string(),
+        side: match side {
+            platform_algo::OrderSide::Buy => trading_engine::OrderSide::Buy,
+            platform_algo::OrderSide::Sell => trading_engine::OrderSide::Sell,
+        },
+        quantity: stake_usd,
+        order_type: trading_engine::OrderType::Market,
+    };
+    let ack = trading_engine::ExchangeAdapter::place_order(&adapter, order)
+        .await
+        .map_err(|e| format!("Deriv demo place_order failed: {e}"))?;
+    let filled_at_ns = chrono::Utc::now().timestamp_nanos_opt();
+    let venue_response = serde_json::json!({
+        "client_order_id": ack.client_order_id,
+        "exchange_order_id": ack.exchange_order_id,
+        "status": ack.status.as_str(),
+        "filled_qty": ack.filled_qty,
+        "avg_price": ack.avg_price,
+        "deriv_environment": selection.environment,
+        "demo_only": true,
+    });
+    Ok(LiveSendResult {
+        status: ack.status.as_str().to_ascii_lowercase(),
+        venue_order_id: Some(ack.exchange_order_id),
+        venue_response,
+        filled_at_ns,
+        quantity: stake_usd,
+    })
+}
+
 async fn send_live_market_order(
     venue: &str,
     symbol: &str,

@@ -73,11 +73,22 @@
 .dockRow--order { grid-template-columns: minmax(84px, 1fr) 92px 56px 84px 92px auto; }
 .dockSection--live { flex: 2.2 1 0; }
 .dockRow--live {
-  grid-template-columns: minmax(110px, 1.5fr) 72px 78px 68px 68px 84px 78px auto;
+  grid-template-columns: minmax(120px, 1.7fr) 76px 76px 72px 72px 72px 72px minmax(110px, 1.2fr) 54px 84px auto;
   font-size: 10px;
+}
+.dockRow--liveHead {
+  color: var(--text-3);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  background: transparent !important;
 }
 .dockRow--live.dockRow--msg { grid-template-columns: minmax(0, 1fr); }
 .dockRow--live .hrz-btn { padding: 1px 6px; font-size: 10px; }
+.dockRow .upFlash { animation: dockPnlUp .9s ease; }
+.dockRow .downFlash { animation: dockPnlDown .9s ease; }
+@keyframes dockPnlUp { from { background: rgba(34,197,94,.22); } to { background: transparent; } }
+@keyframes dockPnlDown { from { background: rgba(239,68,68,.22); } to { background: transparent; } }
 .dockTag {
   display: inline-block; padding: 0 4px; border-radius: 3px;
   font-size: 9px; font-weight: 600; letter-spacing: .03em;
