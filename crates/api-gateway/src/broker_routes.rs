@@ -113,10 +113,11 @@ const SUPPORTED: [BrokerDescription; 3] = [
     BrokerDescription {
         venue: "deriv",
         name: "Deriv",
-        keys_url: "https://app.deriv.com/account/api-token",
+        keys_url: "https://developers.deriv.com/dashboard",
         guidance:
-            "Create an API token with the **Read** and **Trade** scopes only -- never an admin or \
-             payments scope. The token rides as `api_key`; leave `api_secret` empty. New to Deriv? \
+            "Create a Personal Access Token (PAT) with the **trade** scope in the Deriv \
+             developer dashboard, and set your new application id as `DERIV_APP_ID` on the \
+             server. The token rides as `api_key`; leave `api_secret` empty. New to Deriv? \
              Sign up through the platform's partner link so your account earns you (and us) the \
              partner commission from day one.",
     },
@@ -455,7 +456,8 @@ async fn check_and_record(
             .await
         }
         // Deriv has one token, not a key/secret pair: it rides `api_key`.
-        // The `authorize` call validates it and names the account it opens.
+        // The REST accounts list validates it and names the account it opens.
+        // (The new Options WebSocket has no `authorize` message.)
         "deriv" => {
             let client = ::market_data::deriv::DerivClient::from_env();
             client

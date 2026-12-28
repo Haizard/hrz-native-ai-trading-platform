@@ -509,23 +509,37 @@ pub struct DerivAuth {
     pub scopes: Vec<String>,
 }
 
-/// The `authorize` envelope.
+/// The REST base for account-level calls (token checks).
+pub const DERIV_REST_URL: &str = "https://api.derivws.com";
+
+/// The `GET /trading/v1/options/accounts` envelope.
 #[derive(Debug, Deserialize)]
-struct DerivAuthResponse {
-    authorize: Option<DerivAuthWire>,
-    error: Option<DerivError>,
+struct DerivAccountsResponse {
+    #[serde(default)]
+    data: Option<Vec<DerivAccountWire>>,
+    #[serde(default)]
+    errors: Option<Vec<DerivRestError>>,
 }
 
-/// The wire shape (extra fields ignored).
+/// One account row from the accounts list (extra fields ignored).
 #[derive(Debug, Deserialize)]
-struct DerivAuthWire {
-    loginid: String,
+struct DerivAccountWire {
+    account_id: String,
     #[serde(default)]
     currency: Option<String>,
     #[serde(default)]
-    is_virtual: Option<f64>,
+    account_type: Option<String>,
     #[serde(default)]
-    scopes: Vec<String>,
+    status: Option<String>,
+}
+
+/// One entry of the REST `errors` array.
+#[derive(Debug, Deserialize)]
+struct DerivRestError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 impl DerivClient {
@@ -644,54 +658,68 @@ impl DerivClient {
         }
     }
 
-    /// Validate an API token: the `authorize` call answers with the account
-    /// it opens (and proves the token and the network both work), or Deriv's
-    /// refusal. One short-lived connection per check -- the same shape as
-    /// [`Self::candles`].
+    /// Validate an API token. The new Deriv Options API has no `authorize`
+    /// message on the WebSocket (it answers `UnknownMethod`), so the check is
+    /// the REST accounts list: `GET /trading/v1/options/accounts` with the
+    /// token as Bearer and the platform's app id. A 200 proves the token and
+    /// the `trade` scope; the first active account (real or demo) names the
+    /// account it opens.
     ///
     /// # Errors
     /// [`MarketDataError::Normalization`] on a Deriv error reply or a
     /// transport failure (the caller distinguishes "bad token" from "cannot
     /// reach the venue" by the error text).
     pub async fn authorize(&self, token: &str) -> Result<DerivAuth, MarketDataError> {
-        let mut socket = self.connect().await?;
-        socket
-            .send(Message::Text(
-                serde_json::json!({ "authorize": token }).to_string().into(),
-            ))
+        let url = format!("{DERIV_REST_URL}/trading/v1/options/accounts");
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Deriv-App-ID", &self.app_id)
+            .send()
             .await
-            .map_err(|e| MarketDataError::Normalization(format!("deriv send failed: {e}")))?;
-        let reply: DerivAuthResponse = loop {
-            let Some(frame) = socket.next().await else {
-                return Err(MarketDataError::Normalization(
-                    "deriv closed the socket before answering".to_string(),
-                ));
-            };
-            let frame = frame
-                .map_err(|e| MarketDataError::Normalization(format!("deriv socket error: {e}")))?;
-            let Message::Text(text) = frame else { continue };
-            let parsed: DerivAuthResponse = serde_json::from_str(&text).map_err(|e| {
-                MarketDataError::Normalization(format!("deriv reply did not parse: {e}"))
+            .map_err(|e| {
+                MarketDataError::Normalization(format!("deriv accounts request failed: {e}"))
             })?;
-            if parsed.authorize.is_some() || parsed.error.is_some() {
-                break parsed;
-            }
-        };
-        if let Some(err) = reply.error {
-            return Err(MarketDataError::Normalization(format!(
-                "deriv {}: {}",
-                err.code.unwrap_or_else(|| "error".to_string()),
-                err.message.unwrap_or_else(|| "unknown".to_string())
-            )));
-        }
-        let wire = reply.authorize.ok_or_else(|| {
-            MarketDataError::Normalization("deriv answered without an account".to_string())
+        let status = response.status();
+        let text = response.text().await.map_err(|e| {
+            MarketDataError::Normalization(format!("deriv accounts reply failed: {e}"))
         })?;
+        let reply: DerivAccountsResponse = serde_json::from_str(&text).map_err(|e| {
+            MarketDataError::Normalization(format!(
+                "deriv accounts reply did not parse (HTTP {status}): {e}"
+            ))
+        })?;
+        let rest_errors = reply.errors.unwrap_or_default();
+        if !status.is_success() || !rest_errors.is_empty() {
+            let detail = rest_errors
+                .first()
+                .map(|err| {
+                    format!(
+                        "{}: {}",
+                        err.code.as_deref().unwrap_or("error"),
+                        err.message.as_deref().unwrap_or("unknown")
+                    )
+                })
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return Err(MarketDataError::Normalization(format!("deriv {detail}")));
+        }
+        let accounts = reply.data.unwrap_or_default();
+        let account = accounts
+            .iter()
+            .find(|a| a.status.as_deref() == Some("active"))
+            .or_else(|| accounts.first())
+            .ok_or_else(|| {
+                MarketDataError::Normalization(
+                    "deriv token has no options trading account".to_string(),
+                )
+            })?;
+        let is_demo = account.account_type.as_deref() == Some("demo");
         Ok(DerivAuth {
-            loginid: wire.loginid,
-            currency: wire.currency,
-            is_virtual: wire.is_virtual,
-            scopes: wire.scopes,
+            loginid: account.account_id.clone(),
+            currency: account.currency.clone(),
+            is_virtual: Some(if is_demo { 1.0 } else { 0.0 }),
+            // A 200 from this endpoint means the token carries `trade`.
+            scopes: vec!["trade".to_string()],
         })
     }
 }
@@ -840,22 +868,22 @@ mod tests {
     }
 
     #[test]
-    fn an_authorize_reply_maps_the_account() {
-        let ok: DerivAuthResponse = serde_json::from_str(
-            r#"{"authorize":{"currency":"USD","is_virtual":1,"loginid":"VRTC123456"},"msg_type":"authorize"}"#,
+    fn an_accounts_reply_and_a_rest_error_parse() {
+        let ok: DerivAccountsResponse = serde_json::from_str(
+            r#"{"data":[{"account_id":"DOT90004580","balance":10000,"currency":"USD","group":"demo","status":"active","account_type":"demo"}]}"#,
         )
         .expect("parses");
-        let wire = ok.authorize.expect("account");
-        assert_eq!(wire.loginid, "VRTC123456");
-        assert_eq!(wire.currency.as_deref(), Some("USD"));
-        let bad: DerivAuthResponse = serde_json::from_str(
-            r#"{"error":{"code":"InvalidToken","message":"The token is invalid"}}"#,
+        let accounts = ok.data.expect("accounts");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_id, "DOT90004580");
+        assert_eq!(accounts[0].currency.as_deref(), Some("USD"));
+        assert_eq!(accounts[0].account_type.as_deref(), Some("demo"));
+        let bad: DerivAccountsResponse = serde_json::from_str(
+            r#"{"errors":[{"status":401,"code":"Unauthorized","message":"Invalid or missing authentication credentials"}]}"#,
         )
         .expect("parses");
-        assert_eq!(
-            bad.error.expect("error").code.as_deref(),
-            Some("InvalidToken")
-        );
+        let err = bad.errors.expect("errors");
+        assert_eq!(err[0].code.as_deref(), Some("Unauthorized"));
     }
 
     #[tokio::test]
