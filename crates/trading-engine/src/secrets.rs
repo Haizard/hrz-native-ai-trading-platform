@@ -340,7 +340,10 @@ impl SecretVault {
             ExecutionError::Vault("the stored API secret is not valid utf-8".into())
         })?;
 
-        if key.is_empty() || secret.is_empty() {
+        // Deriv authenticates with one API token, carried as the key, and its
+        // secret is stored empty on purpose. A key/secret venue still needs
+        // both halves.
+        if key.is_empty() || (secret.is_empty() && scope.venue != "deriv") {
             return Err(ExecutionError::Vault(
                 "a stored credential is empty; re-connect the broker account".into(),
             ));
@@ -641,5 +644,24 @@ mod tests {
         };
 
         assert!(vault.open_credentials(&scope(), &sealed).is_err());
+    }
+
+    #[test]
+    fn a_deriv_token_opens_with_its_empty_secret() {
+        // Deriv connects with one API token and stores the secret empty, so a
+        // verified Deriv account must open even though the secret is blank.
+        let vault = vault();
+        let deriv_scope = SecretScope::new(Uuid::nil(), "deriv");
+        let sealed = vault
+            .seal_credentials(
+                &deriv_scope,
+                &ExchangeCredentials::from_parts("deriv", "pat-abc123", ""),
+            )
+            .expect("sealing works");
+        let opened = vault
+            .open_credentials(&deriv_scope, &sealed)
+            .expect("a Deriv token opens with an empty secret");
+        assert_eq!(opened.key(), "pat-abc123");
+        assert_eq!(opened.secret(), "");
     }
 }
