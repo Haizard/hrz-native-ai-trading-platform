@@ -7252,6 +7252,10 @@ function createChartPane(root, hooks = {}) {
     ticket.innerHTML = `
       <p class="menuLabel" style="margin:0">Trade ${escapeHtml(symbol.replace(/^DERIV(-FX)?:/, "Deriv "))}</p>
       <div class="derivAccounts"></div>
+      <div class="row derivTicketActions">
+        <button class="verifyDeriv" type="button" title="Re-read this token's Deriv accounts from the venue">Verify connection</button>
+        <button class="deleteDeriv danger" type="button" title="Delete this Deriv connection and stop its bots">Delete connection</button>
+      </div>
       <div class="row">
         <select class="account" title="Deriv account"></select>
         <input class="stake" type="number" min="1" step="1" value="10" title="Stake (account currency)">
@@ -7315,13 +7319,16 @@ function createChartPane(root, hooks = {}) {
       heading.textContent = `${brokerRow.label} · ${brokerRow.status} · ${derivAuthLabel(brokerRow)}`;
       return [heading, renderAccountRows()];
     };
+    const verifyDerivBtn = ticket.querySelector(".verifyDeriv");
+    const deleteDerivBtn = ticket.querySelector(".deleteDeriv");
+    const autoVerified = new Set();
     // Load the user's Deriv accounts, render id/type/balance/status/selection,
     // and default to the demo account when one exists. Never auto-selects a
     // real account.
     const fillAccounts = async (preferAccountId) => {
       try {
-        const accounts = await api("/brokers");
-        const derivRows = accounts.filter((a) => a.venue === "deriv");
+        let accounts = await api("/brokers");
+        let derivRows = accounts.filter((a) => a.venue === "deriv");
         if (!derivRows.length) {
           brokerRow = null;
           derivAccounts = [];
@@ -7339,13 +7346,36 @@ function createChartPane(root, hooks = {}) {
           keep ||
           derivRows.find((r) => r.status === "verified" && (r.deriv_accounts || []).length) ||
           derivRows[0];
+        // An older failed verification can leave the row invalid with an empty
+        // account list. Retry verification once automatically so the accounts
+        // appear without the user having to find the Brokers page.
+        if (
+          brokerRow &&
+          (brokerRow.status !== "verified" || !(brokerRow.deriv_accounts || []).length) &&
+          !autoVerified.has(brokerRow.id)
+        ) {
+          autoVerified.add(brokerRow.id);
+          try {
+            await api(`/brokers/${brokerRow.id}/verify`, { method: "POST" });
+          } catch (e) {
+            say(e.message || "Deriv verification failed", true);
+          }
+          accounts = await api("/brokers");
+          derivRows = accounts.filter((a) => a.venue === "deriv");
+          const refreshed = derivRows.find((r) => r.id === brokerRow.id);
+          if (refreshed) brokerRow = refreshed;
+        }
         derivAccounts = brokerRow.deriv_accounts || [];
         derivAccountsEl.replaceChildren(...renderHeader());
+        if (verifyDerivBtn) verifyDerivBtn.disabled = !brokerRow;
+        if (deleteDerivBtn) deleteDerivBtn.disabled = !brokerRow;
         if (!derivAccounts.length) {
           accountSelect.replaceChildren(
             Object.assign(document.createElement("option"), {
               value: "",
-              textContent: "No Deriv accounts discovered yet — Verify the connection",
+              textContent: brokerRow.last_error
+                ? `Deriv connection error: ${brokerRow.last_error}`
+                : "No Deriv accounts discovered yet — click Verify connection",
             })
           );
           return;
@@ -7485,6 +7515,50 @@ function createChartPane(root, hooks = {}) {
         accountSelect.disabled = false;
       }
     });
+    if (verifyDerivBtn) {
+      verifyDerivBtn.addEventListener("click", async () => {
+        if (!brokerRow) {
+          await fillAccounts();
+          return;
+        }
+        verifyDerivBtn.disabled = true;
+        try {
+          await api(`/brokers/${brokerRow.id}/verify`, { method: "POST" });
+          say("Deriv connection verified — accounts refreshed");
+          await fillAccounts();
+          await refreshBalances();
+          await refreshPositions();
+        } catch (e) {
+          say(e.message || "Deriv verification failed", true);
+          await fillAccounts();
+        } finally {
+          verifyDerivBtn.disabled = !brokerRow;
+        }
+      });
+    }
+    if (deleteDerivBtn) {
+      deleteDerivBtn.addEventListener("click", async () => {
+        if (!brokerRow) return;
+        if (!window.confirm(`Delete the Deriv connection "${brokerRow.label}"? This stops its bots and removes the connection.`)) {
+          return;
+        }
+        deleteDerivBtn.disabled = true;
+        const removedId = brokerRow.id;
+        try {
+          await api(`/brokers/${removedId}`, { method: "DELETE" });
+          autoVerified.delete(removedId);
+          brokerRow = null;
+          derivAccounts = [];
+          positions.hidden = true;
+          positions.replaceChildren();
+          say("Deriv connection deleted");
+          await fillAccounts();
+        } catch (e) {
+          say(e.message || "Could not delete Deriv connection", true);
+          deleteDerivBtn.disabled = false;
+        }
+      });
+    }
     for (const btn of ticket.querySelectorAll("button[data-side]")) {
       btn.addEventListener("click", async () => {
         const stake = Number(ticket.querySelector(".stake").value);
@@ -16210,6 +16284,15 @@ function paintDerivBrokerPanel(account) {
     textContent: "Connect",
     title: "Authenticate the selected account over a fresh OTP session and verify its balance",
   });
+  const verifyBtn = Object.assign(document.createElement("button"), {
+    textContent: "Verify",
+    title: "Re-read this token's Deriv accounts from the venue",
+  });
+  const deleteBtn = Object.assign(document.createElement("button"), {
+    className: "danger",
+    textContent: "Delete",
+    title: "Remove this Deriv connection and stop its bots",
+  });
   const run = async (btn, connect) => {
     if (!select.value) return;
     btn.disabled = true;
@@ -16223,7 +16306,21 @@ function paintDerivBrokerPanel(account) {
   };
   selectBtn.onclick = () => run(selectBtn, false);
   connectBtn.onclick = () => run(connectBtn, true);
-  controls.append(select, selectBtn, connectBtn);
+  verifyBtn.onclick = () => verifyBroker(account.id, verifyBtn);
+  deleteBtn.onclick = async () => {
+    if (!window.confirm(`Delete the Deriv connection "${account.label}"? This stops its bots and removes the connection.`)) {
+      return;
+    }
+    deleteBtn.disabled = true;
+    try {
+      await api(`/brokers/${account.id}`, { method: "DELETE" });
+      refreshBrokers();
+    } catch (e) {
+      deleteBtn.disabled = false;
+      alert(e.message);
+    }
+  };
+  controls.append(select, selectBtn, connectBtn, verifyBtn, deleteBtn);
   panel.append(status, list, controls);
   return panel;
 }
@@ -16262,9 +16359,13 @@ async function refreshBrokers() {
       verify.onclick = () => verifyBroker(account.id, verify);
       const remove = Object.assign(document.createElement("button"), {
         className: "danger",
-        textContent: "Disconnect",
+        textContent: "Delete",
+        title: "Delete this broker connection and stop its bots",
       });
       remove.onclick = async () => {
+        if (!window.confirm(`Delete the broker connection "${account.label}"? This stops its bots and removes the connection.`)) {
+          return;
+        }
         remove.disabled = true;
         try {
           await api(`/brokers/${account.id}`, { method: "DELETE" });

@@ -154,9 +154,15 @@
 .derivBrokerPanel .derivAcctBalance { margin-left: auto; font-family: var(--font-mono); color: var(--text-3); }
 .derivBrokerPanel .derivAcctSelected { font-size: 10px; color: var(--accent); }
 
-.derivBrokerControls { display: flex; gap: 6px; align-items: center; }
+.derivBrokerControls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .derivBrokerControls select { flex: 1; min-width: 0; }
 .derivAccountEmpty { color: var(--muted); font-size: 11px; }
+
+.tradeTicket .derivTicketActions { margin: 2px 0 4px; gap: 6px; }
+.tradeTicket .derivTicketActions button { flex: 1; font-size: 11px; }
+.tradeTicket .derivTicketActions button.verifyDeriv { border-color: var(--accent); color: var(--accent); }
+.tradeTicket .derivTicketActions button.deleteDeriv { border-color: var(--down); color: var(--down); }
+.tradeTicket .derivTicketActions button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .tradeTicket button.up { border-color: var(--up); color: var(--up); font-weight: 600; flex: 1; }
 
