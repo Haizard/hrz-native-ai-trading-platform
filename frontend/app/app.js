@@ -7253,13 +7253,7 @@ function createChartPane(root, hooks = {}) {
       <p class="menuLabel" style="margin:0">Trade ${escapeHtml(symbol.replace(/^DERIV(-FX)?:/, "Deriv "))}</p>
       <div class="row">
         <input class="stake" type="number" min="1" step="1" value="10" title="Stake (account currency)">
-        <select class="leverage" title="Multiplier">
-          <option value="10">10x</option>
-          <option value="20">20x</option>
-          <option value="50" selected>50x</option>
-          <option value="100">100x</option>
-          <option value="200">200x</option>
-        </select>
+        <select class="leverage" title="Multiplier"></select>
       </div>
       <div class="row">
         <button class="up" data-side="buy">MULT UP</button>
@@ -7273,6 +7267,26 @@ function createChartPane(root, hooks = {}) {
       msg.textContent = text;
       msg.classList.toggle("err", Boolean(isErr));
     };
+    const leverageSelect = ticket.querySelector(".leverage");
+    const fillMultipliers = (values) => {
+      leverageSelect.replaceChildren(...values.map((v) => {
+        const opt = Object.assign(document.createElement("option"), { value: String(v), textContent: `${v}x` });
+        return opt;
+      }));
+      // 100x is on most ladders; else take the middle rung.
+      const pick = values.includes(100) ? 100 : values[Math.floor(values.length / 2)];
+      if (pick != null) leverageSelect.value = String(pick);
+    };
+    api(`/trade/contracts?symbol=${encodeURIComponent(symbol)}`)
+      .then((r) => {
+        const values = (r && r.multipliers) || [];
+        if (values.length) fillMultipliers(values);
+        else { fillMultipliers([100, 200, 300, 400]); say("The venue listed no multipliers for this symbol", true); }
+      })
+      .catch((e) => {
+        fillMultipliers([100, 200, 300, 400]);
+        say(e.message || "Could not load multipliers", true);
+      });
     const refreshPositions = async () => {
       try {
         const entries = await api("/trade/portfolio");
@@ -7310,6 +7324,7 @@ function createChartPane(root, hooks = {}) {
         const stake = Number(ticket.querySelector(".stake").value);
         const leverage = Number(ticket.querySelector(".leverage").value);
         btn.disabled = true;
+        if (!leverageSelect.value) { say("Multipliers are still loading", true); btn.disabled = false; return; }
         say("Placing...");
         try {
           const r = await api("/trade/order", {

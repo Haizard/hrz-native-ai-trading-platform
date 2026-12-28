@@ -14,7 +14,7 @@
 //! - `GET /trade/portfolio` — the open contracts and their live PnL.
 //! - `POST /trade/sell` — an early exit on one contract.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,9 @@ use crate::extract::ApiJson;
 use crate::AppState;
 use trading_engine::ExchangeAdapter as _;
 
-/// The leverage ladder Deriv offers on multipliers.
-pub const MULTIPLIER_LADDER: [f64; 5] = [10.0, 20.0, 50.0, 100.0, 200.0];
+/// The largest multiplier a manual order may ask for. Deriv decides the real
+/// ladder per symbol (see `GET /trade/contracts`), so this is only a sanity cap.
+pub const MAX_MULTIPLIER: f64 = 10_000.0;
 
 /// A sane manual-order cap: no click should risk more than this by accident.
 pub const MAX_MANUAL_STAKE: f64 = 10_000.0;
@@ -41,7 +42,8 @@ pub struct OrderRequest {
     pub side: String,
     /// Stake in account currency.
     pub stake: f64,
-    /// Leverage from the ladder; defaults to the adapter's (env or 50).
+    /// Leverage from the symbol's ladder (`GET /trade/contracts`); defaults
+    /// to the adapter's (env or 50).
     pub multiplier: Option<f64>,
     /// Optional client idempotency key: a browser retry with the same key
     /// returns the first contract instead of buying twice.
@@ -74,6 +76,22 @@ pub struct PortfolioEntry {
     pub profit: Option<f64>,
     /// `1` when the venue accepts an early sell now.
     pub is_sold: Option<f64>,
+}
+
+/// `GET /trade/contracts` query.
+#[derive(Debug, Deserialize)]
+pub struct ContractsQuery {
+    /// The namespaced Deriv symbol (`DERIV:Boom 500`).
+    pub symbol: String,
+}
+
+/// `GET /trade/contracts` reply: the multiplier ladder the venue accepts.
+#[derive(Debug, Serialize)]
+pub struct ContractsResponse {
+    /// Echo of the requested symbol.
+    pub symbol: String,
+    /// Accepted multiplier values for `MULTUP`/`MULTDOWN`, in venue order.
+    pub multipliers: Vec<f64>,
 }
 
 /// `POST /trade/sell` body.
@@ -134,19 +152,12 @@ pub(crate) fn checked_order(
     }
     let multiplier = match request.multiplier {
         None => 0.0, // the adapter's default (env or 50)
-        Some(m) if MULTIPLIER_LADDER.contains(&m) => m,
+        Some(m) if m.is_finite() && m > 0.0 && m <= MAX_MULTIPLIER => m,
         Some(m) => {
             return Err(ApiError::coded(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "TRADE_MULTIPLIER_UNKNOWN",
-                format!(
-                    "multiplier {m} is not on Deriv's ladder: {}",
-                    MULTIPLIER_LADDER
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                format!("multiplier {m} must be positive and at most {MAX_MULTIPLIER}"),
             ));
         }
     };
@@ -310,6 +321,33 @@ pub async fn portfolio(
     ))
 }
 
+/// `GET /trade/contracts`: the multiplier values Deriv accepts for a symbol.
+pub async fn contracts(
+    _user: UserContext,
+    Query(query): Query<ContractsQuery>,
+) -> Result<Json<ContractsResponse>, ApiError> {
+    let code = ::market_data::deriv::code_for_namespaced(&query.symbol).ok_or_else(|| {
+        ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VENUE_UNKNOWN",
+            format!(
+                "`{}` is not a Deriv instrument this platform trades",
+                query.symbol
+            ),
+        )
+    })?;
+    let multipliers = ::market_data::deriv::DerivClient::from_env()
+        .multiplier_options(code)
+        .await
+        .map_err(|e| {
+            ApiError::unavailable(format!("the venue's contract list is unreachable: {e}"))
+        })?;
+    Ok(Json(ContractsResponse {
+        symbol: query.symbol,
+        multipliers,
+    }))
+}
+
 /// `POST /trade/sell`: an early exit on one contract.
 pub async fn sell(
     State(state): State<AppState>,
@@ -395,11 +433,19 @@ mod tests {
         assert!(err.message().contains("at most"), "{}", err.message());
 
         let err = checked_order(&OrderRequest {
-            multiplier: Some(75.0),
+            multiplier: Some(-5.0),
             ..base.clone()
         })
-        .expect_err("ladder");
-        assert!(err.message().contains("ladder"), "{}", err.message());
+        .expect_err("multiplier");
+        assert!(err.message().contains("positive"), "{}", err.message());
+
+        // A venue-specific rung (Boom 500 accepts 150) passes through.
+        let (_, _, multiplier) = checked_order(&OrderRequest {
+            multiplier: Some(150.0),
+            ..base.clone()
+        })
+        .expect("150 is a valid rung on Boom 500");
+        assert_eq!(multiplier, 150.0);
 
         // The adapter default rides through as 0.0 (env or 50 decides).
         let (_, _, multiplier) = checked_order(&base.clone()).expect("valid");

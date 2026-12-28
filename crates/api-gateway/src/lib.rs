@@ -322,6 +322,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/capabilities", get(capability_report))
         .route("/broker-capabilities", get(broker_capability_catalog))
+        .route("/trade/contracts", get(trade_routes::contracts))
         .route("/trade/order", post(trade_routes::order))
         .route("/trade/portfolio", get(trade_routes::portfolio))
         .route("/trade/sell", post(trade_routes::sell))

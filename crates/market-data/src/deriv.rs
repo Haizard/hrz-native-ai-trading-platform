@@ -258,6 +258,28 @@ struct DerivResponse {
     error: Option<DerivError>,
 }
 
+/// The `contracts_for` envelope: the contracts Deriv offers on a symbol.
+#[derive(Debug, Deserialize)]
+struct ContractsForReply {
+    contracts_for: Option<ContractsFor>,
+    error: Option<DerivError>,
+}
+
+/// The `contracts_for` body.
+#[derive(Debug, Deserialize)]
+struct ContractsFor {
+    #[serde(default)]
+    available: Option<Vec<ContractSpec>>,
+}
+
+/// One available contract: its type and, for multipliers, the accepted ladder.
+#[derive(Debug, Deserialize)]
+struct ContractSpec {
+    contract_type: Option<String>,
+    #[serde(default)]
+    multiplier_range: Option<Vec<f64>>,
+}
+
 /// Deriv's error shape: `{"error": {"code": "...", "message": "..."}}`.
 #[derive(Debug, Deserialize)]
 struct DerivError {
@@ -424,6 +446,55 @@ impl DerivClient {
             return Ok(fetched);
         }
         Ok(analytics_core::resample::resample(&fetched, tf))
+    }
+
+    /// The multiplier values Deriv accepts for one contract symbol, from the
+    /// public `contracts_for` call. Each instrument has its own ladder (Boom
+    /// 500 accepts 100,150,200,300,400; Step Index starts at 750), so callers
+    /// ask the venue instead of guessing.
+    ///
+    /// # Errors
+    /// [`MarketDataError::Normalization`] on a Deriv error reply, a closed
+    /// socket, or a reply that does not parse.
+    pub async fn multiplier_options(&self, code: &str) -> Result<Vec<f64>, MarketDataError> {
+        let mut socket = self.connect().await?;
+        let request = serde_json::json!({ "contracts_for": code });
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .map_err(|e| MarketDataError::Normalization(format!("deriv send failed: {e}")))?;
+        let reply: ContractsForReply = loop {
+            let Some(frame) = socket.next().await else {
+                return Err(MarketDataError::Normalization(
+                    "deriv closed the socket before answering".to_string(),
+                ));
+            };
+            let frame = frame
+                .map_err(|e| MarketDataError::Normalization(format!("deriv socket error: {e}")))?;
+            let Message::Text(text) = frame else { continue };
+            let parsed: ContractsForReply = serde_json::from_str(&text).map_err(|e| {
+                MarketDataError::Normalization(format!("deriv reply did not parse: {e}"))
+            })?;
+            if parsed.contracts_for.is_some() || parsed.error.is_some() {
+                break parsed;
+            }
+        };
+        if let Some(err) = reply.error {
+            return Err(MarketDataError::Normalization(format!(
+                "deriv {}: {}",
+                err.code.unwrap_or_else(|| "error".to_string()),
+                err.message.unwrap_or_else(|| "unknown".to_string())
+            )));
+        }
+        let range = reply
+            .contracts_for
+            .and_then(|c| c.available)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.contract_type.as_deref() == Some("MULTUP"))
+            .and_then(|c| c.multiplier_range)
+            .unwrap_or_default();
+        Ok(range)
     }
 
     /// Fetch historical quote observations for a price-by-tick-activity profile.
