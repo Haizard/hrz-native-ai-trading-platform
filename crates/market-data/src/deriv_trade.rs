@@ -171,6 +171,45 @@ struct TradeError {
     message: Option<String>,
 }
 
+/// Parse the OTP REST reply, surfacing Deriv's `errors` array as a refusal.
+pub(crate) fn parse_otp_response(
+    http_ok: bool,
+    status_code: u16,
+    body: &str,
+) -> Result<String, MarketDataError> {
+    let reply: OtpReply = serde_json::from_str(body)
+        .map_err(|e| MarketDataError::Normalization(format!("deriv otp reply: {e}")))?;
+    if !http_ok || reply.errors.as_ref().is_some_and(|e| !e.is_empty()) {
+        let detail = reply
+            .errors
+            .as_ref()
+            .and_then(|errs| errs.first())
+            .map(|err| {
+                format!(
+                    "{} {}: {}",
+                    err.status.unwrap_or(status_code),
+                    err.code.as_deref().unwrap_or("error"),
+                    err.message.as_deref().unwrap_or("unknown")
+                )
+            })
+            .or_else(|| {
+                reply.error.as_ref().map(|err| {
+                    format!(
+                        "{}: {}",
+                        err.code.as_deref().unwrap_or("error"),
+                        err.message.as_deref().unwrap_or("unknown")
+                    )
+                })
+            })
+            .unwrap_or_else(|| format!("HTTP {status_code}"));
+        return Err(MarketDataError::Normalization(format!("deriv {detail}")));
+    }
+    reply
+        .data
+        .map(|d| d.url)
+        .ok_or_else(|| MarketDataError::Normalization("deriv otp returned no url".to_string()))
+}
+
 /// The OTP-authenticated trading session. One short-lived struct per
 /// connection; sessions are cheap to rebuild (the OTP is single-use).
 #[derive(Debug, Clone)]
@@ -180,16 +219,124 @@ pub struct DerivTradingGateway {
 }
 
 /// The OTP REST reply.
+///
+/// Deriv's Options REST endpoints return errors in an `errors` array (with
+/// HTTP status); some legacy replies use a single `error` object. Both are
+/// accepted so a refusal is surfaced verbatim.
 #[derive(Debug, Deserialize)]
 struct OtpReply {
     data: Option<OtpData>,
+    #[serde(default)]
+    errors: Option<Vec<RestError>>,
+    #[serde(default)]
     error: Option<TradeError>,
+}
+
+/// One entry of the REST `errors` array.
+#[derive(Debug, Deserialize)]
+struct RestError {
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// The `data` half of the OTP reply.
 #[derive(Debug, Deserialize)]
 struct OtpData {
     url: String,
+}
+
+/// What a verified OTP session proved about the authenticated account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedAccount {
+    /// The Deriv account id the venue authenticated (from `balance.loginid`).
+    pub account_id: String,
+    /// `demo` or `real`, read from the OTP-issued WebSocket URL.
+    pub environment: String,
+    /// Current balance on that account.
+    pub balance: f64,
+    /// Currency reported with the balance.
+    pub currency: Option<String>,
+}
+
+/// Which environment an OTP-issued WebSocket URL points at.
+///
+/// The URL is issued by Deriv; the platform uses it unchanged, and only reads
+/// the path to assert it matches the environment the user selected. The URL
+/// itself (which contains the single-use OTP) is never logged or returned.
+#[must_use]
+pub fn environment_from_ws_url(url: &str) -> Option<&'static str> {
+    let path = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    if path.ends_with("/options/ws/demo") {
+        Some("demo")
+    } else if path.ends_with("/options/ws/real") {
+        Some("real")
+    } else {
+        None
+    }
+}
+
+/// Replace any `otp=...` query value in a string with `otp=[redacted]`.
+///
+/// Used on error text so a websocket URL carrying a single-use OTP can never
+/// reach a log line, API error body, or frontend response.
+#[must_use]
+pub fn redact_otp(text: &str) -> String {
+    let Some(start) = text.find("otp=") else {
+        return text.to_string();
+    };
+    let rest = &text[start + 4..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | '}' | ',' | ';' | ':'))
+        .unwrap_or(rest.len());
+    format!("{}otp=[redacted]{}", &text[..start], &rest[end..])
+}
+
+/// Verify that a `balance` reply belongs to the selected account and that the
+/// OTP session's environment matches what the platform expects.
+pub fn validate_balance_reply(
+    selected_account_id: &str,
+    expected_environment: Option<&str>,
+    ws_environment: &str,
+    loginid: Option<&str>,
+    currency: Option<&str>,
+    expected_currency: Option<&str>,
+) -> Result<(), MarketDataError> {
+    if let Some(expected) = expected_environment {
+        if ws_environment != expected {
+            return Err(MarketDataError::Normalization(format!(
+                "deriv environment mismatch: selected {expected}, venue opened {ws_environment}"
+            )));
+        }
+    }
+    if expected_environment == Some("demo") && ws_environment != "demo" {
+        return Err(MarketDataError::Normalization(
+            "deriv refused: demo mode would have connected to a non-demo websocket".to_string(),
+        ));
+    }
+    let loginid = loginid.ok_or_else(|| {
+        MarketDataError::Normalization(
+            "deriv balance reply did not identify the authenticated account".to_string(),
+        )
+    })?;
+    if loginid != selected_account_id {
+        return Err(MarketDataError::Normalization(format!(
+            "deriv authenticated account mismatch: selected {selected_account_id}, venue authenticated {loginid}"
+        )));
+    }
+    if let Some(expected) = expected_currency {
+        if let Some(actual) = currency {
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(MarketDataError::Normalization(format!(
+                    "deriv account currency mismatch: selected {expected}, venue reported {actual}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 type WsStream =
@@ -236,28 +383,22 @@ impl DerivTradingGateway {
             .send()
             .await
             .map_err(|e| MarketDataError::Normalization(format!("deriv otp failed: {e}")))?;
-        let reply: OtpReply = response
-            .json()
+        let status = response.status();
+        let text = response
+            .text()
             .await
             .map_err(|e| MarketDataError::Normalization(format!("deriv otp reply: {e}")))?;
-        if let Some(err) = reply.error {
-            return Err(MarketDataError::Normalization(format!(
-                "deriv {}: {}",
-                err.code.unwrap_or_else(|| "error".to_string()),
-                err.message.unwrap_or_else(|| "unknown".to_string())
-            )));
-        }
-        reply
-            .data
-            .map(|d| d.url)
-            .ok_or_else(|| MarketDataError::Normalization("deriv otp returned no url".to_string()))
+        parse_otp_response(status.is_success(), status.as_u16(), &text)
     }
 
     /// Connect to an OTP-issued trading URL.
     async fn connect_trading(&self, url: &str) -> Result<WsStream, MarketDataError> {
-        let (socket, _) = tokio_tungstenite::connect_async(url)
-            .await
-            .map_err(|e| MarketDataError::Normalization(format!("deriv trading connect: {e}")))?;
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.map_err(|e| {
+            // A connect error can echo the URL, and the URL carries the
+            // single-use OTP. Redact it before the error leaves this layer.
+            let text = redact_otp(&e.to_string());
+            MarketDataError::Normalization(format!("deriv trading connect: {text}"))
+        })?;
         Ok(socket)
     }
 
@@ -300,20 +441,76 @@ impl DerivTradingGateway {
 
     /// Full session in one call: connect via OTP and run `f` over it. The
     /// OTP is single-use, so every session is a fresh socket.
-    pub async fn session<T>(
+    ///
+    /// The session proves it belongs to `account_id` (the `balance` reply's
+    /// `loginid`) before `f` runs. `expected_environment` is `Some("demo")` or
+    /// `Some("real")` when the caller has already selected an environment; the
+    /// OTP-issued websocket URL must match it.
+    pub async fn session_checked<T>(
         &self,
         account_id: &str,
         token: &str,
+        expected_environment: Option<&str>,
+        expected_currency: Option<&str>,
         f: impl FnOnce(TradingSession) -> futures::future::BoxFuture<'_, Result<T, MarketDataError>>,
-    ) -> Result<T, MarketDataError> {
+    ) -> Result<(VerifiedAccount, T), MarketDataError> {
         let url = self.otp_url(account_id, token).await?;
+        let ws_environment = environment_from_ws_url(&url).ok_or_else(|| {
+            MarketDataError::Normalization(
+                "deriv otp returned an unrecognized websocket endpoint".to_string(),
+            )
+        })?;
+        if let Some(expected) = expected_environment {
+            if ws_environment != expected {
+                return Err(MarketDataError::Normalization(format!(
+                    "deriv environment mismatch: selected {expected}, venue issued {ws_environment} websocket"
+                )));
+            }
+        }
         let socket = self.connect_trading(&url).await?;
-        f(TradingSession {
+        let mut session = TradingSession {
             socket,
             gateway: self,
             next_req: 1,
-        })
+        };
+        let balance = session.balance_info().await?;
+        validate_balance_reply(
+            account_id,
+            expected_environment,
+            ws_environment,
+            balance.loginid.as_deref(),
+            balance.currency.as_deref(),
+            expected_currency,
+        )?;
+        let verified = VerifiedAccount {
+            account_id: balance.loginid.clone().unwrap_or_else(|| account_id.to_string()),
+            environment: ws_environment.to_string(),
+            balance: balance.balance,
+            currency: balance.currency,
+        };
+        let result = f(session).await?;
+        Ok((verified, result))
+    }
+
+    /// Connect via OTP, verify the authenticated account/environment/balance,
+    /// and close the session. Used by the account-connect flow before trading
+    /// is enabled.
+    pub async fn verify_account(
+        &self,
+        account_id: &str,
+        token: &str,
+        expected_environment: &str,
+        expected_currency: Option<&str>,
+    ) -> Result<VerifiedAccount, MarketDataError> {
+        self.session_checked(
+            account_id,
+            token,
+            Some(expected_environment),
+            expected_currency,
+            |_session| Box::pin(async { Ok(()) }),
+        )
         .await
+        .map(|(verified, ())| verified)
     }
 }
 
@@ -325,6 +522,17 @@ impl From<&TradeError> for MarketDataError {
             err.message.clone().unwrap_or_else(|| "unknown".to_string())
         ))
     }
+}
+
+/// The `balance` reply fields the platform verifies against the selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BalanceInfo {
+    /// Account balance in account currency.
+    pub balance: f64,
+    /// Account currency, when reported.
+    pub currency: Option<String>,
+    /// Authenticated login id, when reported.
+    pub loginid: Option<String>,
 }
 
 /// An open trading session: one socket, incrementing `req_id`s.
@@ -341,21 +549,33 @@ impl<'a> TradingSession<'a> {
         id
     }
 
+    /// The account balance and the identity it belongs to.
+    ///
+    /// # Errors
+    /// As [`DerivTradingGateway::otp_url`].
+    pub async fn balance_info(&mut self) -> Result<BalanceInfo, MarketDataError> {
+        let id = self.req_id();
+        let body = serde_json::json!({ "balance": 1, "req_id": id });
+        let reply = self.gateway.call(&mut self.socket, body).await?;
+        let b = reply.balance.ok_or_else(|| {
+            MarketDataError::Normalization("deriv balance reply missing".to_string())
+        })?;
+        let balance = b.get("balance").and_then(|v| v.as_f64()).ok_or_else(|| {
+            MarketDataError::Normalization("deriv balance reply had no balance".to_string())
+        })?;
+        Ok(BalanceInfo {
+            balance,
+            currency: b.get("currency").and_then(|v| v.as_str()).map(str::to_string),
+            loginid: b.get("loginid").and_then(|v| v.as_str()).map(str::to_string),
+        })
+    }
+
     /// The account balance.
     ///
     /// # Errors
     /// As [`DerivTradingGateway::otp_url`].
     pub async fn balance(&mut self) -> Result<f64, MarketDataError> {
-        let id = self.req_id();
-        let body = serde_json::json!({ "balance": 1, "req_id": id });
-        let reply = self.gateway.call(&mut self.socket, body).await?;
-        let balance = reply
-            .balance
-            .and_then(|b| b.get("balance").and_then(|v| v.as_f64()))
-            .ok_or_else(|| {
-                MarketDataError::Normalization("deriv balance reply had no balance".to_string())
-            })?;
-        Ok(balance)
+        Ok(self.balance_info().await?.balance)
     }
 
     /// Quote a contract (`proposal`): the id `buy` consumes and the ask price.
@@ -531,6 +751,266 @@ pub use analytics_core::multiplier::{multiplier_pnl, path_outcome, stop_out_leve
 mod tests {
     use super::*;
 
+    fn mock_http_once(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn otp_query_is_redacted_from_error_text() {
+        assert_eq!(
+            redact_otp("connect failed for wss://api.derivws.com/trading/v1/options/ws/demo?otp=secret123: 401"),
+            "connect failed for wss://api.derivws.com/trading/v1/options/ws/demo?otp=[redacted]: 401"
+        );
+        assert_eq!(redact_otp("no secret here"), "no secret here");
+    }
+
+    #[test]
+    fn otp_ws_url_environment_is_read_from_the_issued_url_only() {
+        assert_eq!(
+            environment_from_ws_url("wss://api.derivws.com/trading/v1/options/ws/demo?otp=abc"),
+            Some("demo")
+        );
+        assert_eq!(
+            environment_from_ws_url("wss://api.derivws.com/trading/v1/options/ws/real?otp=abc"),
+            Some("real")
+        );
+        assert_eq!(
+            environment_from_ws_url("wss://example.com/other/path?otp=abc"),
+            None
+        );
+    }
+
+    #[test]
+    fn balance_verification_rejects_wrong_account_environment_or_currency() {
+        // Correct demo selection + matching loginid + currency.
+        validate_balance_reply(
+            "VRTC90001",
+            Some("demo"),
+            "demo",
+            Some("VRTC90001"),
+            Some("USD"),
+            Some("USD"),
+        )
+        .expect("valid");
+
+        // Real account cannot be authenticated while demo is selected.
+        let err = validate_balance_reply(
+            "VRTC90001",
+            Some("demo"),
+            "real",
+            Some("VRTC90001"),
+            Some("USD"),
+            Some("USD"),
+        )
+        .expect_err("env mismatch");
+        assert!(err.to_string().contains("environment mismatch"), "{err}");
+
+        // A different account than the selected one is refused even in the
+        // right environment.
+        let err = validate_balance_reply(
+            "VRTC90001",
+            Some("demo"),
+            "demo",
+            Some("VRTC90002"),
+            Some("USD"),
+            Some("USD"),
+        )
+        .expect_err("account mismatch");
+        assert!(err.to_string().contains("account mismatch"), "{err}");
+
+        // Missing loginid cannot prove which account is authenticated.
+        let err = validate_balance_reply(
+            "VRTC90001",
+            Some("demo"),
+            "demo",
+            None,
+            Some("USD"),
+            Some("USD"),
+        )
+        .expect_err("missing loginid");
+        assert!(err.to_string().contains("did not identify"), "{err}");
+
+        let err = validate_balance_reply(
+            "VRTC90001",
+            Some("demo"),
+            "demo",
+            Some("VRTC90001"),
+            Some("EUR"),
+            Some("USD"),
+        )
+        .expect_err("currency mismatch");
+        assert!(err.to_string().contains("currency mismatch"), "{err}");
+    }
+
+    #[test]
+    fn otp_rest_errors_and_success_parse() {
+        let url = parse_otp_response(
+            true,
+            200,
+            r#"{"data":{"url":"wss://api.derivws.com/trading/v1/options/ws/demo?otp=abc123"}}"#,
+        )
+        .expect("otp url");
+        assert_eq!(
+            url,
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=abc123"
+        );
+
+        let err = parse_otp_response(
+            false,
+            401,
+            r#"{"errors":[{"status":401,"code":"Unauthorized","message":"Invalid or missing authentication credentials"}]}"#,
+        )
+        .expect_err("errors array");
+        assert!(err.to_string().contains("Unauthorized"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn otp_call_sends_pat_and_app_id_headers_and_returns_url_unchanged() {
+        let (base, handle) = mock_http_once(
+            "200 OK",
+            r#"{"data":{"url":"wss://api.derivws.com/trading/v1/options/ws/demo?otp=one-time"}}"#,
+        );
+        let gateway = DerivTradingGateway::new("APP123", base);
+        let url = gateway
+            .otp_url("VRTC90001", "pat-secret")
+            .await
+            .expect("otp");
+        assert_eq!(
+            url,
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=one-time"
+        );
+        let request = handle.join().expect("mock server");
+        assert!(request.contains("POST /trading/v1/options/accounts/VRTC90001/otp"));
+        assert!(request.contains("authorization: Bearer pat-secret")
+            || request.to_lowercase().contains("authorization: bearer pat-secret"));
+        assert!(request.to_lowercase().contains("deriv-app-id: app123"));
+    }
+
+    #[tokio::test]
+    async fn otp_call_surfaces_rest_error_array() {
+        let (base, handle) = mock_http_once(
+            "400 Bad Request",
+            r#"{"errors":[{"status":400,"code":"ValidationError","message":"Invalid account ID"}]}"#,
+        );
+        let gateway = DerivTradingGateway::new("APP123", base);
+        let err = gateway
+            .otp_url("BAD", "pat-secret")
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("Invalid account ID"), "{err}");
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn expired_otp_is_surfaced_and_reconnect_requests_a_fresh_otp() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "401 Unauthorized",
+                    r#"{"errors":[{"status":401,"code":"ExpiredOTP","message":"OTP has expired"}]}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"data":{"url":"wss://api.derivws.com/trading/v1/options/ws/demo?otp=fresh"}}"#,
+                ),
+            ];
+            let mut requests = Vec::new();
+            for (status_line, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&buf).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+            requests
+        });
+        let gateway = DerivTradingGateway::new("APP123", format!("http://{addr}"));
+        let err = gateway
+            .otp_url("VRTC90001", "pat-secret")
+            .await
+            .expect_err("expired OTP");
+        assert!(err.to_string().contains("ExpiredOTP"), "{err}");
+        // A second request uses the same selected account id and gets a new
+        // single-use OTP URL; the old one is never reused.
+        let url = gateway
+            .otp_url("VRTC90001", "pat-secret")
+            .await
+            .expect("fresh OTP");
+        assert_eq!(
+            url,
+            "wss://api.derivws.com/trading/v1/options/ws/demo?otp=fresh"
+        );
+        let requests = handle.join().expect("mock server");
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.contains("POST /trading/v1/options/accounts/VRTC90001/otp"));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_refuses_an_otp_websocket_in_the_wrong_environment() {
+        // The token opens both accounts, but demo was selected. If the venue
+        // issues a real websocket URL, the platform refuses before connecting.
+        let (base, handle) = mock_http_once(
+            "200 OK",
+            r#"{"data":{"url":"wss://api.derivws.com/trading/v1/options/ws/real?otp=real"}}"#,
+        );
+        let gateway = DerivTradingGateway::new("APP123", base);
+        let err = gateway
+            .verify_account("VRTC90001", "pat-secret", "demo", Some("USD"))
+            .await
+            .expect_err("must refuse real WS in demo mode");
+        let msg = err.to_string();
+        assert!(msg.contains("environment mismatch"), "{msg}");
+        assert!(!msg.contains("otp="), "the issued URL/OTP must not leak: {msg}");
+        let _ = handle.join();
+    }
+
     #[tokio::test]
     #[ignore = "live trading round-trip: needs DERIV_TEST_TOKEN (trade-scoped PAT) and DERIV_TEST_ACCOUNT (a VRTC demo loginid) in the environment"]
     async fn demo_multiplier_round_trip() {
@@ -544,7 +1024,7 @@ mod tests {
         };
         let gateway = DerivTradingGateway::from_env();
         gateway
-            .session(&account, &token, |mut s| {
+            .session_checked(&account, &token, Some("demo"), None, |mut s| {
                 Box::pin(async move {
                     let balance = s.balance().await?;
                     assert!(balance > 1.0, "the demo account is funded: {balance}");

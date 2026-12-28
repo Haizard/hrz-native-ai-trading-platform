@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::UserContext;
+use crate::broker_routes;
 use crate::error::ApiError;
 use crate::extract::ApiJson;
 use crate::AppState;
@@ -201,39 +202,40 @@ fn parse_broker_id(raw: &str) -> Result<Uuid, ApiError> {
     })
 }
 
-/// Resolve the user's verified Deriv account and open its credentials, or the
-/// named refusal for each way that cannot hold. The plaintext token never
-/// leaves the returned adapter.
-async fn deriv_adapter_for(
-    state: &AppState,
+/// Pick the Deriv broker row this trade acts on.
+///
+/// `broker_account_id` is the `/brokers` row UUID — never a Deriv loginid.
+/// When omitted, the first verified Deriv row is used.
+async fn deriv_row_for(
     database: &db::Database,
-    user: &UserContext,
-    code: &'static str,
-    multiplier: f64,
+    user_id: Uuid,
     broker_account_id: Option<&str>,
-) -> Result<trading_engine::deriv::DerivAdapter, ApiError> {
-    let vault = state.vault.as_ref().ok_or_else(|| {
-        ApiError::unavailable(
-            "BROKER_KEK is not set in this deployment, so no stored broker credential can be opened",
-        )
-    })?;
-    let accounts = db::broker_accounts::list_broker_accounts(database.pool(), user.user_id).await?;
-    let row = match broker_account_id {
-        Some(id) => {
-            let id = parse_broker_id(id)?;
-            db::broker_accounts::get_broker_account(database.pool(), user.user_id, id)
+) -> Result<db::broker_accounts::BrokerAccountRow, ApiError> {
+    match broker_account_id.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let id = parse_broker_id(raw)?;
+            let row = db::broker_accounts::get_broker_account(database.pool(), user_id, id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::coded(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "BROKER_NOT_CONNECTED",
-                        format!("no Deriv account with id `{id}` on your profile"),
+                        format!("no broker account with id `{id}` on your profile"),
                     )
-                })?
+                })?;
+            if row.venue != "deriv" {
+                return Err(ApiError::coded(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VENUE_MISMATCH",
+                    "this broker account is not a Deriv account",
+                ));
+            }
+            Ok(row)
         }
         None => {
-            accounts
-                .into_iter()
+            let rows =
+                db::broker_accounts::list_broker_accounts(database.pool(), user_id).await?;
+            rows.into_iter()
                 .find(|row| row.venue == "deriv" && row.status == "verified")
                 .ok_or_else(|| {
                     ApiError::coded(
@@ -241,20 +243,30 @@ async fn deriv_adapter_for(
                         "BROKER_NOT_CONNECTED",
                         "no verified Deriv account on your profile -- connect one under Brokers first",
                     )
-                })?
+                })
         }
-    };
-    let loginid = row
-        .permissions
-        .get("account_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            ApiError::coded(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "BROKER_ACCOUNT_INCOMPLETE",
-                "this Deriv account has no loginid recorded; disconnect and reconnect it",
-            )
-        })?;
+    }
+}
+
+/// Resolve the selected Deriv account and open its credentials into an adapter
+/// bound to that account's environment. Refuses when no account is selected,
+/// when the selection is invalid/inactive, or when a real account has not been
+/// explicitly confirmed. The plaintext token never leaves the adapter.
+async fn deriv_adapter_for(
+    state: &AppState,
+    database: &db::Database,
+    user: &UserContext,
+    code: &'static str,
+    _multiplier: f64,
+    broker_account_id: Option<&str>,
+) -> Result<trading_engine::deriv::DerivAdapter, ApiError> {
+    let vault = state.vault.as_ref().ok_or_else(|| {
+        ApiError::unavailable(
+            "BROKER_KEK is not set in this deployment, so no stored broker credential can be opened",
+        )
+    })?;
+    let row = deriv_row_for(database, user.user_id, broker_account_id).await?;
+    let selection = broker_routes::resolve_deriv_selection(&row.permissions, None)?;
     let stored = db::broker_accounts::broker_account_secrets(database.pool(), user.user_id, row.id)
         .await?
         .ok_or_else(|| ApiError::not_found("no such broker account"))?;
@@ -271,16 +283,14 @@ async fn deriv_adapter_for(
         .map_err(|e| {
             ApiError::unavailable(format!("the stored credential could not be opened: {e}"))
         })?;
-    let mut adapter = trading_engine::deriv::DerivAdapter::new(
+    let adapter = trading_engine::deriv::DerivAdapter::new(
         ::market_data::deriv_trade::DerivTradingGateway::from_env(),
-        loginid,
+        selection.account_id,
         credentials.key().to_string(),
         code,
-        "USD",
-    );
-    if multiplier > 0.0 {
-        adapter = adapter.with_leverage(multiplier);
-    }
+        selection.currency,
+    )
+    .with_environment(selection.environment);
     Ok(adapter)
 }
 
@@ -462,6 +472,32 @@ mod tests {
             idempotency_key: None,
             broker_account_id: None,
         };
+
+        // The broker row UUID rides through the order parser; it is resolved to
+        // the selected Deriv account later, at the adapter layer.
+        let row_id = Uuid::new_v4().to_string();
+        let row_selected = OrderRequest {
+            symbol: "DERIV:Volatility 75".to_string(),
+            side: "buy".to_string(),
+            stake: 25.0,
+            multiplier: Some(100.0),
+            idempotency_key: Some("ui-row".to_string()),
+            broker_account_id: Some(row_id.clone()),
+        };
+        let (order, code, multiplier, broker_account_id) =
+            checked_order(&row_selected).expect("valid");
+        assert_eq!(code, "R_75");
+        assert_eq!(multiplier, 100.0);
+        assert_eq!(broker_account_id, Some(row_id.as_str()));
+        assert_eq!(order.client_order_id, "ui-row");
+
+        // A non-UUID broker_account_id is rejected by the broker row resolver.
+        let err = parse_broker_id("not-a-uuid").expect_err("bad id");
+        assert!(
+            err.message().contains("not a broker account id"),
+            "{}",
+            err.message()
+        );
         let err = checked_order(&OrderRequest {
             side: "up".to_string(),
             ..base.clone()
@@ -515,5 +551,71 @@ mod tests {
         // And a fresh uuid fills the idempotency gap.
         let (order, _, _, _) = checked_order(&base.clone()).expect("valid");
         assert!(!order.client_order_id.is_empty());
+    }
+
+    #[test]
+    fn a_stored_deriv_account_list_parses_into_account_responses() {
+        let permissions = serde_json::json!({
+            "deriv_accounts": [
+                {
+                    "account_id": "VRTC90001",
+                    "is_demo": true,
+                    "currency": "USD",
+                    "status": "active"
+                },
+                {
+                    "account_id": "CR123456",
+                    "is_demo": false,
+                    "currency": "USD"
+                }
+            ]
+        });
+        let row = mock_row("deriv", "my deriv", "verified", permissions);
+        let resp = crate::broker_routes::respond(&row);
+        assert_eq!(resp.venue, "deriv");
+        assert_eq!(resp.status, "verified");
+        assert_eq!(resp.deriv_accounts.len(), 2);
+        assert_eq!(resp.deriv_accounts[0].account_id, "VRTC90001");
+        assert!(resp.deriv_accounts[0].is_demo);
+        assert_eq!(resp.deriv_accounts[0].currency, Some("USD".to_string()));
+        assert_eq!(resp.deriv_accounts[0].status, Some("active".to_string()));
+        assert_eq!(resp.deriv_accounts[1].account_id, "CR123456");
+        assert!(!resp.deriv_accounts[1].is_demo);
+        assert_eq!(resp.deriv_accounts[1].currency, Some("USD".to_string()));
+    }
+
+    #[test]
+    fn a_row_without_a_stored_list_reports_an_empty_list() {
+        let row = mock_row(
+            "deriv",
+            "demo-only deriv",
+            "verified",
+            serde_json::json!({
+                "account_id": "VRTC90001",
+                "account_type": "virtual"
+            }),
+        );
+        let resp = crate::broker_routes::respond(&row);
+        assert!(resp.deriv_accounts.is_empty());
+    }
+
+    fn mock_row(
+        venue: &str,
+        label: &str,
+        status: &str,
+        permissions: serde_json::Value,
+    ) -> db::broker_accounts::BrokerAccountRow {
+        db::broker_accounts::BrokerAccountRow {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            venue: venue.to_string(),
+            label: label.to_string(),
+            status: status.to_string(),
+            permissions,
+            last_verified_at: Some(chrono::Utc::now().timestamp_micros() as i64),
+            last_error: None,
+            created_at: chrono::Utc::now().timestamp_micros() as i64,
+            updated_at: chrono::Utc::now().timestamp_micros() as i64,
+        }
     }
 }

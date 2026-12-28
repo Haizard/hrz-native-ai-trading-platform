@@ -7251,6 +7251,7 @@ function createChartPane(root, hooks = {}) {
     const ticket = Object.assign(document.createElement("div"), { className: "tradeTicket" });
     ticket.innerHTML = `
       <p class="menuLabel" style="margin:0">Trade ${escapeHtml(symbol.replace(/^DERIV(-FX)?:/, "Deriv "))}</p>
+      <div class="derivAccounts"></div>
       <div class="row">
         <select class="account" title="Deriv account"></select>
         <input class="stake" type="number" min="1" step="1" value="10" title="Stake (account currency)">
@@ -7264,6 +7265,7 @@ function createChartPane(root, hooks = {}) {
       <div class="msg"></div>`;
     const msg = ticket.querySelector(".msg");
     const positions = ticket.querySelector(".positions");
+    const derivAccountsEl = ticket.querySelector(".derivAccounts");
     const say = (text, isErr) => {
       msg.textContent = text;
       msg.classList.toggle("err", Boolean(isErr));
@@ -7279,30 +7281,141 @@ function createChartPane(root, hooks = {}) {
       const pick = values.includes(100) ? 100 : values[Math.floor(values.length / 2)];
       if (pick != null) leverageSelect.value = String(pick);
     };
-    // Load the user's Deriv accounts and populate the account selector.
-    const fillAccounts = async () => {
+    // The Deriv broker row and the accounts its token can see. The broker row
+    // UUID is what order routes take as `broker_account_id`; the selected Deriv
+    // loginid is persisted server-side by the selection endpoint.
+    let brokerRow = null;
+    let derivAccounts = [];
+    const renderAccountRows = () => {
+      const list = Object.assign(document.createElement("div"), {
+        className: "derivAccountList",
+      });
+      for (const acct of derivAccounts) {
+        const item = Object.assign(document.createElement("div"), {
+          className: "derivAccount",
+        });
+        const isDemo = Boolean(acct.is_demo);
+        item.innerHTML = `
+          <span class="derivAcctId">${escapeHtml(acct.account_id)}</span>
+          <span class="derivAcctTag${isDemo ? " demo" : " real"}">${isDemo ? "Demo" : "Real"}</span>
+          <span class="derivAcctBalance">${escapeHtml(formatDerivBalance(acct))}</span>
+          <span class="derivAcctCurrency">${escapeHtml(acct.status || "")}</span>
+          <span class="derivAcctSelected">${acct.selected ? "selected" : ""}</span>
+        `;
+        list.append(item);
+      }
+      return list;
+    };
+    const renderHeader = () => {
+      if (!brokerRow) return [];
+      const heading = Object.assign(document.createElement("p"), {
+        className: "menuLabel",
+        style: "margin:0",
+      });
+      heading.textContent = `${brokerRow.label} · ${brokerRow.status} · ${derivAuthLabel(brokerRow)}`;
+      return [heading, renderAccountRows()];
+    };
+    // Load the user's Deriv accounts, render id/type/balance/status/selection,
+    // and default to the demo account when one exists. Never auto-selects a
+    // real account.
+    const fillAccounts = async (preferAccountId) => {
       try {
         const accounts = await api("/brokers");
-        const derivAccounts = accounts.filter((a) => a.venue === "deriv");
+        const derivRows = accounts.filter((a) => a.venue === "deriv");
+        if (!derivRows.length) {
+          brokerRow = null;
+          derivAccounts = [];
+          derivAccountsEl.replaceChildren();
+          accountSelect.replaceChildren(
+            Object.assign(document.createElement("option"), {
+              value: "",
+              textContent: "No Deriv account connected",
+            })
+          );
+          return;
+        }
+        const keep = brokerRow && derivRows.find((r) => r.id === brokerRow.id);
+        brokerRow =
+          keep ||
+          derivRows.find((r) => r.status === "verified" && (r.deriv_accounts || []).length) ||
+          derivRows[0];
+        derivAccounts = brokerRow.deriv_accounts || [];
+        derivAccountsEl.replaceChildren(...renderHeader());
+        if (!derivAccounts.length) {
+          accountSelect.replaceChildren(
+            Object.assign(document.createElement("option"), {
+              value: "",
+              textContent: "No Deriv accounts discovered yet — Verify the connection",
+            })
+          );
+          return;
+        }
         accountSelect.replaceChildren();
-        const noAccount = Object.assign(document.createElement("option"), {
-          value: "",
-          textContent: derivAccounts.length ? "Pick an account" : "No Deriv account connected",
-        });
-        accountSelect.append(noAccount);
-        for (const a of derivAccounts) {
+        for (const acct of derivAccounts) {
           const opt = Object.assign(document.createElement("option"), {
-            value: a.id,
-            textContent: `${a.label} (${a.status})${a.account_type ? ` ${a.account_type}` : ""}`,
+            value: acct.account_id,
+            textContent: `${acct.account_id} · ${acct.is_demo ? "Demo" : "Real"} · ${formatDerivBalance(acct)}`,
           });
           accountSelect.append(opt);
         }
-        // Default to the first verified account if there is one.
-        const firstVerified = derivAccounts.find((a) => a.status === "verified");
-        if (firstVerified) accountSelect.value = firstVerified.id;
+        const chosen =
+          (preferAccountId && derivAccounts.find((a) => a.account_id === preferAccountId)) ||
+          derivAccounts.find((a) => a.account_id === brokerRow.selected_deriv_account_id) ||
+          derivAccounts.find((a) => a.is_demo);
+        if (chosen) {
+          accountSelect.value = chosen.account_id;
+          // Persist a demo default if the row has no selection yet, or if the
+          // caller asked for a specific account (never silently a real one).
+          if (
+            chosen.is_demo &&
+            (preferAccountId === chosen.account_id ||
+              brokerRow.selected_deriv_account_id !== chosen.account_id)
+          ) {
+            try {
+              await api("/brokers/deriv/accounts/select", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  broker_account_id: brokerRow.id,
+                  account_id: chosen.account_id,
+                }),
+              });
+              brokerRow.selected_deriv_account_id = chosen.account_id;
+              brokerRow.deriv_environment = "demo";
+              derivAccountsEl.replaceChildren(...renderHeader());
+            } catch (e) {
+              say("Could not persist account selection: " + (e.message || "unknown"), true);
+            }
+          }
+        } else {
+          accountSelect.value = "";
+        }
       } catch (e) {
-        accountSelect.replaceChildren();
-        say(e.message || "Could not load accounts", true);
+        derivAccountsEl.replaceChildren();
+        say(e.message || "Could not load Deriv accounts", true);
+      }
+    };
+    // Refresh balances/status from the server's active-account view. Balances
+    // are venue-reported (REST account list + OTP-verified balance), never
+    // inferred from open positions.
+    const refreshBalances = async () => {
+      if (!brokerRow) return;
+      try {
+        const view = await api(
+          "/brokers/deriv/accounts/active?broker_account_id=" + encodeURIComponent(brokerRow.id)
+        );
+        derivAccounts = view.accounts || [];
+        brokerRow.selected_deriv_account_id = view.selected_account_id;
+        brokerRow.deriv_environment = view.environment;
+        brokerRow.deriv_last_sync_at = view.last_sync_at;
+        brokerRow.status = view.status;
+        brokerRow.permissions = Object.assign({}, brokerRow.permissions || {}, {
+          deriv_authenticated_account_id: view.authenticated_account_id,
+          deriv_authenticated_environment: view.authenticated_environment,
+        });
+        derivAccountsEl.replaceChildren(...renderHeader());
+      } catch (e) {
+        // Leave the last rendered state on failure.
       }
     };
     api(`/trade/contracts?symbol=${encodeURIComponent(symbol)}`)
@@ -7315,10 +7428,11 @@ function createChartPane(root, hooks = {}) {
         fillMultipliers([100, 200, 300, 400]);
         say(e.message || "Could not load multipliers", true);
       });
-    fillAccounts();
+    const portfolioQuery = () =>
+      brokerRow ? `?broker_account_id=${encodeURIComponent(brokerRow.id)}` : "";
     const refreshPositions = async () => {
       try {
-        const entries = await api("/trade/portfolio");
+        const entries = await api("/trade/portfolio" + portfolioQuery());
         positions.hidden = entries.length === 0;
         positions.replaceChildren(...entries.map((c) => {
           const row = Object.assign(document.createElement("div"), { className: "pos" });
@@ -7334,11 +7448,12 @@ function createChartPane(root, hooks = {}) {
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({
                   contract_id: c.contract_id,
-                  broker_account_id: accountSelect.value || undefined,
+                  broker_account_id: brokerRow ? brokerRow.id : undefined,
                 }),
               });
               say(`Sold #${c.contract_id} for ${Number(r.sold_for).toFixed(2)}`);
               refreshPositions();
+              refreshBalances();
             } catch (e) {
               say(e.message || "Sell failed", true);
               sell.disabled = false;
@@ -7351,6 +7466,25 @@ function createChartPane(root, hooks = {}) {
         say(e.message || "Portfolio unavailable", true);
       }
     };
+    accountSelect.addEventListener("change", async () => {
+      if (!brokerRow || !accountSelect.value) return;
+      const chosen = derivAccounts.find((a) => a.account_id === accountSelect.value);
+      if (!chosen) return;
+      accountSelect.disabled = true;
+      try {
+        await persistDerivSelection(brokerRow, chosen.account_id, { connect: true });
+        say(`Selected and authenticated ${chosen.account_id} (${chosen.is_demo ? "demo" : "REAL"})`);
+        await fillAccounts(chosen.account_id);
+        await refreshBalances();
+        await refreshPositions();
+      } catch (e) {
+        const previous = brokerRow.selected_deriv_account_id;
+        if (previous) accountSelect.value = previous;
+        say(e.message || "Account selection failed", true);
+      } finally {
+        accountSelect.disabled = false;
+      }
+    });
     for (const btn of ticket.querySelectorAll("button[data-side]")) {
       btn.addEventListener("click", async () => {
         const stake = Number(ticket.querySelector(".stake").value);
@@ -7358,6 +7492,7 @@ function createChartPane(root, hooks = {}) {
         btn.disabled = true;
         if (!leverageSelect.value) { say("Multipliers are still loading", true); btn.disabled = false; return; }
         if (!accountSelect.value) { say("Pick a Deriv account first", true); btn.disabled = false; return; }
+        if (!brokerRow) { say("No Deriv connection loaded", true); btn.disabled = false; return; }
         say("Placing...");
         try {
           const r = await api("/trade/order", {
@@ -7369,11 +7504,12 @@ function createChartPane(root, hooks = {}) {
               stake,
               multiplier: leverage,
               idempotency_key: `ui-${symbol}-${btn.dataset.side}-${stake}-${leverage}-${Date.now()}`,
-              broker_account_id: accountSelect.value,
+              broker_account_id: brokerRow.id,
             }),
           });
           say(`${r.contract_type} #${r.contract_id} at ${r.price} (stake ${r.stake}, ${r.multiplier}x)`);
           refreshPositions();
+          refreshBalances();
         } catch (e) {
           say(e.message || "Order refused", true);
         } finally {
@@ -7381,7 +7517,10 @@ function createChartPane(root, hooks = {}) {
         }
       });
     }
-    refreshPositions();
+    fillAccounts().then(() => {
+      refreshPositions();
+      refreshBalances();
+    });
     return [ticket];
   }
 
@@ -15962,6 +16101,133 @@ function paintBrokerGuidance() {
   guidance.append(link, document.createTextNode(` — ${venue.guidance}`));
 }
 
+function formatDerivBalance(account) {
+  if (account.balance == null || !Number.isFinite(Number(account.balance))) return "—";
+  return `${Number(account.balance).toFixed(2)} ${account.currency || ""}`.trim();
+}
+
+function formatDerivSync(ns) {
+  if (!ns) return "never";
+  const ms = Number(ns) / 1e6;
+  return Number.isFinite(ms) ? new Date(ms).toLocaleString() : "never";
+}
+
+function isDerivAuthenticated(account) {
+  const perms = account.permissions || {};
+  return Boolean(
+    account.selected_deriv_account_id &&
+      account.deriv_environment &&
+      perms.deriv_authenticated_account_id === account.selected_deriv_account_id &&
+      perms.deriv_authenticated_environment === account.deriv_environment
+  );
+}
+
+function derivAuthLabel(account) {
+  const env = account.deriv_environment ? account.deriv_environment.toUpperCase() : "none";
+  const auth = isDerivAuthenticated(account)
+    ? `authenticated (${env}) since ${formatDerivSync(account.deriv_last_sync_at)}`
+    : "not authenticated — click Connect to verify over a fresh OTP session";
+  return `Trading environment: ${env} · ${auth}`;
+}
+
+async function persistDerivSelection(account, accountId, { connect = false } = {}) {
+  const chosen = (account.deriv_accounts || []).find((a) => a.account_id === accountId);
+  if (!chosen) throw new Error("That account is not one of the discovered Deriv accounts");
+  let confirmReal = false;
+  if (!chosen.is_demo) {
+    confirmReal = window.confirm(
+      `Switch to the REAL Deriv account ${chosen.account_id}? Real funds will be at risk.`
+    );
+    if (!confirmReal) throw new Error("Real account selection was not confirmed");
+  }
+  const payload = {
+    broker_account_id: account.id,
+    account_id: accountId,
+    confirm_real: confirmReal,
+  };
+  const opts = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+  await api("/brokers/deriv/accounts/select", opts);
+  if (connect) {
+    await api("/brokers/deriv/accounts/connect", opts);
+  }
+}
+
+function paintDerivBrokerPanel(account) {
+  const panel = Object.assign(document.createElement("div"), {
+    className: "derivBrokerPanel",
+  });
+  const accounts = account.deriv_accounts || [];
+  const status = Object.assign(document.createElement("div"), {
+    className: "derivBrokerStatus",
+    textContent: derivAuthLabel(account),
+  });
+  const list = Object.assign(document.createElement("div"), { className: "derivAccountList" });
+  if (!accounts.length) {
+    list.append(
+      Object.assign(document.createElement("div"), {
+        className: "derivAccountEmpty",
+        textContent: "No Deriv accounts discovered yet — click Verify to re-read the token's accounts.",
+      })
+    );
+  }
+  for (const acct of accounts) {
+    const item = Object.assign(document.createElement("div"), { className: "derivAccount" });
+    const isDemo = Boolean(acct.is_demo);
+    item.innerHTML = `
+      <span class="derivAcctId">${escapeHtml(acct.account_id)}</span>
+      <span class="derivAcctTag${isDemo ? " demo" : " real"}">${isDemo ? "Demo" : "Real"}</span>
+      <span class="derivAcctBalance">${escapeHtml(formatDerivBalance(acct))}</span>
+      <span class="derivAcctCurrency">${escapeHtml(acct.status || "")}</span>
+      <span class="derivAcctSelected">${acct.selected ? "selected" : ""}</span>
+    `;
+    list.append(item);
+  }
+  const controls = Object.assign(document.createElement("div"), { className: "derivBrokerControls" });
+  const select = Object.assign(document.createElement("select"), { title: "Deriv account" });
+  for (const acct of accounts) {
+    select.append(
+      Object.assign(document.createElement("option"), {
+        value: acct.account_id,
+        textContent: `${acct.account_id} · ${acct.is_demo ? "Demo" : "Real"} · ${formatDerivBalance(acct)}`,
+      })
+    );
+  }
+  if (account.selected_deriv_account_id) {
+    select.value = account.selected_deriv_account_id;
+  } else {
+    const demo = accounts.find((a) => a.is_demo);
+    if (demo) select.value = demo.account_id;
+  }
+  const selectBtn = Object.assign(document.createElement("button"), {
+    textContent: "Select",
+    title: "Save this account as the active Deriv account",
+  });
+  const connectBtn = Object.assign(document.createElement("button"), {
+    textContent: "Connect",
+    title: "Authenticate the selected account over a fresh OTP session and verify its balance",
+  });
+  const run = async (btn, connect) => {
+    if (!select.value) return;
+    btn.disabled = true;
+    try {
+      await persistDerivSelection(account, select.value, { connect });
+      refreshBrokers();
+    } catch (e) {
+      btn.disabled = false;
+      alert(e.message);
+    }
+  };
+  selectBtn.onclick = () => run(selectBtn, false);
+  connectBtn.onclick = () => run(connectBtn, true);
+  controls.append(select, selectBtn, connectBtn);
+  panel.append(status, list, controls);
+  return panel;
+}
+
 async function refreshBrokers() {
   const out = el("brokerList");
   if (!token()) {
@@ -15977,6 +16243,7 @@ async function refreshBrokers() {
     }
     out.innerHTML = "";
     for (const account of accounts) {
+      const block = Object.assign(document.createElement("div"), { className: "brokerAccountBlock" });
       const row = Object.assign(document.createElement("div"), { className: "brokerRow" });
       const status = Object.assign(document.createElement("span"), {
         className: `status-${account.status}`,
@@ -16008,7 +16275,11 @@ async function refreshBrokers() {
         }
       };
       row.append(label, status, spacer, verify, remove);
-      out.append(row);
+      block.append(row);
+      if (account.venue === "deriv") {
+        block.append(paintDerivBrokerPanel(account));
+      }
+      out.append(block);
     }
   } catch (e) {
     out.innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;

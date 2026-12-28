@@ -13,7 +13,7 @@
 
 use analytics_core::types::{Candle, Timeframe};
 use futures::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::MarketDataError;
@@ -580,37 +580,146 @@ pub struct DerivAuth {
     pub scopes: Vec<String>,
 }
 
-/// The REST base for account-level calls (token checks).
+/// The REST base for account-level calls (token checks and account list).
 pub const DERIV_REST_URL: &str = "https://api.derivws.com";
+
+// ---------------------------------------------------------------------------
+// Account discovery for a token that may cover more than one trading account.
+//
+// A single Deriv API token can open more than one options trading account
+// (demo and real under one login, several demo accounts, and so on). The token
+// itself does not say which account a trade should hit -- the account list does.
+//
+// The platform's old shortcut was to take the first active account and bind the
+// token to that one loginid. That shortcut is what sent the user's Boom order to
+// the zero-balance real account when the same token also opened a funded demo
+// account.
+//
+// The fix is explicit account discovery: read the whole list, let the caller pick
+// the account by id or by preference (demo first), and start an OTP session for
+// that exact account. One token, many possible loginids.
+// ---------------------------------------------------------------------------
 
 /// The `GET /trading/v1/options/accounts` envelope.
 #[derive(Debug, Deserialize)]
-struct DerivAccountsResponse {
+pub(crate) struct DerivAccountsResponse {
     #[serde(default)]
-    data: Option<Vec<DerivAccountWire>>,
+    pub(crate) data: Option<Vec<DerivAccountWire>>,
     #[serde(default)]
-    errors: Option<Vec<DerivRestError>>,
+    pub(crate) errors: Option<Vec<DerivRestError>>,
 }
 
-/// One account row from the accounts list (extra fields ignored).
-#[derive(Debug, Deserialize)]
-struct DerivAccountWire {
-    account_id: String,
+/// One account row from the accounts list.
+///
+/// Public so the trading-engine crate can re-export it for the api-gateway and
+/// the db layer. The platform treats this as a persisted, venue-authored record,
+/// not as a credential.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct DerivAccountWire {
+    /// The Deriv account id this account row names (`DOT...`, `VRTC...`, `CR...`).
+    pub account_id: String,
+    /// Account currency, when reported.
     #[serde(default)]
-    currency: Option<String>,
+    pub currency: Option<String>,
+    /// Account type, when reported (`demo`, `real`).
+    ///
+    /// Authoritative: the platform never guesses demo/real from the account id
+    /// prefix or from its position in the list.
     #[serde(default)]
-    account_type: Option<String>,
+    pub account_type: Option<String>,
+    /// Account group, when reported (`row`, ...).
     #[serde(default)]
-    status: Option<String>,
+    pub group: Option<String>,
+    /// Account balance, when reported by the REST account list.
+    #[serde(default)]
+    pub balance: Option<f64>,
+    /// Account status, when reported (`active`, `pending`, ...).
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 /// One entry of the REST `errors` array.
 #[derive(Debug, Deserialize)]
-struct DerivRestError {
+pub(crate) struct DerivRestError {
     #[serde(default)]
-    code: Option<String>,
+    pub(crate) code: Option<String>,
     #[serde(default)]
-    message: Option<String>,
+    pub(crate) message: Option<String>,
+}
+
+/// A Deriv account the token can see, after the platform has picked it.
+///
+/// This is the stable type the rest of the platform uses: the rest of the code
+/// never reaches for `DerivAccountWire` directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivAccount {
+    /// The Deriv account id to use on orders and on the OTP call.
+    pub account_id: String,
+    /// The account's currency, when known.
+    pub currency: Option<String>,
+    /// Whether this is a demo/virtual account.
+    pub is_demo: bool,
+    /// The account group the venue reported, when known.
+    pub group: Option<String>,
+    /// The account balance reported by the accounts list, when known.
+    pub balance: Option<f64>,
+    /// The account status the venue reported.
+    pub status: Option<String>,
+}
+
+impl DerivAccount {
+    /// True when the venue reported this as a demo account.
+    #[must_use]
+    pub fn is_demo(&self) -> bool {
+        self.is_demo
+    }
+
+    /// The environment label the rest of the platform persists.
+    #[must_use]
+    pub fn environment(&self) -> &'static str {
+        if self.is_demo { "demo" } else { "real" }
+    }
+
+    /// True when the venue reports this account as active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.status.as_deref() == Some("active")
+    }
+}
+
+/// The accounts a token can see, plus the token check the old code still needs.
+///
+/// This replaces the old single-account shortcut as the primary way the platform
+/// decides what a token can trade.
+#[derive(Debug, Clone)]
+pub struct DerivTokenInfo {
+    /// Every active options account the token can see.
+    pub accounts: Vec<DerivAccount>,
+    /// The token's scopes, when the venue reported them.
+    pub scopes: Vec<String>,
+    /// The first active account, kept only for backwards compatibility with code
+    /// that still reads `DerivAuth`. Prefer [`DerivTokenInfo::accounts`] now.
+    pub first_active: Option<DerivAccount>,
+}
+
+impl DerivTokenInfo {
+    /// The account the old `authorize` shortcut would have returned.
+    #[must_use]
+    pub fn first_active_account(&self) -> Option<&DerivAccount> {
+        self.first_active.as_ref()
+    }
+
+    /// The demo account the platform defaults to, when the token opens one.
+    ///
+    /// Demo accounts are preferred by metadata (`account_type == "demo"`), never
+    /// by list order.
+    #[must_use]
+    pub fn demo_account(&self) -> Option<&DerivAccount> {
+        self.accounts
+            .iter()
+            .find(|a| a.is_demo && (a.is_active() || a.status.is_none()))
+            .or_else(|| self.accounts.iter().find(|a| a.is_demo))
+    }
 }
 
 impl DerivClient {
@@ -729,23 +838,51 @@ impl DerivClient {
         }
     }
 
-    /// Validate an API token. The new Deriv Options API has no `authorize`
-    /// message on the WebSocket (it answers `UnknownMethod`), so the check is
-    /// the REST accounts list: `GET /trading/v1/options/accounts` with the
-    /// token as Bearer and the platform's app id. A 200 proves the token and
-    /// the `trade` scope; the first active account (real or demo) names the
-    /// account it opens.
+    /// Validate an API token and read the accounts it can see.
+    ///
+    /// The new Deriv Options API has no `authorize` message on the WebSocket
+    /// (it answers `UnknownMethod`), so the check is the REST accounts list:
+    /// `GET /trading/v1/options/accounts` with the token as Bearer and the
+    /// platform's app id. A 200 proves the token and the `trade` scope; the
+    /// returned account list is the ground truth for which accounts the token
+    /// can trade.
+    ///
+    /// This is the function the platform uses now. It returns every active
+    /// options account the token can see, not just the first one.
     ///
     /// # Errors
     /// [`MarketDataError::Normalization`] on a Deriv error reply or a
     /// transport failure (the caller distinguishes "bad token" from "cannot
     /// reach the venue" by the error text).
-    pub async fn authorize(&self, token: &str) -> Result<DerivAuth, MarketDataError> {
-        let url = format!("{DERIV_REST_URL}/trading/v1/options/accounts");
+    pub async fn authorize(&self, token: &str) -> Result<DerivTokenInfo, MarketDataError> {
+        Self::accounts_internal_at(token, &self.app_id, DERIV_REST_URL).await
+    }
+
+    /// Read every options trading account a token can see.
+    ///
+    /// Use this when you need to choose an account explicitly -- for example,
+    /// when the same token opens both a demo and a real account and you want to
+    /// trade the demo one.
+    ///
+    /// # Errors
+    /// Same as [`DerivClient::authorize`].
+    pub async fn accounts(&self, token: &str) -> Result<Vec<DerivAccount>, MarketDataError> {
+        let info = Self::accounts_internal_at(token, &self.app_id, DERIV_REST_URL).await?;
+        Ok(info.accounts)
+    }
+
+    /// The shared implementation behind [`authorize`] and [`accounts`].
+    async fn accounts_internal_at(
+        token: &str,
+        app_id: &str,
+        rest_url: &str,
+    ) -> Result<DerivTokenInfo, MarketDataError> {
+        let url = format!("{rest_url}/trading/v1/options/accounts");
         let response = reqwest::Client::new()
             .get(&url)
             .header("Authorization", format!("Bearer {token}"))
-            .header("Deriv-App-ID", &self.app_id)
+            .header("Deriv-App-ID", app_id)
+            .header("Accept", "application/json")
             .send()
             .await
             .map_err(|e| {
@@ -755,44 +892,75 @@ impl DerivClient {
         let text = response.text().await.map_err(|e| {
             MarketDataError::Normalization(format!("deriv accounts reply failed: {e}"))
         })?;
-        let reply: DerivAccountsResponse = serde_json::from_str(&text).map_err(|e| {
-            MarketDataError::Normalization(format!(
-                "deriv accounts reply did not parse (HTTP {status}): {e}"
-            ))
-        })?;
-        let rest_errors = reply.errors.unwrap_or_default();
-        if !status.is_success() || !rest_errors.is_empty() {
-            let detail = rest_errors
-                .first()
-                .map(|err| {
-                    format!(
-                        "{}: {}",
-                        err.code.as_deref().unwrap_or("error"),
-                        err.message.as_deref().unwrap_or("unknown")
-                    )
-                })
-                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-            return Err(MarketDataError::Normalization(format!("deriv {detail}")));
-        }
-        let accounts = reply.data.unwrap_or_default();
-        let account = accounts
-            .iter()
-            .find(|a| a.status.as_deref() == Some("active"))
-            .or_else(|| accounts.first())
-            .ok_or_else(|| {
-                MarketDataError::Normalization(
-                    "deriv token has no options trading account".to_string(),
-                )
-            })?;
-        let is_demo = account.account_type.as_deref() == Some("demo");
-        Ok(DerivAuth {
-            loginid: account.account_id.clone(),
-            currency: account.currency.clone(),
-            is_virtual: Some(if is_demo { 1.0 } else { 0.0 }),
-            // A 200 from this endpoint means the token carries `trade`.
-            scopes: vec!["trade".to_string()],
-        })
+        parse_accounts_response(status.is_success(), status.as_u16(), &text)
     }
+}
+
+/// Parse the `GET /trading/v1/options/accounts` body.
+///
+/// Kept as a pure function so response-shape handling (including Deriv's
+/// `errors` array, optional fields, and metadata-based demo identification) is
+/// testable without the network.
+pub(crate) fn parse_accounts_response(
+    http_ok: bool,
+    status_code: u16,
+    body: &str,
+) -> Result<DerivTokenInfo, MarketDataError> {
+    let reply: DerivAccountsResponse = serde_json::from_str(body).map_err(|e| {
+        MarketDataError::Normalization(format!(
+            "deriv accounts reply did not parse (HTTP {status_code}): {e}"
+        ))
+    })?;
+    let rest_errors = reply.errors.unwrap_or_default();
+    if !http_ok || !rest_errors.is_empty() {
+        let detail = rest_errors
+            .first()
+            .map(|err| {
+                format!(
+                    "{}: {}",
+                    err.code.as_deref().unwrap_or("error"),
+                    err.message.as_deref().unwrap_or("unknown")
+                )
+            })
+            .unwrap_or_else(|| format!("HTTP {status_code}"));
+        return Err(MarketDataError::Normalization(format!("deriv {detail}")));
+    }
+    let raw = reply.data.unwrap_or_default();
+    let accounts = raw
+        .into_iter()
+        .map(|a| {
+            // Authoritative metadata only. An unknown/absent account_type is
+            // treated as real (the safe direction: never mislabel real as demo).
+            let is_demo = a
+                .account_type
+                .as_deref()
+                .map(|t| t.eq_ignore_ascii_case("demo") || t.eq_ignore_ascii_case("virtual"))
+                .unwrap_or(false);
+            DerivAccount {
+                account_id: a.account_id,
+                currency: a.currency,
+                is_demo,
+                group: a.group,
+                balance: a.balance,
+                status: a.status,
+            }
+        })
+        .collect::<Vec<_>>();
+    if accounts.is_empty() {
+        return Err(MarketDataError::Normalization(
+            "deriv token has no options trading account".to_string(),
+        ));
+    }
+    let first_active = accounts
+        .iter()
+        .find(|a| a.is_active())
+        .cloned()
+        .or_else(|| accounts.first().cloned());
+    Ok(DerivTokenInfo {
+        accounts,
+        scopes: vec!["trade".to_string()],
+        first_active,
+    })
 }
 
 /// Parse a `Deriv:...` or `DERIV-FX:...` namespace into the Deriv code, when
@@ -940,21 +1108,49 @@ mod tests {
 
     #[test]
     fn an_accounts_reply_and_a_rest_error_parse() {
-        let ok: DerivAccountsResponse = serde_json::from_str(
-            r#"{"data":[{"account_id":"DOT90004580","balance":10000,"currency":"USD","group":"demo","status":"active","account_type":"demo"}]}"#,
+        let info = parse_accounts_response(
+            true,
+            200,
+            r#"{"data":[
+                {"account_id":"CR123456","balance":0,"currency":"USD","group":"row","status":"active","account_type":"real"},
+                {"account_id":"VRTC90001","balance":10000,"currency":"USD","group":"demo","status":"active","account_type":"demo"}
+            ]}"#,
         )
         .expect("parses");
-        let accounts = ok.data.expect("accounts");
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].account_id, "DOT90004580");
-        assert_eq!(accounts[0].currency.as_deref(), Some("USD"));
-        assert_eq!(accounts[0].account_type.as_deref(), Some("demo"));
-        let bad: DerivAccountsResponse = serde_json::from_str(
+        // Both accounts are discovered; demo is identified by metadata, not by
+        // being first in the list.
+        assert_eq!(info.accounts.len(), 2);
+        assert!(!info.accounts[0].is_demo);
+        assert!(info.accounts[1].is_demo);
+        assert_eq!(info.accounts[1].balance, Some(10000.0));
+        assert_eq!(info.accounts[1].group.as_deref(), Some("demo"));
+        assert_eq!(info.accounts[1].environment(), "demo");
+        assert_eq!(info.demo_account().map(|a| a.account_id.as_str()), Some("VRTC90001"));
+
+        // Deriv's REST errors array is surfaced as a refusal.
+        let err = parse_accounts_response(
+            false,
+            401,
             r#"{"errors":[{"status":401,"code":"Unauthorized","message":"Invalid or missing authentication credentials"}]}"#,
         )
-        .expect("parses");
-        let err = bad.errors.expect("errors");
-        assert_eq!(err[0].code.as_deref(), Some("Unauthorized"));
+        .expect_err("error reply");
+        assert!(err.to_string().contains("Unauthorized"), "{err}");
+
+        // Empty account list is refused rather than silently producing no
+        // account to trade.
+        let empty = parse_accounts_response(true, 200, r#"{"data":[]}"#).expect_err("empty");
+        assert!(empty.to_string().contains("no options trading account"), "{empty}");
+
+        // Missing optional fields parse safely.
+        let sparse = parse_accounts_response(
+            true,
+            200,
+            r#"{"data":[{"account_id":"DOT90004580","account_type":"demo"}]}"#,
+        )
+        .expect("sparse row");
+        assert!(sparse.accounts[0].is_demo);
+        assert_eq!(sparse.accounts[0].currency, None);
+        assert_eq!(sparse.accounts[0].status, None);
     }
 
     #[tokio::test]

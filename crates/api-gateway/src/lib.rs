@@ -622,6 +622,25 @@ pub fn router(state: AppState) -> Router {
             get(broker_routes::list).post(broker_routes::connect),
         )
         .route("/brokers/available", get(broker_routes::available))
+        // Deriv account discovery / explicit selection / OTP-authenticated
+        // connect. Registered before `/brokers/{id}` so the literal paths are
+        // never read as a broker row id.
+        .route(
+            "/brokers/deriv/accounts",
+            get(broker_routes::list_deriv_accounts),
+        )
+        .route(
+            "/brokers/deriv/accounts/active",
+            get(broker_routes::active_deriv_account),
+        )
+        .route(
+            "/brokers/deriv/accounts/select",
+            post(broker_routes::select_deriv_account),
+        )
+        .route(
+            "/brokers/deriv/accounts/connect",
+            post(broker_routes::connect_deriv_account),
+        )
         .route(
             "/brokers/{id}",
             get(broker_routes::get).delete(broker_routes::disconnect),

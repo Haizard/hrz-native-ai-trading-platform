@@ -22,6 +22,8 @@ use async_trait::async_trait;
 use market_data::deriv_trade::{ContractOrder, DerivTradingGateway, ProposalParams, Purchase};
 use zeroize::Zeroizing;
 
+pub use market_data::deriv::DerivAccountWire;
+
 use crate::error::ExecutionError;
 use crate::execution::{
     ExchangeAdapter, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderStatusReport, OrderType,
@@ -47,6 +49,9 @@ pub struct DerivAdapter {
     code: &'static str,
     currency: String,
     leverage: f64,
+    /// Selected environment: `demo` or `real`. Set explicitly by the account
+    /// selection flow; an adapter without one refuses every venue call.
+    environment: Option<String>,
     /// Our client order ids to the venue's contract ids. Reset with the
     /// process; `reconcile` marks the contracts it cannot map back.
     contracts: Mutex<HashMap<String, u64>>,
@@ -75,11 +80,34 @@ impl DerivAdapter {
             code,
             currency: currency.into(),
             leverage,
+            environment: None,
             contracts: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Bind the adapter to the selected environment (`demo` or `real`). Every
+    /// session then asserts the OTP websocket and authenticated loginid match.
+    #[must_use]
+    pub fn with_environment(mut self, environment: impl Into<String>) -> Self {
+        self.environment = Some(environment.into());
+        self
+    }
+
+    /// The selected environment, if any.
+    #[must_use]
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
+
+    /// The Deriv account id this adapter trades.
+    #[must_use]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
     /// One OTP session's worth of calls, with our account and token bound.
+    /// The session verifies the authenticated loginid, environment, and
+    /// currency before `f` runs.
     async fn with_session<T>(
         &self,
         f: impl FnOnce(
@@ -87,8 +115,43 @@ impl DerivAdapter {
         )
             -> futures::future::BoxFuture<'_, Result<T, market_data::MarketDataError>>,
     ) -> Result<T, ExecutionError> {
+        let environment = self.environment.as_deref().ok_or_else(|| {
+            ExecutionError::OrderRejected(
+                "deriv adapter has no selected account environment; select the demo/real account first"
+                    .to_string(),
+            )
+        })?;
         self.gateway
-            .session(&self.account_id, &self.token, f)
+            .session_checked(
+                &self.account_id,
+                &self.token,
+                Some(environment),
+                Some(&self.currency),
+                f,
+            )
+            .await
+            .map(|(_, result)| result)
+            .map_err(|e| ExecutionError::Transport(e.to_string()))
+    }
+
+    /// Connect via a fresh OTP session, verify the authenticated account and
+    /// balance, and return what the venue proved. Does not place an order.
+    pub async fn verify_account(
+        &self,
+    ) -> Result<market_data::deriv_trade::VerifiedAccount, ExecutionError> {
+        let environment = self.environment.as_deref().ok_or_else(|| {
+            ExecutionError::OrderRejected(
+                "deriv adapter has no selected account environment; select the demo/real account first"
+                    .to_string(),
+            )
+        })?;
+        self.gateway
+            .verify_account(
+                &self.account_id,
+                &self.token,
+                environment,
+                Some(&self.currency),
+            )
             .await
             .map_err(|e| ExecutionError::Transport(e.to_string()))
     }

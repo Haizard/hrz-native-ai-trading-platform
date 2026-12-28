@@ -93,6 +93,71 @@
 
 .tradeTicket select.account[hidden] { display: none; }
 
+.tradeTicket .derivAccounts { margin: 6px 0 8px; }
+
+.tradeTicket .derivAccountList { display: grid; gap: 4px; margin-top: 6px; }
+
+.tradeTicket .derivAccount {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.tradeTicket .derivAcctId { font-family: var(--font-mono); color: var(--text-3); }
+
+.tradeTicket .derivAcctTag { font-size: 10px; padding: 1px 5px; border-radius: 3px; text-transform: uppercase; color: var(--muted); }
+
+.tradeTicket .derivAccount .derivAcctTag.demo { background: color-mix(in srgb, var(--up) 14%, transparent); color: var(--up); }
+
+.tradeTicket .derivAccount .derivAcctTag.real { background: color-mix(in srgb, var(--down) 14%, transparent); color: var(--down); }
+
+.tradeTicket .derivAcctCurrency { color: var(--muted); }
+
+.tradeTicket .derivAcctBalance {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  color: var(--text-3);
+  min-width: 64px;
+  text-align: right;
+}
+
+.tradeTicket .derivAcctSelected { font-size: 10px; color: var(--accent); }
+
+.derivBrokerPanel {
+  margin: 6px 0 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.derivBrokerStatus { color: var(--text-2); }
+
+.derivBrokerPanel .derivAccountList { display: grid; gap: 4px; }
+
+.derivBrokerPanel .derivAccount {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+}
+
+.derivBrokerPanel .derivAcctId { font-family: var(--font-mono); color: var(--text-3); }
+.derivBrokerPanel .derivAcctTag { font-size: 10px; padding: 1px 5px; border-radius: 3px; text-transform: uppercase; color: var(--muted); }
+.derivBrokerPanel .derivAcctTag.demo { background: color-mix(in srgb, var(--up) 14%, transparent); color: var(--up); }
+.derivBrokerPanel .derivAcctTag.real { background: color-mix(in srgb, var(--down) 14%, transparent); color: var(--down); }
+.derivBrokerPanel .derivAcctCurrency { color: var(--muted); }
+.derivBrokerPanel .derivAcctBalance { margin-left: auto; font-family: var(--font-mono); color: var(--text-3); }
+.derivBrokerPanel .derivAcctSelected { font-size: 10px; color: var(--accent); }
+
+.derivBrokerControls { display: flex; gap: 6px; align-items: center; }
+.derivBrokerControls select { flex: 1; min-width: 0; }
+.derivAccountEmpty { color: var(--muted); font-size: 11px; }
+
 .tradeTicket button.up { border-color: var(--up); color: var(--up); font-weight: 600; flex: 1; }
 
 .tradeTicket button.up:hover { background: var(--up); color: var(--accent-ink); }

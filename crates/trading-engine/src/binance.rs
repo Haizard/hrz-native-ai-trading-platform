@@ -172,7 +172,19 @@ pub struct AccountCheck {
     pub permissions: Vec<String>,
     /// The venue's id for the account, so an operator can tell two connected
     /// accounts apart without a second call.
+    ///
+    /// For Deriv specifically, a single token can open more than one trading
+    /// account. When the platform discovers more than one, the full list lives
+    /// in [`deriv_accounts`] and this field keeps the first one for backwards
+    /// compatibility.
     pub account_id: Option<String>,
+    /// Every Deriv options account the token can see, when the venue is Deriv
+    /// and the accounts list was read. Empty for other venues.
+    ///
+    /// This is what lets the platform route a trade to the demo account when the
+    /// same token also opens a real account, instead of silently picking the first
+    /// one.
+    pub deriv_accounts: Vec<crate::deriv::DerivAccountWire>,
     /// Commission tier, in the venue's own units.
     pub maker_commission: Option<f64>,
     /// Commission tier, in the venue's own units.
@@ -221,6 +233,7 @@ impl AccountCheck {
                 .get("uid")
                 .map(|value| as_string(Some(value)))
                 .filter(|value| !value.is_empty()),
+            deriv_accounts: Vec::new(),
             maker_commission: body.get("makerCommission").and_then(as_f64),
             taker_commission: body.get("takerCommission").and_then(as_f64),
         }

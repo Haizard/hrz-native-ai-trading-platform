@@ -962,20 +962,12 @@ async fn live_adapter(
         })?;
 
     if stored.venue == "deriv" {
-        // The Deriv arm: the token rides as the key (no secret), the loginid
-        // comes from the venue check's account_id, and the instrument is the
-        // bot's namespaced symbol.
-        let loginid = resolved
-            .permissions
-            .get("account_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ApiError::coded(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "BROKER_ACCOUNT_INCOMPLETE",
-                    "this Deriv account has no loginid recorded; disconnect and reconnect it so the venue check can refresh",
-                )
-            })?;
+        // The Deriv arm: the token rides as the key (no secret), the selected
+        // Deriv account/environment comes from the row's explicit selection, and
+        // the instrument is the bot's namespaced symbol. A real account must
+        // have been selected with confirmation; demo mode never falls back to
+        // real and the session verifies the authenticated loginid/environment.
+        let selection = crate::broker_routes::resolve_deriv_selection(&resolved.permissions, None)?;
         let code = ::market_data::deriv::code_for_namespaced(symbol).ok_or_else(|| {
             ApiError::coded(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -985,11 +977,12 @@ async fn live_adapter(
         })?;
         let adapter = trading_engine::deriv::DerivAdapter::new(
             ::market_data::deriv_trade::DerivTradingGateway::from_env(),
-            loginid,
+            selection.account_id,
             credentials.key().to_string(),
             code,
-            "USD",
-        );
+            selection.currency,
+        )
+        .with_environment(selection.environment);
         return Ok(Box::new(adapter) as Box<dyn trading_engine::ExchangeAdapter>);
     }
     if stored.venue == "binance_testnet" {

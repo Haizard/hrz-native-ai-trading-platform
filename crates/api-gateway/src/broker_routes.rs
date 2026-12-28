@@ -44,7 +44,7 @@
 //! leave a live bot trading an account its owner has just withdrawn consent
 //! for, with real orders, which is the failure this endpoint exists to prevent.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -139,12 +139,12 @@ pub struct ConnectRequest {
 
 /// One account, as a client sees it.
 ///
-/// There is deliberately no field that could hold a key or a secret. A response
-/// type that cannot carry one is a response type that cannot leak one, whatever
-/// a later edit to a handler does.
+/// There is deliberately no field that could hold a key, an OTP, or an
+/// authenticated WebSocket URL. A response type that cannot carry one is a
+/// response type that cannot leak one, whatever a later edit to a handler does.
 #[derive(Debug, Serialize)]
 pub struct BrokerAccountResponse {
-    /// The account id.
+    /// The broker account id.
     pub id: String,
     /// Lowercase venue name.
     pub venue: String,
@@ -161,12 +161,142 @@ pub struct BrokerAccountResponse {
     pub may_trade: bool,
     /// What the venue said the key may do, verbatim, or `null` before a check.
     pub permissions: Value,
+    /// The Deriv accounts this token can see, when the venue is Deriv and a check
+    /// has run. Empty for other venues and before the first check.
+    ///
+    /// Each entry has `account_id`, `account_type`, `is_demo`, `group`,
+    /// `balance`, `currency`, `status`, and `selected`. This is the list the UI
+    /// renders, and the id the user picks for trading.
+    pub deriv_accounts: Vec<DerivAccountResponse>,
+    /// The Deriv account id currently selected for trading on this row.
+    pub selected_deriv_account_id: Option<String>,
+    /// `demo` or `real` for the selected Deriv account.
+    pub deriv_environment: Option<String>,
+    /// When the selected Deriv account was last authenticated over a verified
+    /// OTP WebSocket session, unix nanos.
+    pub deriv_last_sync_at: Option<i64>,
     /// When it was last checked against the venue, unix nanos.
     pub last_verified_at: Option<i64>,
     /// Why the last check failed. Never a credential.
     pub last_error: Option<String>,
     /// When it was connected, unix nanos.
     pub created_at: i64,
+}
+
+/// One Deriv trading account the token can see.
+#[derive(Debug, Clone, Serialize)]
+pub struct DerivAccountResponse {
+    /// The Deriv account id (`DOT...`, `VRTC...`, `CR...`).
+    pub account_id: String,
+    /// Authoritative account type from Deriv: `demo` or `real`.
+    pub account_type: String,
+    /// Whether this is a demo/virtual account.
+    pub is_demo: bool,
+    /// The account group the venue reported, when known.
+    pub group: Option<String>,
+    /// Balance reported by the venue's account list (or last verified balance).
+    pub balance: Option<f64>,
+    /// The account currency, when known.
+    pub currency: Option<String>,
+    /// The account status the venue reported.
+    pub status: Option<String>,
+    /// Whether this is the active selection for its broker row.
+    pub selected: bool,
+}
+
+/// Persisted Deriv account record inside `broker_accounts.permissions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoredDerivAccount {
+    pub account_id: String,
+    #[serde(default)]
+    pub account_type: Option<String>,
+    #[serde(default)]
+    pub is_demo: bool,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub balance: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+impl StoredDerivAccount {
+    pub(crate) fn environment(&self) -> &'static str {
+        if self.is_demo { "demo" } else { "real" }
+    }
+
+    pub(crate) fn response(&self, selected_id: Option<&str>) -> DerivAccountResponse {
+        DerivAccountResponse {
+            account_id: self.account_id.clone(),
+            account_type: self.environment().to_string(),
+            is_demo: self.is_demo,
+            group: self.group.clone(),
+            balance: self.balance,
+            currency: self.currency.clone(),
+            status: self.status.clone(),
+            selected: selected_id == Some(self.account_id.as_str()),
+        }
+    }
+}
+
+/// One Deriv broker connection with its discovered accounts and selection.
+#[derive(Debug, Clone, Serialize)]
+pub struct DerivAccountsView {
+    pub broker_account_id: String,
+    pub label: String,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub accounts: Vec<DerivAccountResponse>,
+    pub selected_account_id: Option<String>,
+    pub environment: Option<String>,
+    pub last_sync_at: Option<i64>,
+    pub authenticated: bool,
+    pub authenticated_account_id: Option<String>,
+    pub authenticated_environment: Option<String>,
+}
+
+/// `POST /brokers/deriv/accounts/select` body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SelectDerivAccountRequest {
+    /// The Deriv broker connection (the `/brokers` row id). Defaults to the
+    /// first verified Deriv connection on the profile.
+    pub broker_account_id: Option<String>,
+    /// The Deriv account id from the discovered list.
+    pub account_id: String,
+    /// Real accounts require explicit confirmation; omitted/false refuses.
+    #[serde(default)]
+    pub confirm_real: bool,
+}
+
+/// `POST /brokers/deriv/accounts/connect` body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConnectDerivAccountRequest {
+    /// The Deriv broker connection. Defaults to the first verified one.
+    pub broker_account_id: Option<String>,
+    /// Optional account id to select and authenticate. When omitted the current
+    /// selection (or the demo default) is used.
+    pub account_id: Option<String>,
+    /// Required when the request selects a real account.
+    #[serde(default)]
+    pub confirm_real: bool,
+}
+
+/// `GET /brokers/deriv/accounts/active` query.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActiveDerivQuery {
+    pub broker_account_id: Option<String>,
+}
+
+/// The resolved Deriv account selection used by orders and bots.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DerivSelection {
+    pub account_id: String,
+    pub is_demo: bool,
+    pub environment: String,
+    pub currency: String,
+    pub balance: Option<f64>,
 }
 
 /// One broker the platform supports.
@@ -426,6 +556,308 @@ pub async fn disconnect(
     }))
 }
 
+/// Find one of the user's Deriv connections. An explicit id must name a Deriv
+/// row; otherwise prefer the first verified Deriv row, then the first Deriv row.
+async fn find_deriv_row(
+    database: &db::Database,
+    user_id: Uuid,
+    raw: Option<&str>,
+) -> Result<db::broker_accounts::BrokerAccountRow, ApiError> {
+    if let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) {
+        let id = parse_id(raw)?;
+        let row = db::broker_accounts::get_broker_account(database.pool(), user_id, id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("no such broker account"))?;
+        if row.venue != "deriv" {
+            return Err(ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VENUE_MISMATCH",
+                "this broker account is not a Deriv account",
+            ));
+        }
+        return Ok(row);
+    }
+    let rows = db::broker_accounts::list_broker_accounts(database.pool(), user_id).await?;
+    let mut deriv: Vec<_> = rows.into_iter().filter(|r| r.venue == "deriv").collect();
+    if deriv.is_empty() {
+        return Err(ApiError::coded(
+            StatusCode::NOT_FOUND,
+            "BROKER_NOT_CONNECTED",
+            "no Deriv account is connected on your profile",
+        ));
+    }
+    if let Some(pos) = deriv.iter().position(|r| r.status == "verified") {
+        return Ok(deriv.swap_remove(pos));
+    }
+    Ok(deriv.remove(0))
+}
+
+/// Build a Deriv accounts view, persisting a default demo selection when the
+/// row has discovered accounts but no selection yet.
+async fn load_deriv_view(
+    database: &db::Database,
+    user_id: Uuid,
+    row: &db::broker_accounts::BrokerAccountRow,
+) -> Result<DerivAccountsView, ApiError> {
+    let view = deriv_accounts_view(row);
+    if view.selected_account_id.is_none() {
+        if let Ok(selection) = resolve_deriv_selection(&row.permissions, None) {
+            let updated =
+                apply_deriv_selection(database, user_id, row, &selection.account_id, false).await?;
+            return Ok(deriv_accounts_view(&updated));
+        }
+    }
+    Ok(view)
+}
+
+/// Persist an explicit account selection on a Deriv connection. A real account
+/// requires `confirm_real == true`; a demo account never does.
+async fn apply_deriv_selection(
+    database: &db::Database,
+    user_id: Uuid,
+    row: &db::broker_accounts::BrokerAccountRow,
+    account_id: &str,
+    confirm_real: bool,
+) -> Result<db::broker_accounts::BrokerAccountRow, ApiError> {
+    let accounts = stored_deriv_accounts(&row.permissions);
+    let account = accounts
+        .iter()
+        .find(|a| a.account_id == account_id)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "DERIV_ACCOUNT_INVALID",
+                format!("`{account_id}` is not one of the Deriv accounts this token can trade"),
+            )
+        })?;
+    if account.status.as_deref() == Some("inactive") {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_ACCOUNT_INACTIVE",
+            format!("Deriv account `{account_id}` is inactive"),
+        ));
+    }
+    if !account.is_demo && !confirm_real {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_REAL_CONFIRMATION_REQUIRED",
+            "selecting a real Deriv account requires explicit confirmation (confirm_real: true)",
+        ));
+    }
+    let mut permissions = if row.permissions.is_object() {
+        row.permissions.clone()
+    } else {
+        json!({})
+    };
+    let map = permissions.as_object_mut().expect("object");
+    map.insert(
+        "selected_deriv_account_id".into(),
+        Value::String(account.account_id.clone()),
+    );
+    map.insert(
+        "selected_deriv_environment".into(),
+        Value::String(account.environment().to_string()),
+    );
+    map.insert(
+        "account_id".into(),
+        Value::String(account.account_id.clone()),
+    );
+    map.insert(
+        "account_type".into(),
+        Value::String(if account.is_demo { "virtual" } else { "real" }.to_string()),
+    );
+    // A changed selection is not authenticated until a fresh OTP session proves
+    // it; only keep the proof when the same account was already verified.
+    let same_authenticated = map
+        .get("deriv_authenticated_account_id")
+        .and_then(Value::as_str)
+        == Some(account.account_id.as_str())
+        && map
+            .get("deriv_authenticated_environment")
+            .and_then(Value::as_str)
+            == Some(account.environment());
+    if !same_authenticated {
+        map.remove("deriv_authenticated_account_id");
+        map.remove("deriv_authenticated_environment");
+    }
+    db::broker_accounts::set_broker_account_status(
+        database.pool(),
+        user_id,
+        row.id,
+        &row.status,
+        &permissions,
+        row.last_error.as_deref(),
+    )
+    .await?;
+    db::broker_accounts::get_broker_account(database.pool(), user_id, row.id)
+        .await?
+        .ok_or_else(|| ApiError::internal("the broker account just updated could not be read back"))
+}
+
+/// `GET /brokers/deriv/accounts`: every Deriv connection with its discovered
+/// accounts, selection, environment, and last verified sync.
+pub async fn list_deriv_accounts(
+    State(state): State<AppState>,
+    user: UserContext,
+) -> Result<Json<Vec<DerivAccountsView>>, ApiError> {
+    let database = database(&state)?;
+    let rows = db::broker_accounts::list_broker_accounts(database.pool(), user.user_id).await?;
+    let mut out = Vec::new();
+    for row in rows.iter().filter(|r| r.venue == "deriv") {
+        out.push(load_deriv_view(database, user.user_id, row).await?);
+    }
+    Ok(Json(out))
+}
+
+/// `GET /brokers/deriv/accounts/active`: the active Deriv account selection.
+pub async fn active_deriv_account(
+    State(state): State<AppState>,
+    user: UserContext,
+    Query(query): Query<ActiveDerivQuery>,
+) -> Result<Json<DerivAccountsView>, ApiError> {
+    let database = database(&state)?;
+    let row = find_deriv_row(database, user.user_id, query.broker_account_id.as_deref()).await?;
+    let view = load_deriv_view(database, user.user_id, &row).await?;
+    resolve_deriv_selection(&row.permissions, None)?;
+    Ok(Json(view))
+}
+
+/// `POST /brokers/deriv/accounts/select`: explicitly choose demo or (with
+/// confirmation) real, and persist the account id and environment.
+pub async fn select_deriv_account(
+    State(state): State<AppState>,
+    user: UserContext,
+    ApiJson(body): ApiJson<SelectDerivAccountRequest>,
+) -> Result<Json<DerivAccountsView>, ApiError> {
+    let database = database(&state)?;
+    let row = find_deriv_row(database, user.user_id, body.broker_account_id.as_deref()).await?;
+    let updated = apply_deriv_selection(
+        database,
+        user.user_id,
+        &row,
+        body.account_id.trim(),
+        body.confirm_real,
+    )
+    .await?;
+    Ok(Json(deriv_accounts_view(&updated)))
+}
+
+/// `POST /brokers/deriv/accounts/connect`: select (if asked), request a fresh
+/// account-specific OTP, connect to the exact issued websocket URL, read the
+/// balance, verify the authenticated loginid/environment/currency, and persist
+/// the proof. Never returns the PAT, OTP, or authenticated URL.
+pub async fn connect_deriv_account(
+    State(state): State<AppState>,
+    user: UserContext,
+    ApiJson(body): ApiJson<ConnectDerivAccountRequest>,
+) -> Result<Json<DerivAccountsView>, ApiError> {
+    let database = database(&state)?;
+    let mut row = find_deriv_row(database, user.user_id, body.broker_account_id.as_deref()).await?;
+    if let Some(account_id) = body.account_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        row = apply_deriv_selection(
+            database,
+            user.user_id,
+            &row,
+            account_id,
+            body.confirm_real,
+        )
+        .await?;
+    }
+    let selection = resolve_deriv_selection(&row.permissions, None)?;
+    let vault = vault(&state)?;
+    let stored = db::broker_accounts::broker_account_secrets(database.pool(), user.user_id, row.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("no such broker account"))?;
+    let scope = SecretScope::new(user.user_id, &stored.venue);
+    let credentials = vault
+        .open_credentials(
+            &scope,
+            &SealedCredentials {
+                key_ciphertext: stored.key_ciphertext,
+                secret_ciphertext: stored.secret_ciphertext,
+                kek_fingerprint: stored.kek_fingerprint,
+            },
+        )
+        .map_err(|e| {
+            ApiError::unavailable(format!("the stored credential could not be opened: {e}"))
+        })?;
+
+    let adapter = trading_engine::deriv::DerivAdapter::new(
+        ::market_data::deriv_trade::DerivTradingGateway::from_env(),
+        selection.account_id.clone(),
+        credentials.key().to_string(),
+        "R_75",
+        selection.currency.clone(),
+    )
+    .with_environment(selection.environment.clone());
+    let verified = adapter.verify_account().await.map_err(|e| {
+        ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_CONNECT_FAILED",
+            format!("the selected Deriv account could not be authenticated: {e}"),
+        )
+    })?;
+    if verified.account_id != selection.account_id
+        || verified.environment != selection.environment
+        || (selection.environment == "demo") != selection.is_demo
+    {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_ENVIRONMENT_MISMATCH",
+            "the authenticated Deriv account does not match the selected account/environment",
+        ));
+    }
+
+    let mut permissions = if row.permissions.is_object() {
+        row.permissions.clone()
+    } else {
+        json!({})
+    };
+    let map = permissions.as_object_mut().expect("object");
+    if let Some(accounts) = map.get_mut("deriv_accounts").and_then(Value::as_array_mut) {
+        if let Some(entry) = accounts.iter_mut().find(|a| {
+            a.get("account_id").and_then(Value::as_str) == Some(selection.account_id.as_str())
+        }) {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("balance".into(), serde_json::json!(verified.balance));
+                if let Some(currency) = &verified.currency {
+                    obj.insert("currency".into(), Value::String(currency.clone()));
+                }
+                obj.insert(
+                    "account_type".into(),
+                    Value::String(verified.environment.clone()),
+                );
+                obj.insert("is_demo".into(), Value::Bool(verified.environment == "demo"));
+            }
+        }
+    }
+    let sync_at = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_micros() * 1_000);
+    map.insert("deriv_last_sync_at".into(), Value::from(sync_at));
+    map.insert(
+        "deriv_authenticated_account_id".into(),
+        Value::String(verified.account_id.clone()),
+    );
+    map.insert(
+        "deriv_authenticated_environment".into(),
+        Value::String(verified.environment.clone()),
+    );
+    db::broker_accounts::set_broker_account_status(
+        database.pool(),
+        user.user_id,
+        row.id,
+        "verified",
+        &permissions,
+        None,
+    )
+    .await?;
+    let updated = db::broker_accounts::get_broker_account(database.pool(), user.user_id, row.id)
+        .await?
+        .ok_or_else(|| ApiError::internal("the broker account just updated could not be read back"))?;
+    Ok(Json(deriv_accounts_view(&updated)))
+}
+
 /// Check a key against its venue and write the answer down.
 ///
 /// The one place a venue check happens, so `connect` and `verify` cannot drift
@@ -456,31 +888,57 @@ async fn check_and_record(
             .await
         }
         // Deriv has one token, not a key/secret pair: it rides `api_key`.
-        // The REST accounts list validates it and names the account it opens.
-        // (The new Options WebSocket has no `authorize` message.)
+        // The REST accounts list validates the token and returns every options
+        // trading account it can see. A single token can open more than one
+        // account (demo and real under one login, several demo accounts, and so
+        // on), so the platform stores the full list and lets the user pick the
+        // account instead of collapsing it to the first one.
         "deriv" => {
             let client = ::market_data::deriv::DerivClient::from_env();
             client
                 .authorize(credentials.key())
                 .await
-                .map(|auth| trading_engine::AccountCheck {
-                    can_trade: auth.scopes.iter().any(|s| s == "trade"),
-                    // A Deriv API token cannot move funds out -- the platform's
-                    // favourite answer, and Deriv's only one.
-                    can_withdraw: false,
-                    can_deposit: false,
-                    account_type: Some(
-                        if auth.is_virtual == Some(1.0) {
-                            "virtual"
-                        } else {
-                            "real"
-                        }
-                        .to_string(),
-                    ),
-                    permissions: auth.scopes,
-                    account_id: Some(auth.loginid),
-                    maker_commission: None,
-                    taker_commission: None,
+                .map(|info| {
+                    // Default to a demo account when the token opens one; never
+                    // collapse a demo+real token onto the first real entry.
+                    let default = info
+                        .demo_account()
+                        .cloned()
+                        .or_else(|| info.first_active.clone())
+                        .or_else(|| info.accounts.first().cloned());
+                    let default_account = default.as_ref().map(|a| a.account_id.clone());
+                    let default_type = default
+                        .as_ref()
+                        .map(|a| if a.is_demo { "virtual" } else { "real" })
+                        .unwrap_or("real");
+                    let deriv_accounts_for_check: Vec<trading_engine::deriv::DerivAccountWire> = info
+                        .accounts
+                        .iter()
+                        .map(|a| trading_engine::deriv::DerivAccountWire {
+                            account_id: a.account_id.clone(),
+                            currency: a.currency.clone(),
+                            account_type: Some(if a.is_demo { "demo" } else { "real" }.to_string()),
+                            group: a.group.clone(),
+                            balance: a.balance,
+                            status: a.status.clone(),
+                        })
+                        .collect();
+
+                    trading_engine::AccountCheck {
+                        can_trade: info.scopes.iter().any(|s| s == "trade"),
+                        // A Deriv API token cannot move funds out -- the platform's
+                        // favourite answer, and Deriv's only one.
+                        can_withdraw: false,
+                        can_deposit: false,
+                        account_type: Some(default_type.to_string()),
+                        permissions: info.scopes,
+                        account_id: default_account,
+                        // The full list, kept verbatim so the UI and the adapter can
+                        // choose an account explicitly.
+                        deriv_accounts: deriv_accounts_for_check,
+                        maker_commission: None,
+                        taker_commission: None,
+                    }
                 })
                 .map_err(|e| trading_engine::ExecutionError::Transport(e.to_string()))
         }
@@ -496,6 +954,9 @@ async fn check_and_record(
         }
     };
 
+    let existing = db::broker_accounts::get_broker_account(database.pool(), user_id, id)
+        .await?
+        .map(|row| row.permissions);
     let (status, permissions, error, refusals) = match check {
         Err(execution) => {
             let message = execution.to_string();
@@ -510,7 +971,7 @@ async fn check_and_record(
             };
             (
                 status,
-                permissions_json(&check),
+                permissions_json(&check, existing.as_ref()),
                 refusals.first().cloned(),
                 refusals,
             )
@@ -551,21 +1012,329 @@ async fn check_and_record(
 }
 
 /// The venue's answer, as stored JSON. Never carries the key.
-fn permissions_json(check: &AccountCheck) -> Value {
-    json!({
-        "can_trade": check.can_trade,
-        "can_withdraw": check.can_withdraw,
-        "can_deposit": check.can_deposit,
-        "account_type": check.account_type,
-        "permissions": check.permissions,
-        "account_id": check.account_id,
-        "maker_commission": check.maker_commission,
-        "taker_commission": check.taker_commission,
+fn permissions_json(check: &AccountCheck, existing: Option<&Value>) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("can_trade".into(), serde_json::Value::Bool(check.can_trade));
+    m.insert("can_withdraw".into(), serde_json::Value::Bool(check.can_withdraw));
+    m.insert("can_deposit".into(), serde_json::Value::Bool(check.can_deposit));
+    if let Some(account_type) = &check.account_type {
+        m.insert(
+            "account_type".into(),
+            serde_json::Value::String(account_type.clone()),
+        );
+    }
+    m.insert("permissions".into(), serde_json::to_value(&check.permissions).unwrap());
+    if let Some(account_id) = &check.account_id {
+        m.insert(
+            "account_id".into(),
+            serde_json::Value::String(account_id.clone()),
+        );
+    }
+    if let Some(maker) = check.maker_commission {
+        if let Some(n) = serde_json::Number::from_f64(maker) {
+            m.insert("maker_commission".into(), serde_json::Value::Number(n));
+        }
+    }
+    if let Some(taker) = check.taker_commission {
+        if let Some(n) = serde_json::Number::from_f64(taker) {
+            m.insert("taker_commission".into(), serde_json::Value::Number(n));
+        }
+    }
+    // The full Deriv account list, when the venue is Deriv. This is what lets
+    // the UI show every account the token can see, and what lets the adapter
+    // pick one by id instead of defaulting to the first.
+    if !check.deriv_accounts.is_empty() {
+        let existing_accounts = existing
+            .map(stored_deriv_accounts)
+            .unwrap_or_default();
+        let accounts: Vec<StoredDerivAccount> = check
+            .deriv_accounts
+            .iter()
+            .map(|wire| {
+                let is_demo = wire
+                    .account_type
+                    .as_deref()
+                    .map(|t| t.eq_ignore_ascii_case("demo") || t.eq_ignore_ascii_case("virtual"))
+                    .unwrap_or(false);
+                let previous_balance = existing_accounts
+                    .iter()
+                    .find(|a| a.account_id == wire.account_id)
+                    .and_then(|a| a.balance);
+                StoredDerivAccount {
+                    account_id: wire.account_id.clone(),
+                    account_type: Some(if is_demo { "demo" } else { "real" }.to_string()),
+                    is_demo,
+                    group: wire.group.clone(),
+                    balance: wire.balance.or(previous_balance),
+                    currency: wire.currency.clone(),
+                    status: wire.status.clone(),
+                }
+            })
+            .collect();
+        let empty_permissions = Value::Null;
+        let existing = existing.unwrap_or(&empty_permissions);
+        // Preserve an explicit selection while it still exists; otherwise
+        // default to a demo account. Never silently select a real account.
+        let stored_env = existing
+            .get("selected_deriv_environment")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let stored_selected = existing
+            .get("selected_deriv_account_id")
+            .and_then(Value::as_str)
+            .and_then(|id| accounts.iter().find(|a| a.account_id == id))
+            .filter(|a| a.is_demo || stored_env.as_deref() == Some("real"))
+            .map(|a| a.account_id.clone());
+        let selected = stored_selected
+            .or_else(|| {
+                accounts
+                    .iter()
+                    .find(|a| a.is_demo && a.status.as_deref() != Some("inactive"))
+                    .or_else(|| accounts.iter().find(|a| a.is_demo))
+                    .map(|a| a.account_id.clone())
+            });
+        if let Some(selected_id) = &selected {
+            let selected_account = accounts
+                .iter()
+                .find(|a| &a.account_id == selected_id)
+                .expect("selection was checked against the list");
+            m.insert(
+                "selected_deriv_account_id".into(),
+                serde_json::Value::String(selected_id.clone()),
+            );
+            m.insert(
+                "selected_deriv_environment".into(),
+                serde_json::Value::String(selected_account.environment().to_string()),
+            );
+            m.insert(
+                "account_id".into(),
+                serde_json::Value::String(selected_id.clone()),
+            );
+        }
+        let auth_id = existing
+            .get("deriv_authenticated_account_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let auth_env = existing
+            .get("deriv_authenticated_environment")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let selected_env = selected.as_deref().and_then(|id| {
+            accounts
+                .iter()
+                .find(|a| a.account_id == id)
+                .map(StoredDerivAccount::environment)
+        });
+        if let (Some(auth_id), Some(auth_env)) = (auth_id.clone(), auth_env.clone()) {
+            if selected.as_deref() == Some(auth_id.as_str())
+                && selected_env == Some(auth_env.as_str())
+            {
+                m.insert(
+                    "deriv_authenticated_account_id".into(),
+                    serde_json::Value::String(auth_id),
+                );
+                m.insert(
+                    "deriv_authenticated_environment".into(),
+                    serde_json::Value::String(auth_env),
+                );
+                if let Some(sync) = existing.get("deriv_last_sync_at").and_then(Value::as_i64) {
+                    m.insert("deriv_last_sync_at".into(), serde_json::Value::from(sync));
+                }
+            }
+        }
+        m.insert(
+            "deriv_accounts".into(),
+            serde_json::to_value(&accounts).unwrap_or(Value::Array(Vec::new())),
+        );
+    }
+    serde_json::Value::Object(m)
+}
+
+/// Parse the persisted Deriv account list from a row's `permissions`.
+pub(crate) fn stored_deriv_accounts(permissions: &Value) -> Vec<StoredDerivAccount> {
+    let Some(arr) = permissions.get("deriv_accounts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| {
+            let mut account: StoredDerivAccount = serde_json::from_value(v.clone()).ok()?;
+            if let Some(t) = account.account_type.as_deref() {
+                if t.eq_ignore_ascii_case("demo") || t.eq_ignore_ascii_case("virtual") {
+                    account.is_demo = true;
+                }
+            }
+            account.account_type = Some(account.environment().to_string());
+            Some(account)
+        })
+        .collect()
+}
+
+/// The selected account id stored on a row, if it is still present.
+pub(crate) fn stored_selected_deriv_account_id(permissions: &Value) -> Option<String> {
+    let id = permissions
+        .get("selected_deriv_account_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)?;
+    stored_deriv_accounts(permissions)
+        .iter()
+        .any(|a| a.account_id == id)
+        .then_some(id)
+}
+
+/// Resolve which Deriv account a trade/bot may use.
+///
+/// Rules:
+/// - explicit id must be in the discovered list;
+/// - otherwise use the persisted selection;
+/// - otherwise only a demo account may be chosen by default;
+/// - a real account is only usable when it was selected with confirmation
+///   (`selected_deriv_environment == "real"`).
+/// - Never silently fall back to real.
+pub(crate) fn resolve_deriv_selection(
+    permissions: &Value,
+    explicit_account_id: Option<&str>,
+) -> Result<DerivSelection, ApiError> {
+    let accounts = stored_deriv_accounts(permissions);
+    if accounts.is_empty() {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_ACCOUNTS_NOT_DISCOVERED",
+            "this Deriv connection has no discovered account list; verify or reconnect it first",
+        ));
+    }
+    let stored_selected = stored_selected_deriv_account_id(permissions);
+    let stored_env = permissions
+        .get("selected_deriv_environment")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let chosen_id = match explicit_account_id {
+        Some(id) => {
+            if !accounts.iter().any(|a| a.account_id == id) {
+                return Err(ApiError::coded(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "DERIV_ACCOUNT_INVALID",
+                    format!("`{id}` is not one of the Deriv accounts this token can trade"),
+                ));
+            }
+            id.to_string()
+        }
+        None => match stored_selected {
+            Some(id) => id,
+            None => accounts
+                .iter()
+                .find(|a| a.is_demo && a.status.as_deref() != Some("inactive"))
+                .or_else(|| accounts.iter().find(|a| a.is_demo))
+                .map(|a| a.account_id.clone())
+                .ok_or_else(|| {
+                    ApiError::coded(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "DERIV_ACCOUNT_NOT_SELECTED",
+                        "no demo Deriv account is available; explicitly select and confirm a real account before trading",
+                    )
+                })?,
+        },
+    };
+    let account = accounts
+        .iter()
+        .find(|a| a.account_id == chosen_id)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "DERIV_ACCOUNT_INVALID",
+                format!("`{chosen_id}` is not one of the Deriv accounts this token can trade"),
+            )
+        })?;
+    if account.status.as_deref() == Some("inactive") {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_ACCOUNT_INACTIVE",
+            format!("Deriv account `{chosen_id}` is inactive"),
+        ));
+    }
+    let environment = account.environment();
+    if let Some(stored) = stored_env.as_deref() {
+        if stored != environment {
+            return Err(ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "DERIV_ENVIRONMENT_MISMATCH",
+                format!(
+                    "stored Deriv environment `{stored}` does not match account `{chosen_id}` ({environment})"
+                ),
+            ));
+        }
+    }
+    if !account.is_demo && stored_env.as_deref() != Some("real") {
+        return Err(ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DERIV_REAL_CONFIRMATION_REQUIRED",
+            "real Deriv trading requires explicitly selecting the real account with confirmation",
+        ));
+    }
+    Ok(DerivSelection {
+        account_id: account.account_id.clone(),
+        is_demo: account.is_demo,
+        environment: environment.to_string(),
+        currency: account.currency.clone().unwrap_or_else(|| "USD".to_string()),
+        balance: account.balance,
     })
 }
 
+/// Build the client-facing view of one Deriv connection.
+pub(crate) fn deriv_accounts_view(row: &db::broker_accounts::BrokerAccountRow) -> DerivAccountsView {
+    let accounts = stored_deriv_accounts(&row.permissions);
+    let selected_id = stored_selected_deriv_account_id(&row.permissions);
+    let environment = selected_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|a| a.account_id == id))
+        .map(|a| a.environment().to_string());
+    let last_sync_at = row
+        .permissions
+        .get("deriv_last_sync_at")
+        .and_then(Value::as_i64);
+    let auth_id = row
+        .permissions
+        .get("deriv_authenticated_account_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let auth_env = row
+        .permissions
+        .get("deriv_authenticated_environment")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let authenticated = selected_id.is_some()
+        && auth_id == selected_id
+        && auth_env.is_some()
+        && auth_env == environment;
+    DerivAccountsView {
+        broker_account_id: row.id.to_string(),
+        label: row.label.clone(),
+        status: row.status.clone(),
+        last_error: row.last_error.clone(),
+        accounts: accounts
+            .iter()
+            .map(|a| a.response(selected_id.as_deref()))
+            .collect(),
+        selected_account_id: selected_id,
+        environment,
+        last_sync_at,
+        authenticated,
+        authenticated_account_id: auth_id,
+        authenticated_environment: auth_env,
+    }
+}
+
 /// Build the client-facing view of a stored row.
-fn respond(row: &db::broker_accounts::BrokerAccountRow) -> BrokerAccountResponse {
+pub(crate) fn respond(row: &db::broker_accounts::BrokerAccountRow) -> BrokerAccountResponse {
+    let accounts = stored_deriv_accounts(&row.permissions);
+    let selected_id = stored_selected_deriv_account_id(&row.permissions);
+    let deriv_environment = selected_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|a| a.account_id == id))
+        .map(|a| a.environment().to_string());
+    let deriv_last_sync_at = row
+        .permissions
+        .get("deriv_last_sync_at")
+        .and_then(Value::as_i64);
     BrokerAccountResponse {
         id: row.id.to_string(),
         venue: row.venue.clone(),
@@ -573,6 +1342,13 @@ fn respond(row: &db::broker_accounts::BrokerAccountRow) -> BrokerAccountResponse
         status: row.status.clone(),
         may_trade: may_trade(&row.status),
         permissions: row.permissions.clone(),
+        deriv_accounts: accounts
+            .iter()
+            .map(|a| a.response(selected_id.as_deref()))
+            .collect(),
+        selected_deriv_account_id: selected_id,
+        deriv_environment,
+        deriv_last_sync_at,
         last_verified_at: row.last_verified_at,
         last_error: row.last_error.clone(),
         created_at: row.created_at,
@@ -890,6 +1666,10 @@ mod tests {
             status: "verified".into(),
             may_trade: true,
             permissions: json!({"can_trade": true, "can_withdraw": false}),
+            deriv_accounts: Vec::new(),
+            selected_deriv_account_id: None,
+            deriv_environment: None,
+            deriv_last_sync_at: None,
             last_verified_at: Some(1),
             last_error: None,
             created_at: 2,
@@ -907,6 +1687,218 @@ mod tests {
         let rendered = body.to_string();
         assert!(!rendered.contains("ciphertext"), "{rendered}");
         assert!(!rendered.contains("api_secret"), "{rendered}");
+    }
+
+    fn deriv_check(real_first: bool) -> AccountCheck {
+        let real = trading_engine::deriv::DerivAccountWire {
+            account_id: "CR111111".into(),
+            currency: Some("USD".into()),
+            account_type: Some("real".into()),
+            group: Some("row".into()),
+            balance: Some(0.0),
+            status: Some("active".into()),
+        };
+        let demo = trading_engine::deriv::DerivAccountWire {
+            account_id: "VRTC90001".into(),
+            currency: Some("USD".into()),
+            account_type: Some("demo".into()),
+            group: Some("demo".into()),
+            balance: Some(10000.0),
+            status: Some("active".into()),
+        };
+        let deriv_accounts = if real_first { vec![real, demo] } else { vec![demo, real] };
+        AccountCheck {
+            can_trade: true,
+            can_withdraw: false,
+            can_deposit: false,
+            account_type: Some("virtual".into()),
+            permissions: vec!["trade".into()],
+            account_id: Some("VRTC90001".into()),
+            deriv_accounts,
+            maker_commission: None,
+            taker_commission: None,
+        }
+    }
+
+    #[test]
+    fn deriv_discovery_identifies_demo_by_metadata_and_defaults_to_it() {
+        // Real is first in the REST list; demo must still be chosen by
+        // account_type metadata, not list order.
+        let permissions = permissions_json(&deriv_check(true), None);
+        assert_eq!(permissions["selected_deriv_account_id"], "VRTC90001");
+        assert_eq!(permissions["selected_deriv_environment"], "demo");
+        assert_eq!(permissions["account_id"], "VRTC90001");
+        let accounts = stored_deriv_accounts(&permissions);
+        assert_eq!(accounts.len(), 2);
+        assert!(!accounts[0].is_demo);
+        assert!(accounts[1].is_demo);
+        assert_eq!(accounts[1].balance, Some(10000.0));
+        assert_eq!(accounts[1].group.as_deref(), Some("demo"));
+
+        let selection = resolve_deriv_selection(&permissions, None).expect("demo selection");
+        assert_eq!(selection.account_id, "VRTC90001");
+        assert!(selection.is_demo);
+        assert_eq!(selection.environment, "demo");
+        assert_eq!(selection.currency, "USD");
+        assert_eq!(selection.balance, Some(10000.0));
+    }
+
+    #[test]
+    fn deriv_real_requires_explicit_confirmed_selection_and_never_falls_back() {
+        // Only real accounts exist -> nothing is auto-selected and trading is
+        // refused; a real account is not silently chosen.
+        let mut only_real = deriv_check(true);
+        only_real
+            .deriv_accounts
+            .retain(|a| a.account_type.as_deref() == Some("real"));
+        let permissions = permissions_json(&only_real, None);
+        assert!(permissions.get("selected_deriv_account_id").is_none());
+        let err = resolve_deriv_selection(&permissions, None).expect_err("must refuse");
+        assert_eq!(err.code(), "DERIV_ACCOUNT_NOT_SELECTED");
+
+        // A persisted, confirmed real selection is honoured.
+        let confirmed = json!({
+            "deriv_accounts": permissions["deriv_accounts"],
+            "selected_deriv_account_id": "CR111111",
+            "selected_deriv_environment": "real",
+        });
+        let selection = resolve_deriv_selection(&confirmed, None).expect("real selection");
+        assert_eq!(selection.account_id, "CR111111");
+        assert!(!selection.is_demo);
+        assert_eq!(selection.environment, "real");
+
+        // A real selection without the stored real environment is refused.
+        let unconfirmed = json!({
+            "deriv_accounts": permissions["deriv_accounts"],
+            "selected_deriv_account_id": "CR111111",
+        });
+        let err = resolve_deriv_selection(&unconfirmed, None).expect_err("unconfirmed");
+        assert_eq!(err.code(), "DERIV_REAL_CONFIRMATION_REQUIRED");
+
+        // Selecting real while the stored environment is demo is a mismatch.
+        let mismatch = json!({
+            "deriv_accounts": permissions["deriv_accounts"],
+            "selected_deriv_account_id": "CR111111",
+            "selected_deriv_environment": "demo",
+        });
+        let err = resolve_deriv_selection(&mismatch, None).expect_err("mismatch");
+        assert_eq!(err.code(), "DERIV_ENVIRONMENT_MISMATCH");
+    }
+
+    #[test]
+    fn deriv_selection_rejects_invalid_and_inactive_accounts() {
+        let permissions = permissions_json(&deriv_check(true), None);
+        let err = resolve_deriv_selection(&permissions, Some("CR999999"))
+            .expect_err("unknown account");
+        assert_eq!(err.code(), "DERIV_ACCOUNT_INVALID");
+
+        let inactive = json!({
+            "deriv_accounts": [
+                {"account_id": "VRTC90009", "account_type": "demo", "is_demo": true, "status": "inactive"}
+            ],
+            "selected_deriv_account_id": "VRTC90009",
+            "selected_deriv_environment": "demo",
+        });
+        let err = resolve_deriv_selection(&inactive, None).expect_err("inactive");
+        assert_eq!(err.code(), "DERIV_ACCOUNT_INACTIVE");
+
+        // A connection with no discovered list must be re-verified.
+        let err = resolve_deriv_selection(&json!({"account_id": "VRTC90001"}), None)
+            .expect_err("not discovered");
+        assert_eq!(err.code(), "DERIV_ACCOUNTS_NOT_DISCOVERED");
+    }
+
+    #[test]
+    fn deriv_explicit_selection_and_sync_proof_survive_a_restart() {
+        let first = permissions_json(&deriv_check(true), None);
+        // Simulate the connect route writing an OTP-verified balance + proof.
+        let mut persisted = first.clone();
+        persisted["deriv_accounts"][1]["balance"] = json!(12345.67);
+        persisted["deriv_last_sync_at"] = json!(1_700_000_000_000_000_000i64);
+        persisted["deriv_authenticated_account_id"] = json!("VRTC90001");
+        persisted["deriv_authenticated_environment"] = json!("demo");
+
+        // Process restart: the row's JSON is read back and a fresh REST verify
+        // runs. The selection and proof for the same account are preserved.
+        let round_tripped: Value = serde_json::from_str(&persisted.to_string()).expect("json");
+        let after_verify = permissions_json(&deriv_check(true), Some(&round_tripped));
+        assert_eq!(after_verify["selected_deriv_account_id"], "VRTC90001");
+        assert_eq!(after_verify["selected_deriv_environment"], "demo");
+        assert_eq!(after_verify["deriv_last_sync_at"], 1_700_000_000_000_000_000i64);
+        assert_eq!(
+            after_verify["deriv_authenticated_account_id"],
+            "VRTC90001"
+        );
+
+        let row = db::broker_accounts::BrokerAccountRow {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            venue: "deriv".into(),
+            label: "demo".into(),
+            status: "verified".into(),
+            permissions: after_verify.clone(),
+            last_verified_at: Some(1),
+            last_error: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let view = deriv_accounts_view(&row);
+        assert_eq!(view.selected_account_id.as_deref(), Some("VRTC90001"));
+        assert_eq!(view.environment.as_deref(), Some("demo"));
+        assert!(view.authenticated);
+        assert_eq!(view.last_sync_at, Some(1_700_000_000_000_000_000i64));
+        let demo = view
+            .accounts
+            .iter()
+            .find(|a| a.account_id == "VRTC90001")
+            .expect("demo account");
+        assert!(demo.is_demo);
+        assert_eq!(demo.balance, Some(12345.67));
+        assert!(demo.selected);
+        // No credential, OTP, or websocket URL is in the client view.
+        let rendered = serde_json::to_string(&view).expect("json");
+        assert!(!rendered.contains("wss://"), "{rendered}");
+        assert!(!rendered.contains("otp="), "{rendered}");
+
+        // Switching selection invalidates the old proof and requires fresh OTP.
+        let mut switched = after_verify.clone();
+        switched["selected_deriv_account_id"] = json!("CR111111");
+        switched["selected_deriv_environment"] = json!("real");
+        let switched_permissions = permissions_json(&deriv_check(true), Some(&switched));
+        // Proof was for the demo account, so it is dropped on a real selection.
+        assert!(switched_permissions
+            .get("deriv_authenticated_account_id")
+            .is_none());
+        assert!(switched_permissions.get("deriv_last_sync_at").is_none());
+    }
+
+    #[test]
+    fn deriv_refresh_never_silently_switches_a_selected_demo_to_real() {
+        let existing = json!({
+            "deriv_accounts": [
+                {"account_id": "CR111111", "account_type": "real", "is_demo": false, "status": "active"},
+                {"account_id": "VRTC90001", "account_type": "demo", "is_demo": true, "status": "active"}
+            ],
+            "selected_deriv_account_id": "VRTC90001",
+            "selected_deriv_environment": "demo",
+        });
+        // Even if the venue reorders the list (real first) and adds accounts,
+        // the explicit selection stays on demo.
+        let mut check = deriv_check(true);
+        check.deriv_accounts.reverse();
+        let refreshed = permissions_json(&check, Some(&existing));
+        assert_eq!(refreshed["selected_deriv_account_id"], "VRTC90001");
+        assert_eq!(refreshed["selected_deriv_environment"], "demo");
+
+        // A selection that disappeared from the venue list is replaced by a
+        // demo account, never by a real one.
+        let gone = json!({
+            "selected_deriv_account_id": "VRTC000000",
+            "selected_deriv_environment": "demo",
+        });
+        let refreshed = permissions_json(&deriv_check(true), Some(&gone));
+        assert_eq!(refreshed["selected_deriv_account_id"], "VRTC90001");
+        assert_eq!(refreshed["selected_deriv_environment"], "demo");
     }
 
     #[test]
