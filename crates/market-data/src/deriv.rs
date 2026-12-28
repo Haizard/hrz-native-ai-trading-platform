@@ -631,11 +631,42 @@ pub struct DerivAccountWire {
     #[serde(default)]
     pub group: Option<String>,
     /// Account balance, when reported by the REST account list.
-    #[serde(default)]
+    ///
+    /// Deriv has been observed returning this as either a JSON number or a
+    /// decimal string (`"0.00"`); both are accepted and normalized to `f64`.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub balance: Option<f64>,
     /// Account status, when reported (`active`, `pending`, ...).
     #[serde(default)]
     pub status: Option<String>,
+}
+
+/// Accept a balance encoded as either a JSON number or a decimal string.
+fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        String(String),
+    }
+    let value = Option::<NumberOrString>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(NumberOrString::Number(n)) => Ok(Some(n)),
+        Some(NumberOrString::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed.parse::<f64>().map(Some).map_err(|e| {
+                    serde::de::Error::custom(format!("invalid Deriv balance `{s}`: {e}"))
+                })
+            }
+        }
+    }
 }
 
 /// One entry of the REST `errors` array.
@@ -1151,6 +1182,21 @@ mod tests {
         assert!(sparse.accounts[0].is_demo);
         assert_eq!(sparse.accounts[0].currency, None);
         assert_eq!(sparse.accounts[0].status, None);
+
+        // Deriv can return balance as a decimal string (`"0.00"`).
+        let string_balance = parse_accounts_response(
+            true,
+            200,
+            r#"{"data":[{"account_id":"CR123456","balance":"0.00","currency":"USD","group":"row","status":"active","account_type":"real"},{"account_id":"VRTC90001","balance":"10000.00","currency":"USD","group":"demo","status":"active","account_type":"demo"}]}"#,
+        )
+        .expect("string balances parse");
+        assert_eq!(string_balance.accounts[0].balance, Some(0.0));
+        assert_eq!(string_balance.accounts[1].balance, Some(10000.0));
+        assert!(string_balance.accounts[1].is_demo);
+        assert_eq!(
+            string_balance.demo_account().map(|a| a.account_id.as_str()),
+            Some("VRTC90001")
+        );
     }
 
     #[tokio::test]
