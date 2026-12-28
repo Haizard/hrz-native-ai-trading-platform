@@ -89,6 +89,10 @@
 
 .tradeTicket select.leverage { flex: 1; }
 
+.tradeTicket select.account { width: 130px; }
+
+.tradeTicket select.account[hidden] { display: none; }
+
 .tradeTicket button.up { border-color: var(--up); color: var(--up); font-weight: 600; flex: 1; }
 
 .tradeTicket button.up:hover { background: var(--up); color: var(--accent-ink); }

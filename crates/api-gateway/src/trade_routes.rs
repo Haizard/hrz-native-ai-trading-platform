@@ -48,6 +48,11 @@ pub struct OrderRequest {
     /// Optional client idempotency key: a browser retry with the same key
     /// returns the first contract instead of buying twice.
     pub idempotency_key: Option<String>,
+    /// Which connected Deriv account to use, by id. When omitted the route
+    /// picks the first verified Deriv account on the profile -- the same
+    /// behaviour as before this field existed, so the UI may start without it.
+    /// Use this to choose a real account versus a demo account.
+    pub broker_account_id: Option<String>,
 }
 
 /// What a placed manual order reports back.
@@ -85,6 +90,14 @@ pub struct ContractsQuery {
     pub symbol: String,
 }
 
+/// `GET /trade/portfolio` query.
+#[derive(Debug, Deserialize)]
+pub struct PortfolioQuery {
+    /// Which connected Deriv account to read. When omitted the route picks
+    /// the first verified Deriv account on the profile.
+    pub broker_account_id: Option<String>,
+}
+
 /// `GET /trade/contracts` reply: the multiplier ladder the venue accepts.
 #[derive(Debug, Serialize)]
 pub struct ContractsResponse {
@@ -99,6 +112,9 @@ pub struct ContractsResponse {
 pub struct SellRequest {
     /// The venue's contract id to close early.
     pub contract_id: u64,
+    /// Which connected Deriv account the contract is on. When omitted the
+    /// route picks the first verified Deriv account on the profile.
+    pub broker_account_id: Option<String>,
 }
 
 /// What a sell reports back.
@@ -114,7 +130,7 @@ pub struct SellResponse {
 /// venue or a database.
 pub(crate) fn checked_order(
     request: &OrderRequest,
-) -> Result<(trading_engine::OrderRequest, &'static str, f64), ApiError> {
+) -> Result<(trading_engine::OrderRequest, &'static str, f64, Option<&str>), ApiError> {
     let side = match request.side.as_str() {
         "buy" => trading_engine::OrderSide::Buy,
         "sell" => trading_engine::OrderSide::Sell,
@@ -172,7 +188,17 @@ pub(crate) fn checked_order(
         quantity: request.stake,
         order_type: trading_engine::OrderType::Market,
     };
-    Ok((order, code, multiplier))
+    Ok((order, code, multiplier, request.broker_account_id.as_deref()))
+}
+
+fn parse_broker_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw.trim()).map_err(|_| {
+        ApiError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BROKER_NOT_CONNECTED",
+            format!("`{raw}` is not a broker account id"),
+        )
+    })
 }
 
 /// Resolve the user's verified Deriv account and open its credentials, or the
@@ -184,6 +210,7 @@ async fn deriv_adapter_for(
     user: &UserContext,
     code: &'static str,
     multiplier: f64,
+    broker_account_id: Option<&str>,
 ) -> Result<trading_engine::deriv::DerivAdapter, ApiError> {
     let vault = state.vault.as_ref().ok_or_else(|| {
         ApiError::unavailable(
@@ -191,16 +218,32 @@ async fn deriv_adapter_for(
         )
     })?;
     let accounts = db::broker_accounts::list_broker_accounts(database.pool(), user.user_id).await?;
-    let row = accounts
-        .into_iter()
-        .find(|row| row.venue == "deriv" && row.status == "verified")
-        .ok_or_else(|| {
-            ApiError::coded(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "BROKER_NOT_CONNECTED",
-                "no verified Deriv account on your profile -- connect one under Brokers first",
-            )
-        })?;
+    let row = match broker_account_id {
+        Some(id) => {
+            let id = parse_broker_id(id)?;
+            db::broker_accounts::get_broker_account(database.pool(), user.user_id, id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::coded(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "BROKER_NOT_CONNECTED",
+                        format!("no Deriv account with id `{id}` on your profile"),
+                    )
+                })?
+        }
+        None => {
+            accounts
+                .into_iter()
+                .find(|row| row.venue == "deriv" && row.status == "verified")
+                .ok_or_else(|| {
+                    ApiError::coded(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "BROKER_NOT_CONNECTED",
+                        "no verified Deriv account on your profile -- connect one under Brokers first",
+                    )
+                })?
+        }
+    };
     let loginid = row
         .permissions
         .get("account_id")
@@ -267,8 +310,8 @@ pub async fn order(
 ) -> Result<(StatusCode, Json<OrderResponse>), ApiError> {
     let database = crate::bot_routes::database(&state)?;
     require_opt_in(&state, database, &user).await?;
-    let (order, code, multiplier) = checked_order(&request)?;
-    let adapter = deriv_adapter_for(&state, database, &user, code, multiplier).await?;
+    let (order, code, multiplier, broker_account_id) = checked_order(&request)?;
+    let adapter = deriv_adapter_for(&state, database, &user, code, multiplier, broker_account_id).await?;
     let ack = adapter.place_order(order.clone()).await.map_err(|e| {
         ApiError::coded(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -300,11 +343,20 @@ pub async fn order(
 pub async fn portfolio(
     State(state): State<AppState>,
     user: UserContext,
+    Query(query): Query<PortfolioQuery>,
 ) -> Result<Json<Vec<PortfolioEntry>>, ApiError> {
     let database = crate::bot_routes::database(&state)?;
     // Any Deriv instrument works for a portfolio read; the gateway is
     // account-scoped, not symbol-scoped.
-    let adapter = deriv_adapter_for(&state, database, &user, "R_75", 0.0).await?;
+    let adapter = deriv_adapter_for(
+        &state,
+        database,
+        &user,
+        "R_75",
+        0.0,
+        query.broker_account_id.as_deref(),
+    )
+    .await?;
     let entries = adapter
         .portfolio()
         .await
@@ -355,7 +407,15 @@ pub async fn sell(
     ApiJson(request): ApiJson<SellRequest>,
 ) -> Result<Json<SellResponse>, ApiError> {
     let database = crate::bot_routes::database(&state)?;
-    let adapter = deriv_adapter_for(&state, database, &user, "R_75", 0.0).await?;
+    let adapter = deriv_adapter_for(
+        &state,
+        database,
+        &user,
+        "R_75",
+        0.0,
+        request.broker_account_id.as_deref(),
+    )
+    .await?;
     let sold_for = adapter.sell(request.contract_id, 0.0).await.map_err(|e| {
         ApiError::coded(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -378,8 +438,9 @@ mod tests {
             stake: 25.0,
             multiplier: Some(100.0),
             idempotency_key: Some("ui-abc".to_string()),
+            broker_account_id: None,
         };
-        let (order, code, multiplier) = checked_order(&request).expect("valid");
+        let (order, code, multiplier, _broker_account_id) = checked_order(&request).expect("valid");
         assert_eq!(code, "R_75");
         assert_eq!(multiplier, 100.0);
         assert_eq!(order.client_order_id, "ui-abc");
@@ -399,6 +460,7 @@ mod tests {
             stake: 25.0,
             multiplier: None,
             idempotency_key: None,
+            broker_account_id: None,
         };
         let err = checked_order(&OrderRequest {
             side: "up".to_string(),
@@ -440,7 +502,7 @@ mod tests {
         assert!(err.message().contains("positive"), "{}", err.message());
 
         // A venue-specific rung (Boom 500 accepts 150) passes through.
-        let (_, _, multiplier) = checked_order(&OrderRequest {
+        let (_, _, multiplier, _) = checked_order(&OrderRequest {
             multiplier: Some(150.0),
             ..base.clone()
         })
@@ -448,10 +510,10 @@ mod tests {
         assert_eq!(multiplier, 150.0);
 
         // The adapter default rides through as 0.0 (env or 50 decides).
-        let (_, _, multiplier) = checked_order(&base.clone()).expect("valid");
+        let (_, _, multiplier, _) = checked_order(&base.clone()).expect("valid");
         assert_eq!(multiplier, 0.0);
         // And a fresh uuid fills the idempotency gap.
-        let (order, _, _) = checked_order(&base.clone()).expect("valid");
+        let (order, _, _, _) = checked_order(&base.clone()).expect("valid");
         assert!(!order.client_order_id.is_empty());
     }
 }

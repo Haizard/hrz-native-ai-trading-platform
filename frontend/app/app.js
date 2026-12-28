@@ -7252,6 +7252,7 @@ function createChartPane(root, hooks = {}) {
     ticket.innerHTML = `
       <p class="menuLabel" style="margin:0">Trade ${escapeHtml(symbol.replace(/^DERIV(-FX)?:/, "Deriv "))}</p>
       <div class="row">
+        <select class="account" title="Deriv account"></select>
         <input class="stake" type="number" min="1" step="1" value="10" title="Stake (account currency)">
         <select class="leverage" title="Multiplier"></select>
       </div>
@@ -7268,6 +7269,7 @@ function createChartPane(root, hooks = {}) {
       msg.classList.toggle("err", Boolean(isErr));
     };
     const leverageSelect = ticket.querySelector(".leverage");
+    const accountSelect = ticket.querySelector(".account");
     const fillMultipliers = (values) => {
       leverageSelect.replaceChildren(...values.map((v) => {
         const opt = Object.assign(document.createElement("option"), { value: String(v), textContent: `${v}x` });
@@ -7276,6 +7278,32 @@ function createChartPane(root, hooks = {}) {
       // 100x is on most ladders; else take the middle rung.
       const pick = values.includes(100) ? 100 : values[Math.floor(values.length / 2)];
       if (pick != null) leverageSelect.value = String(pick);
+    };
+    // Load the user's Deriv accounts and populate the account selector.
+    const fillAccounts = async () => {
+      try {
+        const accounts = await api("/brokers");
+        const derivAccounts = accounts.filter((a) => a.venue === "deriv");
+        accountSelect.replaceChildren();
+        const noAccount = Object.assign(document.createElement("option"), {
+          value: "",
+          textContent: derivAccounts.length ? "Pick an account" : "No Deriv account connected",
+        });
+        accountSelect.append(noAccount);
+        for (const a of derivAccounts) {
+          const opt = Object.assign(document.createElement("option"), {
+            value: a.id,
+            textContent: `${a.label} (${a.status})${a.account_type ? ` ${a.account_type}` : ""}`,
+          });
+          accountSelect.append(opt);
+        }
+        // Default to the first verified account if there is one.
+        const firstVerified = derivAccounts.find((a) => a.status === "verified");
+        if (firstVerified) accountSelect.value = firstVerified.id;
+      } catch (e) {
+        accountSelect.replaceChildren();
+        say(e.message || "Could not load accounts", true);
+      }
     };
     api(`/trade/contracts?symbol=${encodeURIComponent(symbol)}`)
       .then((r) => {
@@ -7287,6 +7315,7 @@ function createChartPane(root, hooks = {}) {
         fillMultipliers([100, 200, 300, 400]);
         say(e.message || "Could not load multipliers", true);
       });
+    fillAccounts();
     const refreshPositions = async () => {
       try {
         const entries = await api("/trade/portfolio");
@@ -7303,7 +7332,10 @@ function createChartPane(root, hooks = {}) {
               const r = await api("/trade/sell", {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ contract_id: c.contract_id }),
+                body: JSON.stringify({
+                  contract_id: c.contract_id,
+                  broker_account_id: accountSelect.value || undefined,
+                }),
               });
               say(`Sold #${c.contract_id} for ${Number(r.sold_for).toFixed(2)}`);
               refreshPositions();
@@ -7325,6 +7357,7 @@ function createChartPane(root, hooks = {}) {
         const leverage = Number(ticket.querySelector(".leverage").value);
         btn.disabled = true;
         if (!leverageSelect.value) { say("Multipliers are still loading", true); btn.disabled = false; return; }
+        if (!accountSelect.value) { say("Pick a Deriv account first", true); btn.disabled = false; return; }
         say("Placing...");
         try {
           const r = await api("/trade/order", {
@@ -7336,6 +7369,7 @@ function createChartPane(root, hooks = {}) {
               stake,
               multiplier: leverage,
               idempotency_key: `ui-${symbol}-${btn.dataset.side}-${stake}-${leverage}-${Date.now()}`,
+              broker_account_id: accountSelect.value,
             }),
           });
           say(`${r.contract_type} #${r.contract_id} at ${r.price} (stake ${r.stake}, ${r.multiplier}x)`);
