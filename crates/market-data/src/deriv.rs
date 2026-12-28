@@ -169,6 +169,28 @@ pub fn symbol_for(code: &str) -> Option<&'static str> {
         .map(|i| i.symbol)
 }
 
+/// The Deriv venue code -> the platform's namespaced chart symbol
+/// (`R_75` -> `DERIV:Volatility 75`, `frxEURUSD` -> `DERIV-FX:EURUSD`).
+///
+/// Derivatives of open contracts carry the raw venue code; the chart and the
+/// rest of the UI address instruments by their namespaced id. Returns `None`
+/// when the venue code is not one of the instruments this platform serves, so
+/// a contract we cannot chart is reported honestly instead of being mapped to
+/// a made-up symbol.
+#[must_use]
+pub fn namespaced_symbol_for(code: &str) -> Option<String> {
+    DERIV_INSTRUMENTS
+        .iter()
+        .find(|i| i.code == code)
+        .map(|i| {
+            if i.product == "forex-cfd" {
+                format!("DERIV-FX:{}", i.symbol)
+            } else {
+                format!("DERIV:{}", i.symbol)
+            }
+        })
+}
+
 /// The Deriv granularity for one of our timeframes (seconds), or none when
 /// the venue has no such resolution. The current API documents exactly this
 /// set -- note the gaps: no 6h, 12h, 3d or 1w candles from the venue
@@ -1037,6 +1059,29 @@ mod tests {
         assert_eq!(code_for_namespaced("DERIV-FX:EURUSD"), Some("frxEURUSD"));
         assert_eq!(code_for_namespaced("BINANCE:BTCUSDT"), None);
         assert_eq!(code_for_namespaced("BTCUSDT"), None);
+    }
+
+    #[test]
+    fn venue_codes_map_back_to_their_namespaced_chart_symbol() {
+        assert_eq!(
+            namespaced_symbol_for("R_75").as_deref(),
+            Some("DERIV:Volatility 75")
+        );
+        assert_eq!(
+            namespaced_symbol_for("frxEURUSD").as_deref(),
+            Some("DERIV-FX:EURUSD")
+        );
+        for instrument in DERIV_INSTRUMENTS {
+            let namespaced =
+                namespaced_symbol_for(instrument.code).expect("every catalogue code maps");
+            assert_eq!(
+                code_for_namespaced(&namespaced),
+                Some(instrument.code),
+                "round trip for {}",
+                instrument.code
+            );
+        }
+        assert_eq!(namespaced_symbol_for("NOT_A_CODE"), None);
     }
 
     #[test]

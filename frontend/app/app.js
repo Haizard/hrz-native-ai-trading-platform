@@ -4132,6 +4132,11 @@ function createChartPane(root, hooks = {}) {
         ...(!replayCandles && multiscaleScan && multiscaleScan.symbol === el("symbol").value
           ? multiscaleScan.overlays
           : []),
+        // Open Deriv contracts on this instrument: entry line plus a shaded
+        // band to the current spot when the venue reports one. Prices come
+        // from the venue's portfolio and are mapped to pixels by the engine,
+        // like every other overlay.
+        ...(!replayCandles ? livePositionOverlaysFor(el("symbol").value) : []),
       ],
       // Concept detections as bounded shapes: zones from origin to end,
       // patterns as names on their candle, structure as segments. The engine
@@ -7458,40 +7463,59 @@ function createChartPane(root, hooks = {}) {
         fillMultipliers([100, 200, 300, 400]);
         say(e.message || "Could not load multipliers", true);
       });
-    const portfolioQuery = () =>
-      brokerRow ? `?broker_account_id=${encodeURIComponent(brokerRow.id)}` : "";
+    // Open contracts come from the same venue-backed snapshot the Orders dock
+    // and chart overlays use, so all three surfaces agree and one poll serves
+    // the whole page.
+    const renderPositions = () => {
+      const brokerId = brokerRow ? brokerRow.id : "";
+      const entries = livePortfolio.rows.filter(
+        (r) => !brokerId || r.broker_account_id === brokerId
+      );
+      const brokerError = livePortfolio.errors.find(
+        (err) => !brokerId || err.broker_account_id === brokerId
+      );
+      positions.hidden = entries.length === 0;
+      positions.replaceChildren(...entries.map((c) => {
+        const row = Object.assign(document.createElement("div"), { className: "pos" });
+        const pnl = c.profit == null ? "--" : `${c.profit >= 0 ? "+" : ""}${Number(c.profit).toFixed(2)}`;
+        const side = c.side === "sell" || c.contract_type === "MULTDOWN" ? "SHORT" : "LONG";
+        const mult = Number(c.multiplier);
+        const sym = derivShortSymbol(c.symbol || c.symbol_code || "");
+        const label = [sym, side, Number.isFinite(mult) && mult > 0 ? `${mult}x` : null, `#${c.contract_id}`]
+          .filter(Boolean)
+          .join(" ");
+        row.innerHTML = `<span title="${escapeHtml(c.longcode || label)}">${escapeHtml(label)}</span>
+          <span class="pnl ${c.profit != null && c.profit < 0 ? "neg" : "pos"}">${pnl}</span>`;
+        const sell = Object.assign(document.createElement("button"), { textContent: "Sell" });
+        sell.addEventListener("click", async () => {
+          sell.disabled = true;
+          try {
+            const r = await api("/trade/sell", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                contract_id: c.contract_id,
+                broker_account_id: brokerRow ? brokerRow.id : undefined,
+              }),
+            });
+            say(`Sold #${c.contract_id} for ${Number(r.sold_for).toFixed(2)}`);
+            refreshPositions();
+            refreshBalances();
+          } catch (e) {
+            say(e.message || "Sell failed", true);
+            sell.disabled = false;
+          }
+        });
+        row.appendChild(sell);
+        return row;
+      }));
+      if (brokerError) say(brokerError.message || "Portfolio unavailable", true);
+    };
+    liveTicketPositionsRenderer = renderPositions;
     const refreshPositions = async () => {
       try {
-        const entries = await api("/trade/portfolio" + portfolioQuery());
-        positions.hidden = entries.length === 0;
-        positions.replaceChildren(...entries.map((c) => {
-          const row = Object.assign(document.createElement("div"), { className: "pos" });
-          const pnl = c.profit == null ? "--" : `${c.profit >= 0 ? "+" : ""}${Number(c.profit).toFixed(2)}`;
-          row.innerHTML = `<span>#${c.contract_id}</span>
-            <span class="pnl ${c.profit != null && c.profit < 0 ? "neg" : "pos"}">${pnl}</span>`;
-          const sell = Object.assign(document.createElement("button"), { textContent: "Sell" });
-          sell.addEventListener("click", async () => {
-            sell.disabled = true;
-            try {
-              const r = await api("/trade/sell", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  contract_id: c.contract_id,
-                  broker_account_id: brokerRow ? brokerRow.id : undefined,
-                }),
-              });
-              say(`Sold #${c.contract_id} for ${Number(r.sold_for).toFixed(2)}`);
-              refreshPositions();
-              refreshBalances();
-            } catch (e) {
-              say(e.message || "Sell failed", true);
-              sell.disabled = false;
-            }
-          });
-          row.appendChild(sell);
-          return row;
-        }));
+        await refreshLivePortfolio();
+        renderPositions();
       } catch (e) {
         say(e.message || "Portfolio unavailable", true);
       }
@@ -7553,6 +7577,7 @@ function createChartPane(root, hooks = {}) {
           positions.replaceChildren();
           say("Deriv connection deleted");
           await fillAccounts();
+          refreshLivePortfolio();
         } catch (e) {
           say(e.message || "Could not delete Deriv connection", true);
           deleteDerivBtn.disabled = false;
@@ -7584,6 +7609,7 @@ function createChartPane(root, hooks = {}) {
           say(`${r.contract_type} #${r.contract_id} at ${r.price} (stake ${r.stake}, ${r.multiplier}x)`);
           refreshPositions();
           refreshBalances();
+          refreshLivePortfolio();
         } catch (e) {
           say(e.message || "Order refused", true);
         } finally {
@@ -13032,12 +13058,384 @@ function ttCancelOrder(at) {
   ttPaint();
 }
 
-/// The dock's Orders tab: the local practice ledger, read back.
+// ---------------------------------------------------------------------------
+// Live Deriv portfolio (open contracts on the connected account)
+// ---------------------------------------------------------------------------
+//
+// One shared snapshot feeds both the dock's Orders tab and the chart position
+// overlays. Polling runs only while signed in and while a Deriv chart, the
+// trade pane or the Orders dock is on screen: every read opens a fresh OTP
+// session at the venue, so there is no reason to keep it warm for a page nobody
+// is looking at. Nothing here is fake data: each row is a venue portfolio
+// contract, and failures stay visible as failures instead of an empty list.
+const LIVE_PORTFOLIO_POLL_MS = 8000;
+const livePortfolio = {
+  rows: [],
+  errors: [],
+  brokers: [],
+  loaded: false,
+  loading: false,
+  updatedAt: 0,
+  signature: "",
+  symbols: new Set(),
+};
+let livePortfolioFlight = null;
+let livePortfolioTimer = 0;
+let liveTicketPositionsRenderer = null;
+
+/// `DERIV:Volatility 75` -> `Volatility 75`; FX keeps its pair name.
+function derivShortSymbol(symbol) {
+  const raw = String(symbol || "");
+  if (/^DERIV-FX:/i.test(raw)) return `${raw.replace(/^DERIV-FX:/i, "")} FX`;
+  return raw.replace(/^DERIV:/i, "");
+}
+
+function livePositionsForSymbol(symbol) {
+  const wanted = String(symbol || "").toUpperCase();
+  if (!wanted) return [];
+  return livePortfolio.rows.filter(
+    (row) => row.symbol && String(row.symbol).toUpperCase() === wanted
+  );
+}
+
+/// Open contracts on the charted instrument as chart-engine overlays: the
+/// entry-spot line plus a shaded band to the current spot when reported.
+/// Prices stay venue-reported; the engine maps them to pixels.
+function livePositionOverlaysFor(symbol) {
+  const overlays = [];
+  for (const pos of livePositionsForSymbol(symbol)) {
+    const entry = Number(pos.entry_spot ?? pos.entry_tick);
+    if (!Number.isFinite(entry) || entry <= 0) continue;
+    const current = Number(pos.current_spot);
+    const hasCurrent = Number.isFinite(current) && current > 0;
+    const side =
+      pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
+    const mult = Number(pos.multiplier);
+    const pnl = pos.profit == null ? null : Number(pos.profit);
+    const parts = [
+      side === "sell" ? "SHORT" : "LONG",
+      Number.isFinite(mult) && mult > 0 ? `${mult}x` : null,
+      `#${pos.contract_id}`,
+      pnl !== null && Number.isFinite(pnl)
+        ? `${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}`
+        : null,
+    ].filter(Boolean);
+    const span = hasCurrent && Math.abs(current - entry) > 1e-12;
+    overlays.push({
+      price: entry,
+      label: parts.join(" "),
+      role: side === "sell" ? "stop" : "target",
+      band_to: span ? current : null,
+      filled: span,
+    });
+  }
+  return overlays;
+}
+
+function livePortfolioSymbols() {
+  const symbols = new Set();
+  for (const row of livePortfolio.rows) {
+    if (row.symbol) symbols.add(String(row.symbol).toUpperCase());
+  }
+  return symbols;
+}
+
+function redrawLivePositionPanes(symbols) {
+  if (!symbols || !symbols.size) return;
+  for (const pane of panes) {
+    if (typeof pane.symbol !== "function" || typeof pane.redraw !== "function") continue;
+    if (symbols.has(String(pane.symbol() || "").toUpperCase())) pane.redraw();
+  }
+}
+
+function livePortfolioWanted() {
+  if (!token()) return false;
+  if (document.visibilityState === "hidden") return false;
+  const dockOrders = el("dockOrders");
+  const dockBody = el("dockBody");
+  if (dockOrders && !dockOrders.hidden && !(dockBody && dockBody.hidden)) return true;
+  const tradePane = el("pane-trade");
+  if (tradePane && !tradePane.hidden) return true;
+  for (const pane of panes) {
+    if (typeof pane.isVisible === "function" && !pane.isVisible()) continue;
+    const symbol = typeof pane.symbol === "function" ? String(pane.symbol() || "") : "";
+    if (symbol.startsWith("DERIV:") || symbol.startsWith("DERIV-FX:")) return true;
+  }
+  return false;
+}
+
+function paintLivePortfolioDock() {
+  const liveRows = el("dockLiveRows");
+  if (!liveRows) return;
+  const rows = livePortfolio.rows;
+  const errors = livePortfolio.errors;
+  let livePnl = 0;
+  const html = [];
+  for (const pos of rows) {
+    const pnl = pos.profit == null ? null : Number(pos.profit);
+    if (pnl !== null && Number.isFinite(pnl)) livePnl += pnl;
+    const cur = pos.currency || "";
+    const side =
+      pos.side === "sell" || pos.contract_type === "MULTDOWN" ? "sell" : "buy";
+    const mult = Number(pos.multiplier);
+    const entry = Number(pos.entry_spot ?? pos.entry_tick);
+    const now = Number(pos.current_spot);
+    const env = pos.environment ? String(pos.environment).toUpperCase() : "";
+    const acct = pos.account_id || "";
+    const symbol = pos.symbol
+      ? derivShortSymbol(pos.symbol)
+      : pos.symbol_code || pos.display_name || pos.longcode || "Deriv contract";
+    const stake = pos.buy_price == null ? "-" : `${Number(pos.buy_price).toFixed(2)} ${cur}`.trim();
+    const pnlText =
+      pnl === null || !Number.isFinite(pnl)
+        ? "-"
+        : `${pnl >= 0 ? "+" : "-"}${Math.abs(pnl).toFixed(2)}${cur ? " " + cur : ""}`;
+    const canSell = !(pos.is_valid_to_sell != null && Number(pos.is_valid_to_sell) < 1);
+    html.push(`<div class="dockRow dockRow--live" title="${escapeHtml(pos.longcode || `${symbol} #${pos.contract_id}`)}">
+      <span class="mono" title="${escapeHtml(pos.symbol || pos.symbol_code || "")}">${escapeHtml(symbol)} <span class="dockTag ${env === "REAL" ? "real" : "demo"}">${escapeHtml(env || "DERIV")}</span> <span class="muted">${escapeHtml(acct)}</span></span>
+      <span class="${side === "buy" ? "up" : "down"}">${side === "buy" ? "LONG" : "SHORT"}${Number.isFinite(mult) && mult > 0 ? " " + mult + "x" : ""}</span>
+      <span>${escapeHtml(stake)}</span>
+      <span>${Number.isFinite(entry) && entry > 0 ? fmtPrice(entry) : "-"}</span>
+      <span>${Number.isFinite(now) && now > 0 ? fmtPrice(now) : "-"}</span>
+      <span class="${pnl === null || !Number.isFinite(pnl) ? "muted" : pnl >= 0 ? "up" : "down"}">${escapeHtml(pnlText)}</span>
+      <span class="mono muted">#${escapeHtml(pos.contract_id)}</span>
+      <button type="button" class="hrz-btn hrz-btn--ghost hrz-btn--sm" data-live-sell="${escapeHtml(pos.contract_id)}" data-broker="${escapeHtml(pos.broker_account_id || "")}" ${canSell ? "" : "disabled"}>Sell</button>
+    </div>`);
+  }
+  for (const err of errors) {
+    const acct = err.account_id ? ` ${err.account_id}` : "";
+    const env = err.environment ? ` (${err.environment})` : "";
+    html.push(`<div class="dockRow dockRow--live dockRow--msg"><span class="warn">${escapeHtml((err.broker_label || "Deriv") + acct + env)}: ${escapeHtml(err.message || "unavailable")}</span></div>`);
+  }
+  liveRows.innerHTML = html.join("");
+
+  const liveEmpty = el("dockLiveEmpty");
+  if (liveEmpty) {
+    const connected = livePortfolio.brokers.length > 0;
+    const settled = livePortfolio.loaded && !livePortfolio.loading;
+    if (rows.length || errors.length || (token() && !settled)) {
+      liveEmpty.hidden = true;
+    } else if (!token()) {
+      liveEmpty.textContent = "Sign in to see live Deriv positions.";
+      liveEmpty.hidden = false;
+    } else if (!connected) {
+      liveEmpty.textContent = "No Deriv account connected.";
+      liveEmpty.hidden = false;
+    } else {
+      const accts = livePortfolio.brokers
+        .filter((b) => b.selected_deriv_account_id)
+        .map((b) => `${b.selected_deriv_account_id} (${String(b.deriv_environment || "").toLowerCase()})`)
+        .join(", ");
+      liveEmpty.textContent = `No open Deriv positions${accts ? " on " + accts : ""}.`;
+      liveEmpty.hidden = false;
+    }
+  }
+  const liveCount = el("dockLiveCount");
+  if (liveCount) {
+    liveCount.textContent = rows.length
+      ? `${rows.length} · ${livePnl >= 0 ? "+" : "-"}${Math.abs(livePnl).toFixed(2)}`
+      : "";
+  }
+  const liveStatus = el("dockLiveStatus");
+  if (liveStatus) {
+    if (livePortfolio.loading && !livePortfolio.loaded) {
+      liveStatus.textContent = "loading…";
+    } else if (!token()) {
+      liveStatus.textContent = "signed out";
+    } else if (livePortfolio.updatedAt) {
+      const age = Math.max(0, Math.round((Date.now() - livePortfolio.updatedAt) / 1000));
+      const envText = livePortfolio.brokers
+        .filter((b) => b.selected_deriv_account_id)
+        .map((b) => `${b.selected_deriv_account_id} ${String(b.deriv_environment || "").toUpperCase()}`)
+        .join(" · ");
+      liveStatus.textContent = `${envText ? envText + " · " : ""}updated ${age}s ago`;
+    } else {
+      liveStatus.textContent = "";
+    }
+  }
+}
+
+/// Read the Deriv connections and their open contracts. Coalesces concurrent
+/// callers; when the snapshot changed, repaints the dock and the chart panes
+/// whose symbol gained, lost or moved a position.
+async function refreshLivePortfolio() {
+  if (!token()) {
+    if (livePortfolio.loaded || livePortfolio.rows.length || livePortfolio.errors.length) {
+      const previous = livePortfolio.symbols;
+      livePortfolio.rows = [];
+      livePortfolio.errors = [];
+      livePortfolio.brokers = [];
+      livePortfolio.loaded = false;
+      livePortfolio.signature = "";
+      livePortfolio.updatedAt = 0;
+      livePortfolio.symbols = new Set();
+      paintDockOrders();
+      redrawLivePositionPanes(previous);
+    }
+    return;
+  }
+  if (livePortfolioFlight) return livePortfolioFlight;
+  livePortfolioFlight = (async () => {
+    livePortfolio.loading = true;
+    const previousSymbols = new Set(livePortfolio.symbols);
+    try {
+      const brokers = await api("/brokers");
+      const derivRows = (Array.isArray(brokers) ? brokers : []).filter(
+        (b) => b.venue === "deriv"
+      );
+      const rows = [];
+      const errors = [];
+      await Promise.all(
+        derivRows.map(async (broker) => {
+          const acct = broker.selected_deriv_account_id || "";
+          const env = broker.deriv_environment || "";
+          const base = {
+            broker_account_id: broker.id,
+            broker_label: broker.label || "Deriv",
+            account_id: acct || null,
+            environment: env || null,
+          };
+          if (broker.status !== "verified") {
+            errors.push({
+              ...base,
+              message: `connection ${broker.status}${broker.last_error ? `: ${broker.last_error}` : ""}`,
+            });
+            return;
+          }
+          if (!acct || !env) {
+            errors.push({
+              ...base,
+              message: "no Deriv account selected - pick Demo and Connect under Brokers",
+            });
+            return;
+          }
+          try {
+            const entries = await api(
+              `/trade/portfolio?broker_account_id=${encodeURIComponent(broker.id)}`
+            );
+            for (const entry of Array.isArray(entries) ? entries : []) {
+              if (Number(entry.is_sold) >= 1) continue;
+              rows.push({
+                ...entry,
+                broker_account_id: entry.broker_account_id || broker.id,
+                broker_label: broker.label || "Deriv",
+                account_id: entry.account_id || acct,
+                environment: entry.environment || env,
+              });
+            }
+          } catch (e) {
+            errors.push({ ...base, message: e.message || "portfolio unavailable" });
+          }
+        })
+      );
+      livePortfolio.rows = rows;
+      livePortfolio.errors = errors;
+      livePortfolio.brokers = derivRows;
+      livePortfolio.loaded = true;
+      livePortfolio.updatedAt = Date.now();
+    } catch (e) {
+      livePortfolio.rows = [];
+      livePortfolio.errors = [
+        {
+          broker_account_id: null,
+          broker_label: "Deriv",
+          account_id: null,
+          environment: null,
+          message: e.message || "Could not load Deriv connections",
+        },
+      ];
+      livePortfolio.brokers = [];
+      livePortfolio.loaded = true;
+      livePortfolio.updatedAt = Date.now();
+    } finally {
+      livePortfolio.loading = false;
+    }
+    const nextSymbols = livePortfolioSymbols();
+    const changedSymbols = new Set([...previousSymbols, ...nextSymbols]);
+    const signature = JSON.stringify({
+      rows: livePortfolio.rows.map((r) => [
+        r.broker_account_id,
+        r.contract_id,
+        r.profit,
+        r.current_spot,
+        r.entry_spot,
+        r.symbol,
+        r.side,
+        r.multiplier,
+        r.buy_price,
+        r.is_valid_to_sell,
+        r.account_id,
+        r.environment,
+      ]),
+      errors: livePortfolio.errors.map((e) => [e.broker_account_id, e.message]),
+      brokers: livePortfolio.brokers.map((b) => [
+        b.id,
+        b.label,
+        b.selected_deriv_account_id,
+        b.deriv_environment,
+        b.status,
+      ]),
+    });
+    const changed = signature !== livePortfolio.signature;
+    livePortfolio.signature = signature;
+    livePortfolio.symbols = nextSymbols;
+    if (changed) {
+      paintDockOrders();
+      redrawLivePositionPanes(changedSymbols);
+      if (liveTicketPositionsRenderer) {
+        try { liveTicketPositionsRenderer(); } catch { /* transient ticket */ }
+      }
+    }
+  })();
+  try {
+    await livePortfolioFlight;
+  } finally {
+    livePortfolioFlight = null;
+  }
+}
+
+async function liveSellPosition(contractId, brokerAccountId, btn) {
+  const id = Number(contractId);
+  if (!Number.isFinite(id)) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/trade/sell", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        contract_id: id,
+        broker_account_id: brokerAccountId || undefined,
+      }),
+    });
+    pageToast(`Sold #${id} for ${Number(r.sold_for).toFixed(2)}`);
+    setTimeout(() => refreshLivePortfolio(), 500);
+  } catch (e) {
+    pageToast(e.message || "Sell failed");
+    if (btn) btn.disabled = false;
+  }
+}
+
+function startLivePortfolioPolling() {
+  if (livePortfolioTimer) return;
+  if (livePortfolioWanted()) refreshLivePortfolio();
+  livePortfolioTimer = setInterval(() => {
+    if (!livePortfolioWanted()) return;
+    refreshLivePortfolio();
+  }, LIVE_PORTFOLIO_POLL_MS);
+}
+
+document.addEventListener("hrz:auth", (event) => {
+  if (event.detail && event.detail.signedIn) refreshLivePortfolio();
+  else refreshLivePortfolio();
+});
+
+/// The dock's Orders tab: live Deriv contracts plus the local practice ledger.
 ///
 /// A projection, not a second ledger. The marks are whatever the ticket last
 /// read; the dock asks for a refresh when it opens, and the ticket's own loop
 /// keeps them current while either surface is on screen.
 function paintDockOrders() {
+  paintLivePortfolioDock();
   const posRows = el("dockPosRows");
   if (!posRows) return;
   const positions = ttLoad(TT_POS_KEY);
@@ -13087,6 +13485,9 @@ function paintDockOrders() {
 function loadDockOrders() {
   paintDockOrders();
   ttRefreshMarks();
+  // Opening the Orders tab asks for fresh venue positions right away rather
+  // than waiting for the next poll tick.
+  refreshLivePortfolio();
 }
 
 function ttPaint() {
@@ -16050,6 +16451,15 @@ function wireDock() {
       }
     });
   }
+  const livePositions = el("dockLiveRows");
+  if (livePositions) {
+    livePositions.addEventListener("click", (event) => {
+      const sell = event.target.closest("[data-live-sell]");
+      if (sell) {
+        liveSellPosition(sell.dataset.liveSell, sell.dataset.broker, sell);
+      }
+    });
+  }
   const positions = el("dockPosRows");
   if (positions) {
     positions.addEventListener("click", (event) => {
@@ -16336,6 +16746,7 @@ async function refreshBrokers() {
     const accounts = await api("/brokers");
     if (!accounts.length) {
       out.innerHTML = '<p class="empty">No exchange accounts connected yet.</p>';
+      refreshLivePortfolio();
       return;
     }
     out.innerHTML = "";
@@ -16382,6 +16793,7 @@ async function refreshBrokers() {
       }
       out.append(block);
     }
+    refreshLivePortfolio();
   } catch (e) {
     out.innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;
   }
@@ -19945,6 +20357,9 @@ el("authorChips").addEventListener("click", (event) => {
   // A returning session (the token outlived the page) starts the watcher's
   // feed immediately; a fresh sign-in starts it from the sign-in handler.
   if (token()) startWatchPolling();
+  // Live venue positions feed both the Orders dock and the chart overlays; the
+  // poller itself stays idle while signed out or when neither surface is up.
+  startLivePortfolioPolling();
   
   // Subscribe to capabilities updates to show MCP status
   // The capabilities are available on /capabilities endpoint

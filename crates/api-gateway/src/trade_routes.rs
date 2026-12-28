@@ -74,14 +74,57 @@ pub struct OrderResponse {
 }
 
 /// One open contract on the portfolio route.
+///
+/// Carries the contract's entry/mark data and the account it lives on so the
+/// chart and the active-orders dock can show where an open Deriv order came
+/// from. Never includes credentials, OTPs or authenticated websocket URLs.
 #[derive(Debug, Serialize)]
 pub struct PortfolioEntry {
     /// The venue's contract id.
     pub contract_id: u64,
     /// Live mark-to-market profit, when the venue reports it.
     pub profit: Option<f64>,
-    /// `1` when the venue accepts an early sell now.
+    /// `1` when the venue reports the contract sold (legacy flag).
     pub is_sold: Option<f64>,
+    /// `1` when the venue will accept an early sell right now.
+    pub is_valid_to_sell: Option<f64>,
+    /// The namespaced platform chart symbol (`DERIV:Volatility 75`), when the
+    /// venue symbol is one of the catalogue instruments.
+    pub symbol: Option<String>,
+    /// The raw Deriv symbol code (`R_75`).
+    pub symbol_code: Option<String>,
+    /// `MULTUP`, `MULTDOWN`, or another venue contract type.
+    pub contract_type: Option<String>,
+    /// `buy` for `MULTUP`, `sell` for `MULTDOWN`, when derivable.
+    pub side: Option<String>,
+    /// What the contract cost to open (stake / ask price).
+    pub buy_price: Option<f64>,
+    /// What the venue would pay to buy the contract back now.
+    pub sell_price: Option<f64>,
+    /// Underlying spot at entry -- the price the chart marks.
+    pub entry_spot: Option<f64>,
+    /// The entry tick when the venue reports that instead of `entry_spot`.
+    pub entry_tick: Option<f64>,
+    /// Underlying spot now, when reported.
+    pub current_spot: Option<f64>,
+    /// Multiplier / leverage chosen for the contract.
+    pub multiplier: Option<f64>,
+    /// Purchase time, unix seconds.
+    pub purchase_time: Option<i64>,
+    /// Start time, unix seconds.
+    pub date_start: Option<i64>,
+    /// Account currency.
+    pub currency: Option<String>,
+    /// The venue's human-readable contract description.
+    pub longcode: Option<String>,
+    /// The venue's short display name.
+    pub display_name: Option<String>,
+    /// The connected broker row (`/brokers` id) this contract was read from.
+    pub broker_account_id: Option<String>,
+    /// The selected Deriv loginid on that connection.
+    pub account_id: Option<String>,
+    /// The selected account environment (`demo` or `real`).
+    pub environment: Option<String>,
 }
 
 /// `GET /trade/contracts` query.
@@ -248,6 +291,14 @@ async fn deriv_row_for(
     }
 }
 
+/// Which broker row and Deriv account a trade/read resolved to.
+#[derive(Debug, Clone)]
+struct DerivTradeContext {
+    broker_account_id: String,
+    account_id: String,
+    environment: String,
+}
+
 /// Resolve the selected Deriv account and open its credentials into an adapter
 /// bound to that account's environment. Refuses when no account is selected,
 /// when the selection is invalid/inactive, or when a real account has not been
@@ -259,7 +310,7 @@ async fn deriv_adapter_for(
     code: &'static str,
     multiplier: f64,
     broker_account_id: Option<&str>,
-) -> Result<trading_engine::deriv::DerivAdapter, ApiError> {
+) -> Result<(trading_engine::deriv::DerivAdapter, DerivTradeContext), ApiError> {
     let vault = state.vault.as_ref().ok_or_else(|| {
         ApiError::unavailable(
             "BROKER_KEK is not set in this deployment, so no stored broker credential can be opened",
@@ -267,6 +318,11 @@ async fn deriv_adapter_for(
     })?;
     let row = deriv_row_for(database, user.user_id, broker_account_id).await?;
     let selection = broker_routes::resolve_deriv_selection(&row.permissions, None)?;
+    let context = DerivTradeContext {
+        broker_account_id: row.id.to_string(),
+        account_id: selection.account_id.clone(),
+        environment: selection.environment.clone(),
+    };
     let stored = db::broker_accounts::broker_account_secrets(database.pool(), user.user_id, row.id)
         .await?
         .ok_or_else(|| ApiError::not_found("no such broker account"))?;
@@ -296,7 +352,53 @@ async fn deriv_adapter_for(
     if multiplier > 0.0 {
         adapter = adapter.with_leverage(multiplier);
     }
-    Ok(adapter)
+    Ok((adapter, context))
+}
+
+/// The UI-facing side of a Deriv contract type.
+fn deriv_contract_side(contract_type: Option<&str>) -> Option<String> {
+    match contract_type.map(str::trim) {
+        Some("MULTUP") => Some("buy".to_string()),
+        Some("MULTDOWN") => Some("sell".to_string()),
+        _ => None,
+    }
+}
+
+/// Shape one venue contract for the portfolio route: namespaced chart symbol,
+/// derived side, entry/mark data, and the account context it was read from.
+fn portfolio_entry(
+    contract: ::market_data::deriv_trade::OpenContract,
+    context: &DerivTradeContext,
+) -> PortfolioEntry {
+    let symbol_code = contract.symbol.clone();
+    let symbol = symbol_code
+        .as_deref()
+        .and_then(::market_data::deriv::namespaced_symbol_for);
+    let side = deriv_contract_side(contract.contract_type.as_deref());
+    PortfolioEntry {
+        contract_id: contract.contract_id,
+        profit: contract.profit,
+        is_sold: contract.is_sold,
+        is_valid_to_sell: contract.is_valid_to_sell,
+        symbol,
+        symbol_code,
+        contract_type: contract.contract_type,
+        side,
+        buy_price: contract.buy_price,
+        sell_price: contract.sell_price,
+        entry_spot: contract.entry_spot,
+        entry_tick: contract.entry_tick,
+        current_spot: contract.current_spot,
+        multiplier: contract.multiplier,
+        purchase_time: contract.purchase_time,
+        date_start: contract.date_start,
+        currency: contract.currency,
+        longcode: contract.longcode,
+        display_name: contract.display_name,
+        broker_account_id: Some(context.broker_account_id.clone()),
+        account_id: Some(context.account_id.clone()),
+        environment: Some(context.environment.clone()),
+    }
 }
 
 /// The opt-in check: manual orders ride the same consent list as bot orders.
@@ -326,7 +428,8 @@ pub async fn order(
     let database = crate::bot_routes::database(&state)?;
     require_opt_in(&state, database, &user).await?;
     let (order, code, multiplier, broker_account_id) = checked_order(&request)?;
-    let adapter = deriv_adapter_for(&state, database, &user, code, multiplier, broker_account_id).await?;
+    let (adapter, _context) =
+        deriv_adapter_for(&state, database, &user, code, multiplier, broker_account_id).await?;
     let ack = adapter.place_order(order.clone()).await.map_err(|e| {
         ApiError::coded(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -363,7 +466,7 @@ pub async fn portfolio(
     let database = crate::bot_routes::database(&state)?;
     // Any Deriv instrument works for a portfolio read; the gateway is
     // account-scoped, not symbol-scoped.
-    let adapter = deriv_adapter_for(
+    let (adapter, context) = deriv_adapter_for(
         &state,
         database,
         &user,
@@ -379,11 +482,7 @@ pub async fn portfolio(
     Ok(Json(
         entries
             .into_iter()
-            .map(|c| PortfolioEntry {
-                contract_id: c.contract_id,
-                profit: c.profit,
-                is_sold: c.is_sold,
-            })
+            .map(|c| portfolio_entry(c, &context))
             .collect(),
     ))
 }
@@ -422,7 +521,7 @@ pub async fn sell(
     ApiJson(request): ApiJson<SellRequest>,
 ) -> Result<Json<SellResponse>, ApiError> {
     let database = crate::bot_routes::database(&state)?;
-    let adapter = deriv_adapter_for(
+    let (adapter, _context) = deriv_adapter_for(
         &state,
         database,
         &user,
@@ -602,6 +701,100 @@ mod tests {
         );
         let resp = crate::broker_routes::respond(&row);
         assert!(resp.deriv_accounts.is_empty());
+    }
+
+    #[test]
+    fn a_portfolio_contract_maps_to_chart_and_terminal_fields() {
+        let contract: ::market_data::deriv_trade::OpenContract =
+            serde_json::from_value(serde_json::json!({
+                "contract_id": "123456789",
+                "symbol": "R_75",
+                "contract_type": "MULTUP",
+                "buy_price": "10.00",
+                "profit": "-0.42",
+                "entry_spot": 4321.5,
+                "entry_tick": "4321.4",
+                "current_spot": "4330.25",
+                "multiplier": 100,
+                "purchase_time": "1700000000",
+                "date_start": 1700000001,
+                "currency": "USD",
+                "is_sold": 0,
+                "is_valid_to_sell": "1",
+                "longcode": "Multiplier up",
+                "display_name": "Vol 75"
+            }))
+            .expect("portfolio contract parses");
+        let context = DerivTradeContext {
+            broker_account_id: "11111111-2222-3333-4444-555555555555".to_string(),
+            account_id: "DOT93359636".to_string(),
+            environment: "demo".to_string(),
+        };
+        let entry = portfolio_entry(contract, &context);
+        let json = serde_json::to_value(&entry).expect("serializes");
+        assert_eq!(json["contract_id"], 123456789);
+        assert_eq!(json["symbol"], "DERIV:Volatility 75");
+        assert_eq!(json["symbol_code"], "R_75");
+        assert_eq!(json["contract_type"], "MULTUP");
+        assert_eq!(json["side"], "buy");
+        assert_eq!(json["buy_price"], 10.0);
+        assert_eq!(json["profit"], -0.42);
+        assert_eq!(json["entry_spot"], 4321.5);
+        assert_eq!(json["entry_tick"], 4321.4);
+        assert_eq!(json["current_spot"], 4330.25);
+        assert_eq!(json["multiplier"], 100.0);
+        assert_eq!(json["purchase_time"], 1_700_000_000);
+        assert_eq!(json["is_valid_to_sell"], 1.0);
+        assert_eq!(json["currency"], "USD");
+        assert_eq!(json["longcode"], "Multiplier up");
+        assert_eq!(json["broker_account_id"], context.broker_account_id);
+        assert_eq!(json["account_id"], "DOT93359636");
+        assert_eq!(json["environment"], "demo");
+        // Never any credential material on a portfolio row.
+        for forbidden in ["token", "pat", "otp", "url", "secret", "key"] {
+            assert!(
+                !json.as_object().expect("object").contains_key(forbidden),
+                "portfolio row leaked `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_portfolio_contract_derives_sell_side_and_fx_symbol_and_degrades_honestly() {
+        let fx: ::market_data::deriv_trade::OpenContract =
+            serde_json::from_value(serde_json::json!({
+                "contract_id": 42,
+                "symbol": "frxEURUSD",
+                "contract_type": "MULTDOWN",
+                "entry_spot": 1.085,
+                "profit": 0.25
+            }))
+            .expect("partial contract parses");
+        let context = DerivTradeContext {
+            broker_account_id: "row".to_string(),
+            account_id: "VRTC90001".to_string(),
+            environment: "demo".to_string(),
+        };
+        let entry = portfolio_entry(fx, &context);
+        assert_eq!(entry.symbol.as_deref(), Some("DERIV-FX:EURUSD"));
+        assert_eq!(entry.side.as_deref(), Some("sell"));
+        assert_eq!(entry.current_spot, None);
+        assert_eq!(entry.buy_price, None);
+        assert_eq!(entry.multiplier, None);
+
+        // An instrument the platform does not chart keeps its raw code, with no
+        // invented namespaced symbol and no guessed side.
+        let unknown: ::market_data::deriv_trade::OpenContract =
+            serde_json::from_value(serde_json::json!({
+                "contract_id": 43,
+                "symbol": "UNKNOWN_CODE",
+                "contract_type": "CALL"
+            }))
+            .expect("unknown contract parses");
+        let entry = portfolio_entry(unknown, &context);
+        assert_eq!(entry.symbol, None);
+        assert_eq!(entry.symbol_code.as_deref(), Some("UNKNOWN_CODE"));
+        assert_eq!(entry.side, None);
     }
 
     fn mock_row(

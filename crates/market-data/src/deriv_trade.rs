@@ -139,16 +139,147 @@ pub struct Purchase {
 }
 
 /// One live contract from `portfolio` / `proposal_open_contract`.
+///
+/// Deriv's portfolio payload carries the contract's identity and entry data as
+/// well as mark-to-market PnL. The UI needs those fields to show open orders
+/// on the chart and in the terminal, so they are kept here instead of reducing
+/// the portfolio to `{contract_id, profit}`. Every field after `contract_id`
+/// is optional because other calls (and older replies) return partial shapes.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OpenContract {
     /// The contract id.
+    #[serde(deserialize_with = "deserialize_u64_flexible")]
     pub contract_id: u64,
     /// Current mark-to-market profit, when reported.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub profit: Option<f64>,
-    /// `1` when the venue will accept a `sell` right now.
-    #[serde(default)]
+    /// `1` when the venue reports the contract sold (legacy flag).
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub is_sold: Option<f64>,
+    /// `1` when the venue will accept an early sell right now.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub is_valid_to_sell: Option<f64>,
+    /// The Deriv instrument code (`R_75`, `frxEURUSD`), when reported.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// `MULTUP`, `MULTDOWN`, or another venue contract type.
+    #[serde(default)]
+    pub contract_type: Option<String>,
+    /// What the contract cost to open (stake / ask price).
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub buy_price: Option<f64>,
+    /// What the venue would pay to buy the contract back now, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub sell_price: Option<f64>,
+    /// Underlying spot at entry -- the price a chart should mark.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub entry_spot: Option<f64>,
+    /// Some replies call the entry tick `entry_tick` instead.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub entry_tick: Option<f64>,
+    /// Underlying spot now, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub current_spot: Option<f64>,
+    /// Multiplier / leverage chosen for this contract, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub multiplier: Option<f64>,
+    /// Purchase time, unix seconds, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub purchase_time: Option<i64>,
+    /// Start time, unix seconds, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub date_start: Option<i64>,
+    /// Account currency, when reported.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// The venue's human-readable contract description.
+    #[serde(default)]
+    pub longcode: Option<String>,
+    /// The venue's short display name, when reported.
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// Accept an optional contract id encoded as a JSON number or decimal string.
+fn deserialize_u64_flexible<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(u64),
+        String(String),
+    }
+    match NumberOrString::deserialize(deserializer)? {
+        NumberOrString::Number(n) => Ok(n),
+        NumberOrString::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| serde::de::Error::custom(format!("invalid Deriv contract id `{s}`: {e}"))),
+    }
+}
+
+/// Accept an optional number encoded as a JSON number, boolean, or string.
+fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        Bool(bool),
+        String(String),
+    }
+    let value = Option::<NumberOrString>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(NumberOrString::Number(n)) => Ok(Some(n)),
+        Some(NumberOrString::Bool(b)) => Ok(Some(if b { 1.0 } else { 0.0 })),
+        Some(NumberOrString::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed.parse::<f64>().map(Some).map_err(|e| {
+                    serde::de::Error::custom(format!("invalid Deriv number `{s}`: {e}"))
+                })
+            }
+        }
+    }
+}
+
+/// Accept an optional unix-second timestamp encoded as number or string.
+fn deserialize_optional_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(i64),
+        Float(f64),
+        String(String),
+    }
+    let value = Option::<NumberOrString>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(NumberOrString::Number(n)) => Ok(Some(n)),
+        Some(NumberOrString::Float(n)) => Ok(Some(n as i64)),
+        Some(NumberOrString::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if let Ok(n) = trimmed.parse::<i64>() {
+                Ok(Some(n))
+            } else {
+                trimmed.parse::<f64>().map(|n| Some(n as i64)).map_err(|e| {
+                    serde::de::Error::custom(format!("invalid Deriv timestamp `{s}`: {e}"))
+                })
+            }
+        }
+    }
 }
 
 /// The wire envelopes (responses correlate by `req_id`).
@@ -1045,6 +1176,58 @@ mod tests {
             })
             .await
             .expect("the demo round-trip completes");
+    }
+
+    #[test]
+    fn portfolio_contract_keeps_entry_and_identity_fields() {
+        let contract: OpenContract = serde_json::from_value(serde_json::json!({
+            "contract_id": 123456789,
+            "symbol": "R_75",
+            "contract_type": "MULTUP",
+            "buy_price": "10.00",
+            "profit": "-0.42",
+            "entry_spot": 4321.5,
+            "entry_tick": "4321.4",
+            "current_spot": "4330.25",
+            "multiplier": 100,
+            "purchase_time": "1700000000",
+            "date_start": 1700000001,
+            "currency": "USD",
+            "is_sold": 0,
+            "is_valid_to_sell": "1",
+            "longcode": "Multiplier up",
+            "display_name": "Vol 75"
+        }))
+        .expect("portfolio contract parses");
+        assert_eq!(contract.contract_id, 123456789);
+        assert_eq!(contract.symbol.as_deref(), Some("R_75"));
+        assert_eq!(contract.contract_type.as_deref(), Some("MULTUP"));
+        assert_eq!(contract.buy_price, Some(10.0));
+        assert_eq!(contract.profit, Some(-0.42));
+        assert_eq!(contract.entry_spot, Some(4321.5));
+        assert_eq!(contract.entry_tick, Some(4321.4));
+        assert_eq!(contract.current_spot, Some(4330.25));
+        assert_eq!(contract.multiplier, Some(100.0));
+        assert_eq!(contract.purchase_time, Some(1_700_000_000));
+        assert_eq!(contract.date_start, Some(1_700_000_001));
+        assert_eq!(contract.currency.as_deref(), Some("USD"));
+        assert_eq!(contract.is_sold, Some(0.0));
+        assert_eq!(contract.is_valid_to_sell, Some(1.0));
+        assert_eq!(contract.longcode.as_deref(), Some("Multiplier up"));
+        assert_eq!(contract.display_name.as_deref(), Some("Vol 75"));
+    }
+
+    #[test]
+    fn partial_contract_replies_keep_contract_id_and_profit() {
+        let contract: OpenContract = serde_json::from_value(serde_json::json!({
+            "contract_id": 7,
+            "profit": 0.25
+        }))
+        .expect("partial contract parses");
+        assert_eq!(contract.contract_id, 7);
+        assert_eq!(contract.profit, Some(0.25));
+        assert_eq!(contract.symbol, None);
+        assert_eq!(contract.entry_spot, None);
     }
 
     #[test]
