@@ -4491,7 +4491,7 @@ async fn send_deriv_demo_market_order(
         .ok_or_else(|| format!("`{symbol}` is not a Deriv instrument"))?;
     let adapter = trading_engine::deriv::DerivAdapter::new(
         ::market_data::deriv_trade::DerivTradingGateway::from_env(),
-        account_id,
+        account_id.clone(),
         token,
         code,
         currency,
