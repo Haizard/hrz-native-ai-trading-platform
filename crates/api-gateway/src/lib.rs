@@ -473,6 +473,14 @@ pub fn router(state: AppState) -> Router {
             "/platform/algo/deriv/accounts",
             get(platform_algo_routes::get_deriv_accounts),
         )
+        .route(
+            "/platform/algo/deriv/symbols",
+            get(platform_algo_routes::get_deriv_symbols),
+        )
+        .route(
+            "/platform/algo/edge-research",
+            post(platform_algo_routes::edge_research),
+        )
         .route("/platform/algo/runs", get(platform_algo_routes::runs))
         .route(
             "/platform/algo/decisions",

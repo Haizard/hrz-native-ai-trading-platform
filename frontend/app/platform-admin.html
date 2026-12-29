@@ -113,6 +113,17 @@
               <button type="button" class="pa-ghost" id="paDerivAccountSave" disabled>Save account</button>
               <span class="pa-sub" id="paDerivAccountMsg" aria-live="polite"></span>
             </div>
+            <div class="pa-sub" style="margin-top:10px;">
+              <strong>Trading symbols (Deriv bot)</strong>
+              <div class="pa-sub">Select symbols the platform algo bot may trade. Auto edge research can suggest/focus symbols.</div>
+            </div>
+            <div id="paDerivSymbols" class="pa-sub" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;"></div>
+            <div class="pa-btnRow" style="margin-top:8px;">
+              <button type="button" class="pa-ghost" id="paDerivSymbolsSave">Save symbols</button>
+              <button type="button" class="pa-ghost" id="paEdgeResearchBtn">AI edge research</button>
+              <span class="pa-sub" id="paDerivSymbolsMsg" aria-live="polite"></span>
+            </div>
+            <pre id="paEdgeResearchOut" class="pa-sub" style="white-space:pre-wrap;margin-top:8px;max-height:220px;overflow:auto;"></pre>
             <div class="pa-sub" id="paDerivSync" aria-live="polite"></div>
           </section>
 

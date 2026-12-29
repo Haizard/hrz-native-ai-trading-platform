@@ -3178,6 +3178,16 @@ pub async fn set_active_bot(
         venue = %bot.venue,
         "platform algo active watch/auto-trade bot updated"
     );
+    notify_platform_algo_telegram(format!(
+        "Platform algo watch/auto-trade bot\nactive={} ({})\nvenue={} mode={} status={}\nderiv={} {}",
+        bot.name,
+        bot.id,
+        bot.venue,
+        bot.mode,
+        bot.status,
+        bot.deriv_account_id.clone().unwrap_or_else(|| "-".to_string()),
+        bot.deriv_environment.clone().unwrap_or_else(|| "-".to_string()).to_uppercase(),
+    ));
     Ok(Json(serde_json::json!({
         "ok": true,
         "active_bot_id": saved,
@@ -3249,6 +3259,32 @@ pub async fn get_deriv_accounts(
         "accounts": accounts,
         "selected_account_id": bot.deriv_account_id,
         "selected_environment": bot.deriv_environment,
+    })))
+}
+
+/// `GET /platform/algo/deriv/symbols` -- list Deriv symbols the platform can
+/// trade/analyze (namespaced) so the UI can offer selection and auto-pick.
+pub async fn get_deriv_symbols(
+    State(_state): State<AppState>,
+    _admin: PlatformAdmin,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let symbols: Vec<serde_json::Value> = ::market_data::deriv::DERIV_INSTRUMENTS
+        .iter()
+        .map(|i| {
+            let namespaced = ::market_data::deriv::namespaced_symbol_for(i.code)
+                .unwrap_or_else(|| format!("DERIV:{}", i.symbol));
+            serde_json::json!({
+                "symbol": namespaced,
+                "name": i.symbol,
+                "code": i.code,
+                "product": i.product,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "symbols": symbols,
+        "defaults": default_deriv_symbols(),
     })))
 }
 
@@ -3607,6 +3643,19 @@ pub async fn update_config(
             }),
         )
         .await;
+        let symbol_count = symbols_from_json(&updated.symbol_universe).unwrap_or_default().len();
+        notify_platform_algo_telegram(format!(
+            "Platform algo config\nActive Deriv bot bound\nbot={} ({})\naccount={} {}\nsymbols={} · cadence={}s\nmode={} status={} kill_switch={}",
+            updated.name,
+            updated.id,
+            account,
+            environment.to_uppercase(),
+            symbol_count,
+            updated.cadence_sec,
+            updated.mode,
+            updated.status,
+            updated.kill_switch,
+        ));
     }
 
     Ok(Json(serde_json::json!({
@@ -5539,6 +5588,219 @@ fn resolve_backtest_ladder(bot: &db::platform_algo::PlatformAlgoBotRow, req: Opt
     parse_ladder(&ladder_str)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EdgeResearchRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub symbols: Option<Vec<String>>,
+    pub question: Option<String>,
+    pub lookback: Option<usize>,
+    pub auto_apply_symbols: Option<bool>,
+}
+
+fn summarize_series(symbol: &str, series: &[(Timeframe, Vec<Candle>)]) -> serde_json::Value {
+    let mut out = Vec::new();
+    for (tf, candles) in series {
+        if candles.is_empty() { continue; }
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).filter(|v| v.is_finite() && *v > 0.0).collect();
+        if closes.len() < 5 { continue; }
+        let first = *closes.first().unwrap_or(&0.0);
+        let last = *closes.last().unwrap_or(&0.0);
+        let ret_pct = if first > 0.0 { (last - first) / first * 100.0 } else { 0.0 };
+        let mean = closes.iter().sum::<f64>() / closes.len() as f64;
+        let var = closes.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / closes.len() as f64;
+        let vol_pct = if mean > 0.0 { var.sqrt() / mean * 100.0 } else { 0.0 };
+        let mut rises = 0usize;
+        let mut falls = 0usize;
+        for pair in closes.windows(2) {
+            if pair[1] > pair[0] { rises += 1; } else if pair[1] < pair[0] { falls += 1; }
+        }
+        let trend = if ret_pct > 0.5 && rises > falls { "up" } else if ret_pct < -0.5 && falls > rises { "down" } else { "range" };
+        out.push(serde_json::json!({
+            "timeframe": timeframe_label(*tf),
+            "bars": closes.len(),
+            "last_close": last,
+            "return_pct": ret_pct,
+            "volatility_pct": vol_pct,
+            "rise_bars": rises,
+            "fall_bars": falls,
+            "trend": trend,
+        }));
+    }
+    serde_json::json!({"symbol": symbol, "timeframes": out})
+}
+
+fn simple_url_encode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+async fn web_search_snippets(query: &str, limit: usize) -> Vec<String> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build();
+    let Ok(client) = client else { return Vec::new(); };
+    let url = format!("https://duckduckgo.com/html/?q={}", simple_url_encode(query));
+    let resp = client.get(url)
+        .header("User-Agent", "Mozilla/5.0 (compatible; QuanteraBot/1.0)")
+        .send().await;
+    let Ok(resp) = resp else { return Vec::new(); };
+    let Ok(body) = resp.text().await else { return Vec::new(); };
+    // Very small HTML scrape: pull result__a text and result__snippet text.
+    let mut snippets = Vec::new();
+    for chunk in body.split("result__snippet").skip(1).take(limit) {
+        let text = chunk
+            .split('>').nth(1).unwrap_or("")
+            .split('<').next().unwrap_or("")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&nbsp;", " ")
+            .trim()
+            .to_string();
+        if text.len() > 20 {
+            snippets.push(text.chars().take(220).collect());
+        }
+    }
+    if snippets.is_empty() {
+        for chunk in body.split("result__a").skip(1).take(limit) {
+            let text = chunk.split('>').nth(1).unwrap_or("").split('<').next().unwrap_or("").trim().replace("&amp;", "&");
+            if text.len() > 10 { snippets.push(text.chars().take(160).collect()); }
+        }
+    }
+    snippets
+}
+
+/// `POST /platform/algo/edge-research` - LLM-assisted edge/strategy research.
+/// Uses local market stats + best-effort web snippets; does NOT place trades.
+pub async fn edge_research(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<EdgeResearchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let mut symbols = req.symbols.clone()
+        .or_else(|| symbols_from_json(&bot.symbol_universe))
+        .unwrap_or_else(|| if bot.venue.eq_ignore_ascii_case("deriv") { default_deriv_symbols() } else { vec!["BTCUSDT".into(),"ETHUSDT".into(),"SOLUSDT".into()] });
+    symbols = symbols.into_iter().map(|s| { let t=s.trim(); if t.contains(':') { t.to_string() } else { t.to_uppercase() } }).filter(|s| !s.is_empty()).collect();
+    symbols.truncate(8);
+    if symbols.is_empty() { return Err(ApiError::bad_request("INVALID_SYMBOLS", "no symbols to research")); }
+
+    let lookback = req.lookback.unwrap_or(200).clamp(60, 500);
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let ladder = parse_ladder(&ladder_from_json(&bot.ladder).unwrap_or_else(|| "4h,1h,15m,5m".to_string()))?;
+    let mut snapshots = Vec::new();
+    for symbol in &symbols {
+        match load_series(&state, symbol, &ladder, lookback, now_ns).await {
+            Ok(series) => snapshots.push(summarize_series(symbol, &series)),
+            Err(e) => snapshots.push(serde_json::json!({"symbol": symbol, "error": e.message()})),
+        }
+    }
+
+    let mut web_notes = Vec::new();
+    for symbol in symbols.iter().take(3) {
+        let query = format!("{} trading behavior volatility strategy edge", symbol);
+        let snippets = web_search_snippets(&query, 3).await;
+        web_notes.push(serde_json::json!({"symbol": symbol, "query": query, "snippets": snippets}));
+    }
+
+    let question = req.question.clone().unwrap_or_else(|| "Find the best edge strategy for these symbols. Prefer robust, low-overfit rules. Suggest which symbol to focus on and which search settings to run.".to_string());
+    let prompt = format!(
+        "You are the platform algo research assistant. Do NOT place trades. Use the local market stats and web snippets to propose practical edge-finding strategy research.\n\
+Return STRICT JSON with keys: focus_symbol, why, market_behavior, edge_hypotheses (array of {{name, rationale, setup, invalidation, timeframe_bias}}), search_plan {{symbols, ladder, lookback_bars, max_candidates, objective}}, risk_notes (array), telegram_summary (string <= 700 chars).\n\
+Bot venue: {}\nSymbols: {}\nQuestion: {}\nLocal stats JSON:\n{}\nWeb snippets JSON:\n{}\n",
+        bot.venue,
+        symbols.join(","),
+        question,
+        serde_json::to_string(&snapshots).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&web_notes).unwrap_or_else(|_| "[]".into()),
+    );
+
+    let mut llm_json = None;
+    let mut llm_error = None;
+    if let Some(agent) = state.agent.as_ref() {
+        let request = ai_agent::llm_client::LlmRequest {
+            system: Some("You are a careful trading research assistant. Output strict JSON only.".to_string()),
+            messages: vec![ai_agent::llm_client::Message::user(prompt)],
+            tools: vec![],
+            tool_choice: None,
+            max_tokens: 1400,
+            temperature: 0.2,
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(20), agent.llm().complete(request)).await {
+            Ok(Ok(response)) => {
+                let text = response.text();
+                let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                    .or_else(|_| {
+                        let start = text.find('{');
+                        let end = text.rfind('}');
+                        match (start, end) {
+                            (Some(s), Some(e)) if e > s => serde_json::from_str(&text[s..=e]),
+                            _ => Err(serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, "no json")))
+                        }
+                    });
+                match parsed { Ok(v) => llm_json = Some(v), Err(e) => llm_error = Some(format!("LLM returned non-JSON: {e}")) }
+            }
+            Ok(Err(e)) => llm_error = Some(format!("LLM error: {e}")),
+            Err(_) => llm_error = Some("LLM timeout".to_string()),
+        }
+    } else {
+        llm_error = Some("AI agent/LLM not configured".to_string());
+    }
+
+    let selected_symbols = llm_json.as_ref()
+        .and_then(|v| v.get("search_plan").and_then(|p| p.get("symbols")).and_then(|s| s.as_array()))
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| symbols.iter().any(|x| x.eq_ignore_ascii_case(s))).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+    let mut applied_symbols = None;
+    if req.auto_apply_symbols.unwrap_or(false) {
+        if let Some(new_symbols) = selected_symbols.clone() {
+            let update = db::platform_algo::PlatformBotConfigUpdate {
+                slaves: None,
+                symbol_universe: Some(serde_json::json!(new_symbols)),
+                ladder: None,
+                cadence_sec: None,
+                capital: None,
+                max_daily_loss_pct: None,
+                max_position_pct: None,
+                max_open_positions: None,
+                symbol_cooldown_sec: None,
+                broker_account_ref: None,
+                deriv_account_id: None,
+                deriv_environment: None,
+            };
+            if let Ok(Some(updated)) = db::platform_algo::update_bot_config(database.pool(), bot.id, &update).await {
+                applied_symbols = symbols_from_json(&updated.symbol_universe);
+            }
+        }
+    }
+
+    let tg = llm_json.as_ref().and_then(|v| v.get("telegram_summary").and_then(|s| s.as_str()))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("Edge research completed for {}. Focus: {}", symbols.join(","), llm_json.as_ref().and_then(|v| v.get("focus_symbol")).and_then(|s| s.as_str()).unwrap_or("n/a")));
+    notify_platform_algo_telegram(format!("Platform algo edge research\nbot={} {}\n{}", bot.name, bot.venue, tg));
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "venue": bot.venue,
+        "symbols": symbols,
+        "local_stats": snapshots,
+        "web_notes": web_notes,
+        "llm_error": llm_error,
+        "research": llm_json,
+        "selected_symbols": selected_symbols,
+        "applied_symbols": applied_symbols,
+        "note": "Research only. No live orders were placed. Use backtest/search before enabling execution.",
+    })))
+}
+
 /// `POST /platform/algo/backtest` - deterministic paper-only backtest for one candidate.
 pub async fn backtest(
     State(state): State<AppState>,
@@ -5800,6 +6062,27 @@ pub async fn backtest_search(
                     "fusion": r.candidate.fusion,
                     "execution": r.candidate.execution,
                 }));
+                let tg_best = report.ranked.first().map(|r| {
+                    format!(
+                        "best={} ret={:+.2}% dd={:.2}% wr={:.1}% trades={} slaves={}",
+                        r.candidate.name,
+                        r.combined.net_return_pct,
+                        r.combined.max_drawdown_pct,
+                        r.combined.win_rate_pct,
+                        r.combined.closed_trades,
+                        r.candidate.slave_ids.join(",")
+                    )
+                }).unwrap_or_else(|| "best=none".to_string());
+                notify_platform_algo_telegram(format!(
+                    "Platform algo edge search done\nvenue={} bot={}\nevaluated={} lookback={}\n{}\ncontroller={} promotion={}",
+                    venue,
+                    bot_id,
+                    report.evaluated,
+                    lookback_bars,
+                    tg_best,
+                    lab_controller,
+                    promotion.as_ref().and_then(|p| p.get("status")).and_then(|v| v.as_str()).unwrap_or("none")
+                ));
                 let mut guard = lock_search_job(&task_job);
                 guard.finished_at_ns = Some(search_job_now_ns());
                 guard.status = "ok";

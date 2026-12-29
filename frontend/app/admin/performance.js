@@ -20,6 +20,8 @@
       configured: false,
       accounts: [],
       message: "",
+      symbols: [],
+      symbolsLoaded: false,
     },
   };
 
@@ -432,6 +434,8 @@
 
     renderMeta(data);
     renderDerivAccountSelector(bot);
+    loadDerivSymbols().then(() => renderDerivSymbols(bot)).catch(() => {});
+    renderDerivSymbols(bot);
     renderAccountSync(data);
     renderKpis(data.kpis || {});
     renderEquity(
@@ -720,10 +724,101 @@
     loadDerivAccounts(bot, true);
   }
 
+  async function loadDerivSymbols() {
+    if (state.deriv.symbolsLoaded) return;
+    try {
+      const res = await call("/platform/algo/deriv/symbols");
+      state.deriv.symbols = Array.isArray(res.symbols) ? res.symbols : [];
+      state.deriv.symbolsLoaded = true;
+    } catch (_) {
+      state.deriv.symbols = [];
+      state.deriv.symbolsLoaded = true;
+    }
+  }
+
+  function renderDerivSymbols(bot) {
+    const box = $("paDerivSymbols");
+    if (!box) return;
+    box.replaceChildren();
+    const selected = new Set(Array.isArray(bot && bot.symbol_universe) ? bot.symbol_universe : []);
+    const symbols = state.deriv.symbols.length ? state.deriv.symbols : [];
+    if (!symbols.length) {
+      box.append(make("span", "pa-sub", "No Deriv symbol list loaded."));
+      return;
+    }
+    for (const s of symbols) {
+      const label = make("label", "pa-sub");
+      label.style.display = "inline-flex";
+      label.style.alignItems = "center";
+      label.style.gap = "6px";
+      label.style.padding = "4px 8px";
+      label.style.border = "1px solid #2a2f3a";
+      label.style.borderRadius = "6px";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = s.symbol;
+      cb.checked = selected.has(s.symbol);
+      cb.dataset.derivSymbol = "1";
+      label.append(cb, document.createTextNode(String(s.symbol)));
+      box.append(label);
+    }
+  }
+
+  function selectedDerivSymbols() {
+    return Array.from(document.querySelectorAll('input[data-deriv-symbol="1"]:checked')).map((el) => el.value);
+  }
+
+  async function saveDerivSymbols() {
+    const bot = currentBot();
+    const msg = $("paDerivSymbolsMsg");
+    if (!bot || !bot.id) return;
+    const symbols = selectedDerivSymbols();
+    if (!symbols.length) {
+      if (msg) msg.textContent = "Select at least one symbol.";
+      return;
+    }
+    if (msg) msg.textContent = "Saving symbols...";
+    try {
+      const res = await call("/platform/algo/config", {
+        method: "PUT",
+        body: JSON.stringify({ bot_id: bot.id, venue: bot.venue, symbols }),
+      });
+      if (msg) msg.textContent = `Saved ${symbols.length} symbol(s).`;
+      await refreshStatusAndSelect((res && res.bot && res.bot.id) || bot.id);
+    } catch (err) {
+      if (msg) msg.textContent = err.message || "Could not save symbols";
+    }
+  }
+
+  async function runEdgeResearch() {
+    const bot = currentBot();
+    const out = $("paEdgeResearchOut");
+    const msg = $("paDerivSymbolsMsg");
+    if (!bot || !bot.id) return;
+    const symbols = selectedDerivSymbols();
+    if (out) out.textContent = "Running AI edge research (local stats + web snippets + LLM)...";
+    if (msg) msg.textContent = "Research running...";
+    try {
+      const res = await call("/platform/algo/edge-research", {
+        method: "POST",
+        body: JSON.stringify({ bot_id: bot.id, venue: bot.venue, symbols: symbols.length ? symbols : undefined, auto_apply_symbols: false, question: "Find edge strategy and best symbols for this Deriv bot. Suggest search/backtest plan." }),
+      });
+      if (out) out.textContent = JSON.stringify(res, null, 2);
+      if (msg) msg.textContent = res.llm_error ? `Research finished (LLM warning: ${res.llm_error})` : "Research finished.";
+    } catch (err) {
+      if (out) out.textContent = "";
+      if (msg) msg.textContent = err.message || "Edge research failed";
+    }
+  }
+
   function initDerivAccountEvents() {
     const select = $("paDerivAccountSelect");
     const save = $("paDerivAccountSave");
     const msg = $("paDerivAccountMsg");
+    const saveSymbols = $("paDerivSymbolsSave");
+    const researchBtn = $("paEdgeResearchBtn");
+    if (saveSymbols) saveSymbols.addEventListener("click", () => { void saveDerivSymbols(); });
+    if (researchBtn) researchBtn.addEventListener("click", () => { void runEdgeResearch(); });
     if (!select || !save) return;
     select.addEventListener("change", () => {
       updateDerivConfirmVisibility();
