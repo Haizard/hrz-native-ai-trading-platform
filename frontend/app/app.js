@@ -6493,6 +6493,9 @@ function createChartPane(root, hooks = {}) {
     // last trade. Written before the repaint so the price line and the newest
     // bar move in the same frame rather than one after the other.
     lastPrice = incoming.close;
+    if (typeof incoming.close === "number" && Number.isFinite(incoming.close)) {
+      markLiveDerivPrice(el("symbol").value, incoming.close);
+    }
     // Stamped on arrival rather than on the bar's own time: a replayed bar
     // arrives now, and "is the feed alive" is a question about arrivals.
     live.at = Date.now();
@@ -13147,6 +13150,29 @@ function livePositionsForSymbol(symbol) {
 /// Open contracts on the charted instrument as chart-engine overlays: the
 /// entry-spot line plus a shaded band to the current spot when reported.
 /// Prices stay venue-reported; the engine maps them to pixels.
+function markLiveDerivPrice(symbol, price) {
+  const px = Number(price);
+  const sym = String(symbol || "").toUpperCase();
+  if (!Number.isFinite(px) || px <= 0 || !sym) return;
+  let changed = false;
+  for (const row of livePortfolio.rows) {
+    if (String(row.symbol || "").toUpperCase() !== sym) continue;
+    if (Number(row.current_spot) === px) continue;
+    row.current_spot = px;
+    // Keep a live indicative PnL moving with price even if venue portfolio
+    // profit is stale between polls.
+    const est = derivIndicativePnl(row);
+    if (est !== null && Number.isFinite(est)) row.profit = est;
+    changed = true;
+  }
+  if (!changed) return;
+  paintDockOrders();
+  redrawLivePositionPanes(new Set([sym]));
+  if (liveTicketPositionsRenderer) {
+    try { liveTicketPositionsRenderer(); } catch { /* transient */ }
+  }
+}
+
 function livePositionOverlaysFor(symbol) {
   const overlays = [];
   for (const pos of livePositionsForSymbol(symbol)) {

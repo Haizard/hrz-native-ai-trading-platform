@@ -404,12 +404,55 @@
     const ladder = Array.isArray(bot.ladder) ? bot.ladder : [];
     add("Ladder", ladder.length ? ladder.join(" / ") : "-");
     add("Capital", plainMoney(bot.capital));
+    add("Broker account", bot.broker_account_ref || "not set", bot.broker_account_ref ? "good" : "");
     const latest = data.latest_run;
     add(
       "Latest run",
       latest ? `${latest.status} · ${fmtTime(latest.started_at)}` : "never",
       latest && latest.status === "error" ? "bad" : ""
     );
+
+    const brokerRow = make("div", "pa-chip");
+    brokerRow.style.gridColumn = "1 / -1";
+    brokerRow.style.display = "flex";
+    brokerRow.style.gap = "8px";
+    brokerRow.style.alignItems = "center";
+    brokerRow.style.flexWrap = "wrap";
+    const brokerLabel = make("span", "", "Deriv broker account UUID");
+    const brokerInput = document.createElement("input");
+    brokerInput.type = "text";
+    brokerInput.placeholder = "broker_account_id (empty clears)";
+    brokerInput.value = bot.broker_account_ref || "";
+    brokerInput.style.minWidth = "280px";
+    const brokerSave = document.createElement("button");
+    brokerSave.type = "button";
+    brokerSave.className = "pa-ghost";
+    brokerSave.textContent = "Save broker";
+    const brokerMsg = make("span", "pa-muted", "");
+    brokerSave.addEventListener("click", async () => {
+      brokerSave.disabled = true;
+      brokerMsg.textContent = "Saving...";
+      try {
+        const payload = {
+          bot_id: bot.id,
+          venue: bot.venue,
+          broker_account_ref: brokerInput.value.trim(),
+        };
+        const r = await api("/platform/algo/config", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        brokerMsg.textContent = r && r.ok ? "Saved. Platform bot will use this Deriv connection (demo selected account enforced for demo automation)." : "Saved.";
+        await refresh();
+      } catch (e) {
+        brokerMsg.textContent = e.message || "Save failed";
+      } finally {
+        brokerSave.disabled = false;
+      }
+    });
+    brokerRow.append(brokerLabel, brokerInput, brokerSave, brokerMsg);
+    wrap.append(brokerRow);
   }
 
   function renderKpis(k) {

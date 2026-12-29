@@ -677,6 +677,8 @@ pub struct PlatformBotConfigUpdate {
     pub max_open_positions: Option<i32>,
     /// Symbol cooldown seconds.
     pub symbol_cooldown_sec: Option<i32>,
+    /// Connected broker account reference (UUID string) for venue execution.
+    pub broker_account_ref: Option<Option<String>>,
 }
 
 /// Apply a partial config update to a platform bot. Returns the updated row, or
@@ -686,6 +688,8 @@ pub async fn update_bot_config(
     id: Uuid,
     update: &PlatformBotConfigUpdate,
 ) -> Result<Option<PlatformAlgoBotRow>, DbError> {
+    let broker_account_ref = update.broker_account_ref.clone().unwrap_or(None);
+    let set_broker_account_ref = update.broker_account_ref.is_some();
     let row = sqlx::query(
         "UPDATE platform_algo_bots SET \
              symbol_universe = COALESCE($2, symbol_universe), \
@@ -697,6 +701,7 @@ pub async fn update_bot_config(
              max_open_positions = COALESCE($8, max_open_positions), \
              symbol_cooldown_sec = COALESCE($9, symbol_cooldown_sec), \
              slaves = COALESCE($10, slaves), \
+             broker_account_ref = CASE WHEN $11 THEN $12 ELSE broker_account_ref END, \
              updated_at = now() \
          WHERE id = $1 \
          RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
@@ -713,6 +718,8 @@ pub async fn update_bot_config(
     .bind(update.max_open_positions)
     .bind(update.symbol_cooldown_sec)
     .bind(&update.slaves)
+    .bind(set_broker_account_ref)
+    .bind(&broker_account_ref)
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(bot_from_row).transpose()

@@ -500,6 +500,7 @@ fn config_from_row(
         _ => BotStatus::Killed,
     };
     cfg.kill_switch = row.kill_switch;
+    cfg.broker_account_ref = row.broker_account_ref.clone();
     cfg.capital = if row.capital > 0.0 {
         row.capital
     } else {
@@ -2004,6 +2005,9 @@ pub struct UpdateConfigRequest {
     pub max_open_positions: Option<i64>,
     /// Symbol cooldown seconds (>= 0).
     pub symbol_cooldown_sec: Option<i64>,
+    /// Connected broker account UUID (Deriv connection row) for platform automation.
+    /// Empty string clears it.
+    pub broker_account_ref: Option<String>,
 }
 
 /// `PUT /platform/algo/config` -- update the watchlist, ladder, cadence, capital
@@ -2131,6 +2135,15 @@ pub async fn update_config(
         }
         Some(serde_json::to_value(specs).map_err(|e| ApiError::internal(format!("serialize slaves: {e}")))?)
     } else { None };
+    let broker_account_ref = req.broker_account_ref.as_ref().map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    });
+    if let Some(Some(ref id)) = broker_account_ref {
+        uuid::Uuid::parse_str(id).map_err(|_| {
+            ApiError::bad_request("INVALID_BROKER_ACCOUNT_REF", "broker_account_ref must be a UUID")
+        })?;
+    }
     let update = db::platform_algo::PlatformBotConfigUpdate {
         slaves,
         symbol_universe,
@@ -2141,6 +2154,7 @@ pub async fn update_config(
         max_position_pct,
         max_open_positions,
         symbol_cooldown_sec,
+        broker_account_ref,
     };
     let updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
         .await
@@ -3307,6 +3321,8 @@ pub struct UpdateBotRequest {
     pub symbol_universe: Option<Vec<String>>,
     pub ladder: Option<Vec<String>>,
     pub cadence_sec: Option<i32>,
+    /// Connected broker account UUID (Deriv connection row). Empty string clears it.
+    pub broker_account_ref: Option<String>,
 }
 
 /// `POST /platform/algo/bot/update` - controlled bot config/mode update.
@@ -3348,7 +3364,16 @@ pub async fn update_bot(
         .ok_or_else(|| ApiError::not_found("bot not found"))?;
     }
 
-    if req.symbol_universe.is_some() || req.ladder.is_some() || req.cadence_sec.is_some() {
+    if req.symbol_universe.is_some() || req.ladder.is_some() || req.cadence_sec.is_some() || req.broker_account_ref.is_some() {
+        let broker_account_ref = req.broker_account_ref.as_ref().map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        });
+        if let Some(Some(ref id)) = broker_account_ref {
+            uuid::Uuid::parse_str(id).map_err(|_| {
+                ApiError::bad_request("INVALID_BROKER_ACCOUNT_REF", "broker_account_ref must be a UUID")
+            })?;
+        }
         let update = db::platform_algo::PlatformBotConfigUpdate {
             slaves: None,
             symbol_universe: req.symbol_universe.clone().map(|v| serde_json::json!(v)),
@@ -3359,6 +3384,7 @@ pub async fn update_bot(
             max_position_pct: None,
             max_open_positions: None,
             symbol_cooldown_sec: None,
+            broker_account_ref,
         };
         updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
             .await
