@@ -144,6 +144,12 @@ pub struct PlatformBotConfig {
     pub kill_switch: bool,
     /// Platform broker account reference (phase 4/6).
     pub broker_account_ref: Option<String>,
+    /// Selected Deriv options account id chosen by the operator.
+    #[serde(default)]
+    pub deriv_account_id: Option<String>,
+    /// Selected Deriv environment (`demo` or `real`).
+    #[serde(default)]
+    pub deriv_environment: Option<String>,
     /// Slaves to run.
     pub slaves: Vec<SlaveSpec>,
     /// Fusion/risk policy (threshold, quorum, category weights, LTF trigger).
@@ -166,6 +172,8 @@ impl PlatformBotConfig {
             risk: RiskLimits::default(),
             kill_switch: false,
             broker_account_ref: None,
+            deriv_account_id: None,
+            deriv_environment: None,
             slaves: default_v1_slaves(),
             fusion: FusionPolicy::default(),
         }

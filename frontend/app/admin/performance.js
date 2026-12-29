@@ -8,7 +8,19 @@
   const TOKEN_KEY = "atp.token";
   const BOT_KEY = "pa.botId";
   const token = () => localStorage.getItem(TOKEN_KEY) || "";
-  const state = { bots: [], data: null, loading: false };
+  const state = {
+    bots: [],
+    data: null,
+    loading: false,
+    deriv: {
+      botId: null,
+      loading: false,
+      loaded: false,
+      configured: false,
+      accounts: [],
+      message: "",
+    },
+  };
 
   const DEFAULT_GATE_NOTE =
     "This dashboard is restricted to platform operators. Sign in with an operator account to view the platform bot's performance.";
@@ -346,6 +358,7 @@
     setBadge(label, killed ? "off" : active ? "on" : "");
 
     renderMeta(data);
+    renderDerivAccountSelector(bot);
     renderKpis(data.kpis || {});
     renderEquity(data.equity_curve || [], num(data.kpis && data.kpis.capital, 0));
     renderDaily(data.daily_pnl || []);
@@ -404,55 +417,232 @@
     const ladder = Array.isArray(bot.ladder) ? bot.ladder : [];
     add("Ladder", ladder.length ? ladder.join(" / ") : "-");
     add("Capital", plainMoney(bot.capital));
-    add("Broker account", bot.broker_account_ref || "not set", bot.broker_account_ref ? "good" : "");
+    const derivLabel = bot.deriv_account_id
+      ? `${bot.deriv_account_id} · ${String(bot.deriv_environment || "demo").toUpperCase()}`
+      : "auto (demo)";
+    add("Deriv account", derivLabel, bot.deriv_account_id ? "good" : "");
     const latest = data.latest_run;
     add(
       "Latest run",
       latest ? `${latest.status} · ${fmtTime(latest.started_at)}` : "never",
       latest && latest.status === "error" ? "bad" : ""
     );
+  }
 
-    const brokerRow = make("div", "pa-chip");
-    brokerRow.style.gridColumn = "1 / -1";
-    brokerRow.style.display = "flex";
-    brokerRow.style.gap = "8px";
-    brokerRow.style.alignItems = "center";
-    brokerRow.style.flexWrap = "wrap";
-    const brokerLabel = make("span", "", "Deriv broker account UUID");
-    const brokerInput = document.createElement("input");
-    brokerInput.type = "text";
-    brokerInput.placeholder = "broker_account_id (empty clears)";
-    brokerInput.value = bot.broker_account_ref || "";
-    brokerInput.style.minWidth = "280px";
-    const brokerSave = document.createElement("button");
-    brokerSave.type = "button";
-    brokerSave.className = "pa-ghost";
-    brokerSave.textContent = "Save broker";
-    const brokerMsg = make("span", "pa-muted", "");
-    brokerSave.addEventListener("click", async () => {
-      brokerSave.disabled = true;
-      brokerMsg.textContent = "Saving...";
+  // --- Deriv execution account selector ------------------------------------
+
+  function currentBot() {
+    return (state.data && state.data.bot) || null;
+  }
+
+  function derivSelectedAccount() {
+    const sel = $("paDerivAccountSelect");
+    const id = sel ? sel.value : "";
+    if (!id) return null;
+    return state.deriv.accounts.find((a) => a.account_id === id) || null;
+  }
+
+  function updateDerivConfirmVisibility() {
+    const acct = derivSelectedAccount();
+    const wrap = $("paDerivConfirmWrap");
+    const checkbox = $("paDerivConfirmReal");
+    const isReal = Boolean(acct && acct.environment === "real");
+    wrap.hidden = !isReal;
+    if (!isReal && checkbox) checkbox.checked = false;
+    const save = $("paDerivAccountSave");
+    if (save) save.disabled = !state.deriv.loaded || !state.deriv.configured;
+  }
+
+  function populateDerivSelect(bot) {
+    const select = $("paDerivAccountSelect");
+    const msg = $("paDerivAccountMsg");
+    const save = $("paDerivAccountSave");
+    select.replaceChildren();
+    if (!state.deriv.configured) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Server PAT not configured";
+      select.append(opt);
+      select.disabled = true;
+      if (save) save.disabled = true;
+      msg.textContent = state.deriv.message || "Set PLATFORM_ALGO_DERIV_PAT on the server to list Deriv accounts.";
+      select.dataset.initialised = "1";
+      updateDerivCurrent(bot);
+      return;
+    }
+    if (!state.deriv.accounts.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No Deriv accounts visible to PAT";
+      select.append(opt);
+      select.disabled = true;
+      if (save) save.disabled = true;
+      msg.textContent = "The configured PAT returned no options trading accounts.";
+      select.dataset.initialised = "1";
+      updateDerivCurrent(bot);
+      return;
+    }
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "Auto — default DEMO account";
+    select.append(autoOpt);
+    for (const a of state.deriv.accounts) {
+      const opt = document.createElement("option");
+      const envLabel = String(a.environment || "").toUpperCase();
+      const bal = a.balance === null || a.balance === undefined ? "" : ` · bal ${num(a.balance, 0)}`;
+      const cur = a.currency ? ` ${a.currency}` : "";
+      opt.value = a.account_id;
+      opt.textContent = `${a.account_id} · ${envLabel}${cur}${bal}`;
+      select.append(opt);
+    }
+    select.disabled = false;
+    select.value = bot && bot.deriv_account_id ? bot.deriv_account_id : "";
+    if (select.value !== (bot && bot.deriv_account_id ? bot.deriv_account_id : "")) {
+      // Selected account disappeared from the PAT list; fall back to auto.
+      select.value = "";
+    }
+    if (save) save.disabled = false;
+    msg.textContent = "";
+    select.dataset.initialised = "1";
+    updateDerivConfirmVisibility();
+    updateDerivCurrent(bot);
+  }
+
+  function updateDerivCurrent(bot) {
+    const el = $("paDerivCurrent");
+    if (!el) return;
+    if (!bot) {
+      el.textContent = "";
+      return;
+    }
+    if (bot.deriv_account_id) {
+      el.textContent = `Current: ${bot.deriv_account_id} · ${String(
+        bot.deriv_environment || "demo"
+      ).toUpperCase()}`;
+    } else {
+      el.textContent = "Current: auto (demo)";
+    }
+  }
+
+  async function loadDerivAccounts(bot, force) {
+    if (!bot || !bot.id) return;
+    if (!force && state.deriv.loaded && state.deriv.botId === bot.id) return;
+    if (state.deriv.loading && state.deriv.botId === bot.id) return;
+    state.deriv.botId = bot.id;
+    state.deriv.loading = true;
+    state.deriv.loaded = false;
+    const select = $("paDerivAccountSelect");
+    const msg = $("paDerivAccountMsg");
+    const save = $("paDerivAccountSave");
+    if (select) {
+      select.disabled = true;
+      select.replaceChildren();
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Loading Deriv accounts…";
+      select.append(opt);
+    }
+    if (save) save.disabled = true;
+    if (msg) msg.textContent = "";
+    try {
+      const res = await call(
+        `/platform/algo/deriv/accounts?bot_id=${encodeURIComponent(bot.id)}`
+      );
+      if (state.deriv.botId !== bot.id) return;
+      state.deriv.configured = res.configured !== false;
+      state.deriv.message = res.message || "";
+      state.deriv.accounts = Array.isArray(res.accounts) ? res.accounts : [];
+      state.deriv.loaded = true;
+      populateDerivSelect((state.data && state.data.bot) || bot);
+    } catch (err) {
+      if (state.deriv.botId !== bot.id) return;
+      state.deriv.configured = false;
+      state.deriv.accounts = [];
+      state.deriv.message = err.message || "Could not load Deriv accounts";
+      state.deriv.loaded = true;
+      populateDerivSelect((state.data && state.data.bot) || bot);
+    } finally {
+      if (state.deriv.botId === bot.id) state.deriv.loading = false;
+    }
+  }
+
+  function renderDerivAccountSelector(bot) {
+    updateDerivCurrent(bot);
+    if (!bot || !bot.id) return;
+    const force = state.deriv.botId !== bot.id;
+    if (force) {
+      state.deriv.loaded = false;
+      state.deriv.accounts = [];
+      state.deriv.configured = false;
+    }
+    if (!force && state.deriv.loaded) {
+      // Keep the operator's current dropdown choice; only set it on first load.
+      if (!$("paDerivAccountSelect").dataset.initialised) {
+        $("paDerivAccountSelect").dataset.initialised = "1";
+        populateDerivSelect(bot);
+      }
+      return;
+    }
+    const select = $("paDerivAccountSelect");
+    if (select) delete select.dataset.initialised;
+    loadDerivAccounts(bot, true);
+  }
+
+  function initDerivAccountEvents() {
+    const select = $("paDerivAccountSelect");
+    const save = $("paDerivAccountSave");
+    const msg = $("paDerivAccountMsg");
+    if (!select || !save) return;
+    select.addEventListener("change", () => {
+      updateDerivConfirmVisibility();
+      if (msg) msg.textContent = "";
+    });
+    save.addEventListener("click", async () => {
+      const bot = currentBot();
+      if (!bot) return;
+      const acct = derivSelectedAccount();
+      const accountId = select.value || "";
+      const env = acct ? acct.environment : "";
+      const checkbox = $("paDerivConfirmReal");
+      if (env === "real" && !(checkbox && checkbox.checked)) {
+        if (msg) msg.textContent = "Tick the REAL confirmation box to save a real account.";
+        return;
+      }
+      save.disabled = true;
+      if (msg) msg.textContent = "Saving…";
       try {
         const payload = {
           bot_id: bot.id,
           venue: bot.venue,
-          broker_account_ref: brokerInput.value.trim(),
+          deriv_account_id: accountId,
+          deriv_environment: accountId ? env : "",
         };
-        const r = await api("/platform/algo/config", {
+        if (env === "real") payload.confirm_real = true;
+        const res = await call("/platform/algo/config", {
           method: "PUT",
-          headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         });
-        brokerMsg.textContent = r && r.ok ? "Saved. Platform bot will use this Deriv connection (demo selected account enforced for demo automation)." : "Saved.";
-        await refresh();
-      } catch (e) {
-        brokerMsg.textContent = e.message || "Save failed";
+        if (msg) {
+          msg.textContent = accountId
+            ? `Saved. Platform bot will trade with ${accountId} (${String(env).toUpperCase()}).`
+            : "Saved. Platform bot will auto-select the default demo account.";
+        }
+        if (checkbox) checkbox.checked = false;
+        const updated = (res && res.bot) || null;
+        if (updated && state.data) {
+          state.data.bot = updated;
+          updateDerivCurrent(updated);
+        }
+        state.deriv.loaded = true;
+        select.dataset.initialised = "1";
+        await loadPerformance(bot.id);
+      } catch (err) {
+        if (msg) msg.textContent = err.message || "Save failed";
       } finally {
-        brokerSave.disabled = false;
+        save.disabled = false;
+        updateDerivConfirmVisibility();
       }
     });
-    brokerRow.append(brokerLabel, brokerInput, brokerSave, brokerMsg);
-    wrap.append(brokerRow);
   }
 
   function renderKpis(k) {
@@ -1087,16 +1277,22 @@
     const id = $("paBot").value;
     if (!id) return;
     localStorage.setItem(BOT_KEY, id);
+    state.deriv.botId = null;
+    state.deriv.loaded = false;
     loadPerformance(id);
   });
 
   $("paRefresh").addEventListener("click", () => {
+    state.deriv.botId = null;
+    state.deriv.loaded = false;
     if (state.data && state.data.bot && state.data.bot.id) {
       loadPerformance(state.data.bot.id);
     } else {
       boot();
     }
   });
+
+  initDerivAccountEvents();
 
   setInterval(() => {
     if (document.hidden || !token() || !state.data || state.loading) return;

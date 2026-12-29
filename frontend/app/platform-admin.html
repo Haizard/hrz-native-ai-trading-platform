@@ -85,6 +85,32 @@
 
         <!-- Overview -->
         <div class="pa-tabPanel" data-tab-panel="overview" role="tabpanel">
+          <section class="pa-card" id="paDerivAccountCard">
+            <div class="pa-cardHead">
+              <div>
+                <h2>Deriv execution account</h2>
+                <div class="pa-sub">
+                  Account the platform bot trades with through the server PAT. Demo is the
+                  default; selecting a real account requires explicit confirmation.
+                </div>
+              </div>
+              <span class="pa-sub" id="paDerivCurrent"></span>
+            </div>
+            <div class="pa-research-controls">
+              <label>Account
+                <select id="paDerivAccountSelect" disabled>
+                  <option value="">Loading Deriv accounts…</option>
+                </select>
+              </label>
+              <label id="paDerivConfirmWrap" hidden>
+                <input type="checkbox" id="paDerivConfirmReal">
+                I understand this is a REAL account and real funds will trade
+              </label>
+              <button type="button" class="pa-ghost" id="paDerivAccountSave" disabled>Save account</button>
+              <span class="pa-sub" id="paDerivAccountMsg" aria-live="polite"></span>
+            </div>
+          </section>
+
           <section class="pa-kpis" id="paKpis"></section>
 
           <div class="pa-two">

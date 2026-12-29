@@ -39,6 +39,10 @@ pub struct PlatformAlgoBotRow {
     pub kill_switch: bool,
     /// Broker account ref.
     pub broker_account_ref: Option<String>,
+    /// Selected Deriv options account id for platform automation.
+    pub deriv_account_id: Option<String>,
+    /// Selected Deriv environment: demo | real.
+    pub deriv_environment: Option<String>,
     /// Slave config JSON.
     pub slaves: serde_json::Value,
     /// Created at ns.
@@ -78,6 +82,10 @@ pub struct NewPlatformAlgoBot {
     pub kill_switch: bool,
     /// Broker account ref.
     pub broker_account_ref: Option<String>,
+    /// Selected Deriv options account id for platform automation.
+    pub deriv_account_id: Option<String>,
+    /// Selected Deriv environment: demo | real.
+    pub deriv_environment: Option<String>,
     /// Slave config JSON.
     pub slaves: serde_json::Value,
 }
@@ -99,6 +107,8 @@ fn bot_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformAlgoBotRow, DbErr
         symbol_cooldown_sec: row.try_get("symbol_cooldown_sec")?,
         kill_switch: row.try_get("kill_switch")?,
         broker_account_ref: row.try_get("broker_account_ref")?,
+        deriv_account_id: row.try_get("deriv_account_id")?,
+        deriv_environment: row.try_get("deriv_environment")?,
         slaves: row.try_get("slaves")?,
         created_at: dt_to_ns(row.try_get("created_at")?),
         updated_at: dt_to_ns(row.try_get("updated_at")?),
@@ -111,11 +121,11 @@ pub async fn create_bot(pool: &PgPool, new: &NewPlatformAlgoBot) -> Result<Platf
         "INSERT INTO platform_algo_bots \
          (name, mode, venue, status, symbol_universe, ladder, cadence_sec, capital, \
           max_daily_loss_pct, max_position_pct, max_open_positions, symbol_cooldown_sec, \
-          kill_switch, broker_account_ref, slaves) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+          kill_switch, broker_account_ref, deriv_account_id, deriv_environment, slaves) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) \
          RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                    max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+                   kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at",
     )
     .bind(&new.name)
     .bind(&new.mode)
@@ -131,6 +141,8 @@ pub async fn create_bot(pool: &PgPool, new: &NewPlatformAlgoBot) -> Result<Platf
     .bind(new.symbol_cooldown_sec)
     .bind(new.kill_switch)
     .bind(&new.broker_account_ref)
+    .bind(&new.deriv_account_id)
+    .bind(&new.deriv_environment)
     .bind(&new.slaves)
     .fetch_one(pool)
     .await?;
@@ -142,7 +154,7 @@ pub async fn get_bot(pool: &PgPool, id: Uuid) -> Result<Option<PlatformAlgoBotRo
     let row = sqlx::query(
         "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                 max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+                kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at \
          FROM platform_algo_bots WHERE id = $1",
     )
     .bind(id)
@@ -156,7 +168,7 @@ pub async fn list_bots(pool: &PgPool, limit: i64) -> Result<Vec<PlatformAlgoBotR
     let rows = sqlx::query(
         "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                 max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+                kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at \
          FROM platform_algo_bots ORDER BY created_at DESC LIMIT $1",
     )
     .bind(limit)
@@ -608,7 +620,7 @@ pub async fn find_bot_by_name(
     let row = sqlx::query(
         "SELECT id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                 max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                kill_switch,broker_account_ref,slaves,created_at,updated_at \
+                kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at \
          FROM platform_algo_bots WHERE name = $1 AND venue = $2 \
          ORDER BY created_at ASC LIMIT 1",
     )
@@ -679,6 +691,10 @@ pub struct PlatformBotConfigUpdate {
     pub symbol_cooldown_sec: Option<i32>,
     /// Connected broker account reference (UUID string) for venue execution.
     pub broker_account_ref: Option<Option<String>>,
+    /// Selected Deriv options account id (outer None = unchanged, inner None = clear).
+    pub deriv_account_id: Option<Option<String>>,
+    /// Selected Deriv environment: demo | real (outer None = unchanged).
+    pub deriv_environment: Option<Option<String>>,
 }
 
 /// Apply a partial config update to a platform bot. Returns the updated row, or
@@ -690,6 +706,10 @@ pub async fn update_bot_config(
 ) -> Result<Option<PlatformAlgoBotRow>, DbError> {
     let broker_account_ref = update.broker_account_ref.clone().unwrap_or(None);
     let set_broker_account_ref = update.broker_account_ref.is_some();
+    let deriv_account_id = update.deriv_account_id.clone().unwrap_or(None);
+    let set_deriv_account_id = update.deriv_account_id.is_some();
+    let deriv_environment = update.deriv_environment.clone().unwrap_or(None);
+    let set_deriv_environment = update.deriv_environment.is_some();
     let row = sqlx::query(
         "UPDATE platform_algo_bots SET \
              symbol_universe = COALESCE($2, symbol_universe), \
@@ -702,11 +722,13 @@ pub async fn update_bot_config(
              symbol_cooldown_sec = COALESCE($9, symbol_cooldown_sec), \
              slaves = COALESCE($10, slaves), \
              broker_account_ref = CASE WHEN $11 THEN $12 ELSE broker_account_ref END, \
+             deriv_account_id = CASE WHEN $13 THEN $14 ELSE deriv_account_id END, \
+             deriv_environment = CASE WHEN $15 THEN $16 ELSE deriv_environment END, \
              updated_at = now() \
          WHERE id = $1 \
          RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                    max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+                   kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at",
     )
     .bind(id)
     .bind(&update.symbol_universe)
@@ -720,6 +742,10 @@ pub async fn update_bot_config(
     .bind(&update.slaves)
     .bind(set_broker_account_ref)
     .bind(&broker_account_ref)
+    .bind(set_deriv_account_id)
+    .bind(&deriv_account_id)
+    .bind(set_deriv_environment)
+    .bind(&deriv_environment)
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(bot_from_row).transpose()
@@ -1458,7 +1484,7 @@ pub async fn update_bot_operational(
          WHERE id = $1 \
          RETURNING id,name,mode,venue,status,symbol_universe,ladder,cadence_sec,capital,\
                    max_daily_loss_pct,max_position_pct,max_open_positions,symbol_cooldown_sec,\
-                   kill_switch,broker_account_ref,slaves,created_at,updated_at",
+                   kill_switch,broker_account_ref,deriv_account_id,deriv_environment,slaves,created_at,updated_at",
     )
     .bind(id)
     .bind(mode)

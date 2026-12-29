@@ -453,6 +453,15 @@ fn load_recent_econ_concepts(
     )
 }
 
+/// PAT used for platform-owned Deriv automation. One env key only.
+fn platform_deriv_pat() -> Option<String> {
+    std::env::var("PLATFORM_ALGO_DERIV_PAT")
+        .ok()
+        .or_else(|| std::env::var("DERIV_API_TOKEN").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn env_paper_capital() -> f64 {
     std::env::var("PLATFORM_ALGO_PAPER_CAPITAL")
         .ok()
@@ -501,6 +510,8 @@ fn config_from_row(
     };
     cfg.kill_switch = row.kill_switch;
     cfg.broker_account_ref = row.broker_account_ref.clone();
+    cfg.deriv_account_id = row.deriv_account_id.clone();
+    cfg.deriv_environment = row.deriv_environment.clone();
     cfg.capital = if row.capital > 0.0 {
         row.capital
     } else {
@@ -872,6 +883,8 @@ pub async fn run_once_inner(
                         symbol_cooldown_sec: base_cfg.risk.symbol_cooldown_sec as i32,
                         kill_switch: false,
                         broker_account_ref: None,
+                        deriv_account_id: None,
+                        deriv_environment: None,
                         slaves: serde_json::to_value(&base_cfg.slaves)
                             .unwrap_or(serde_json::json!([])),
                     },
@@ -1090,11 +1103,26 @@ pub async fn run_once_inner(
                                     match side { platform_algo::OrderSide::Buy => "buy", platform_algo::OrderSide::Sell => "sell" },
                                     bar.bar_close_ns
                                 );
-                                match send_deriv_demo_market_order(&state, bot_cfg.broker_account_ref.as_deref(), symbol, &client_order_id, side, qty).await {
+                                match send_deriv_demo_market_order(
+                                    &state,
+                                    bot_cfg.deriv_account_id.as_deref(),
+                                    bot_cfg.deriv_environment.as_deref(),
+                                    bot_cfg.broker_account_ref.as_deref(),
+                                    symbol,
+                                    &client_order_id,
+                                    side,
+                                    qty,
+                                ).await {
                                     Ok(sent) => {
                                         live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
+                                        let deriv_env = bot_cfg
+                                            .deriv_environment
+                                            .as_deref()
+                                            .unwrap_or("demo")
+                                            .to_ascii_uppercase();
                                         telegram_activity.push(format!(
-                                            "DERIV DEMO {} {} {} stake {:.2} @ {:.5} · status {} · order {}",
+                                            "DERIV {} {} {} {} stake {:.2} @ {:.5} · status {} · order {}",
+                                            deriv_env,
                                             if open.is_some() { "close" } else { "open" },
                                             symbol,
                                             side.as_str(),
@@ -1118,7 +1146,12 @@ pub async fn run_once_inner(
                                                 fee: 0.0,
                                                 status: sent.status.clone(),
                                                 reason: Some("deriv_demo_market_order".to_string()),
-                                                metadata: serde_json::json!({"decision": format!("{:?}", decision.decision), "demo_only": true}),
+                                                metadata: serde_json::json!({
+                                                    "decision": format!("{:?}", decision.decision),
+                                                    "demo_only": bot_cfg.deriv_environment.as_deref() != Some("real"),
+                                                    "deriv_environment": bot_cfg.deriv_environment.clone().unwrap_or_else(|| "demo".to_string()),
+                                                    "deriv_account_id": bot_cfg.deriv_account_id.clone(),
+                                                }),
                                                 filled_at_ns: sent.filled_at_ns,
                                                 execution_mode: "live".to_string(),
                                                 venue_order_id: sent.venue_order_id.clone(),
@@ -1972,6 +2005,62 @@ pub async fn get_config(
     Ok(Json(serde_json::json!({ "ok": true, "bot": bot })))
 }
 
+/// `GET /platform/algo/deriv/accounts` -- list the Deriv accounts visible to
+/// the configured platform PAT, plus the bot's current selection. Never
+/// returns the PAT itself.
+pub async fn get_deriv_accounts(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    ApiQuery(q): ApiQuery<BotQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, q.bot_id, q.venue.as_deref()).await?;
+    let pat = match platform_deriv_pat() {
+        Some(pat) => pat,
+        None => {
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "configured": false,
+                "message": "Set PLATFORM_ALGO_DERIV_PAT on the server to list Deriv accounts.",
+                "accounts": [],
+                "selected_account_id": bot.deriv_account_id,
+                "selected_environment": bot.deriv_environment,
+            })));
+        }
+    };
+    let discovered = ::market_data::deriv::DerivClient::from_env()
+        .accounts(&pat)
+        .await
+        .map_err(|e| {
+            ApiError::bad_request(
+                "DERIV_ACCOUNTS_DISCOVERY_FAILED",
+                format!("could not list accounts for the configured Deriv PAT: {e}"),
+            )
+        })?;
+    let accounts: Vec<serde_json::Value> = discovered
+        .iter()
+        .map(|a| {
+            let environment = if a.is_demo() { "demo" } else { "real" };
+            serde_json::json!({
+                "account_id": a.account_id,
+                "currency": a.currency,
+                "environment": environment,
+                "is_demo": a.is_demo(),
+                "balance": a.balance,
+                "status": a.status,
+                "group": a.group,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "configured": true,
+        "accounts": accounts,
+        "selected_account_id": bot.deriv_account_id,
+        "selected_environment": bot.deriv_environment,
+    })))
+}
+
 /// Request body for `PUT /platform/algo/config`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
@@ -2008,6 +2097,13 @@ pub struct UpdateConfigRequest {
     /// Connected broker account UUID (Deriv connection row) for platform automation.
     /// Empty string clears it.
     pub broker_account_ref: Option<String>,
+    /// Selected Deriv options account id (from `GET /platform/algo/deriv/accounts`).
+    /// Empty string clears the explicit selection (auto-pick demo).
+    pub deriv_account_id: Option<String>,
+    /// Selected Deriv environment: `demo` or `real`.
+    pub deriv_environment: Option<String>,
+    /// Explicit confirmation required when saving a `real` Deriv account.
+    pub confirm_real: Option<bool>,
 }
 
 /// `PUT /platform/algo/config` -- update the watchlist, ladder, cadence, capital
@@ -2144,6 +2240,69 @@ pub async fn update_config(
             ApiError::bad_request("INVALID_BROKER_ACCOUNT_REF", "broker_account_ref must be a UUID")
         })?;
     }
+
+    // Deriv account selection: demo/real must be chosen explicitly from the
+    // PAT's discovered account list. Real requires `confirm_real: true`.
+    let mut deriv_account_id: Option<Option<String>> = None;
+    let mut deriv_environment: Option<Option<String>> = None;
+    if let Some(raw_account) = req.deriv_account_id.as_ref() {
+        let account = raw_account.trim();
+        if account.is_empty() {
+            deriv_account_id = Some(None);
+            deriv_environment = Some(None);
+        } else {
+            let env_raw = req.deriv_environment.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            if env_raw != "demo" && env_raw != "real" {
+                return Err(ApiError::bad_request(
+                    "INVALID_DERIV_ENVIRONMENT",
+                    "deriv_environment must be 'demo' or 'real'",
+                ));
+            }
+            let pat = platform_deriv_pat().ok_or_else(|| {
+                ApiError::bad_request(
+                    "DERIV_PAT_NOT_CONFIGURED",
+                    "PLATFORM_ALGO_DERIV_PAT is not set on the server; set the PAT env key first",
+                )
+            })?;
+            let discovered = ::market_data::deriv::DerivClient::from_env()
+                .accounts(&pat)
+                .await
+                .map_err(|e| {
+                    ApiError::bad_request(
+                        "DERIV_ACCOUNTS_DISCOVERY_FAILED",
+                        format!("could not list accounts for the configured Deriv PAT: {e}"),
+                    )
+                })?;
+            let chosen = discovered.iter().find(|a| a.account_id == account).ok_or_else(|| {
+                ApiError::bad_request(
+                    "DERIV_ACCOUNT_NOT_FOUND",
+                    format!("Deriv account {account} is not visible to the configured PAT"),
+                )
+            })?;
+            let discovered_env = if chosen.is_demo() { "demo" } else { "real" };
+            if env_raw != discovered_env {
+                return Err(ApiError::bad_request(
+                    "DERIV_ENVIRONMENT_MISMATCH",
+                    format!(
+                        "Deriv account {account} is a {discovered_env} account, not {env_raw}"
+                    ),
+                ));
+            }
+            if discovered_env == "real" && req.confirm_real != Some(true) {
+                return Err(ApiError::bad_request(
+                    "REAL_ACCOUNT_CONFIRMATION_REQUIRED",
+                    "saving a real Deriv account requires confirm_real: true",
+                ));
+            }
+            deriv_account_id = Some(Some(chosen.account_id.clone()));
+            deriv_environment = Some(Some(discovered_env.to_string()));
+        }
+    } else if req.deriv_environment.is_some() {
+        return Err(ApiError::bad_request(
+            "DERIV_ACCOUNT_REQUIRED",
+            "deriv_account_id is required when setting deriv_environment",
+        ));
+    }
     let update = db::platform_algo::PlatformBotConfigUpdate {
         slaves,
         symbol_universe,
@@ -2155,6 +2314,8 @@ pub async fn update_config(
         max_open_positions,
         symbol_cooldown_sec,
         broker_account_ref,
+        deriv_account_id,
+        deriv_environment,
     };
     let updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
         .await
@@ -2952,6 +3113,8 @@ fn constraints_cache() -> &'static std::sync::Mutex<std::collections::HashMap<St
 }
 async fn send_deriv_demo_market_order(
     state: &AppState,
+    selected_account_id: Option<&str>,
+    selected_environment: Option<&str>,
     broker_account_ref: Option<&str>,
     symbol: &str,
     client_order_id: &str,
@@ -2962,31 +3125,52 @@ async fn send_deriv_demo_market_order(
         return Err("invalid Deriv stake".to_string());
     }
 
-    // Preferred simple setup: one PAT env. We discover accounts and auto-pick a
-    // demo account (or a requested account if explicitly provided). No DB user/broker IDs.
-    let pat = std::env::var("PLATFORM_ALGO_DERIV_PAT")
-        .ok()
-        .or_else(|| std::env::var("DERIV_API_TOKEN").ok())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+    // Preferred simple setup: one PAT env. The operator picks demo/real in the
+    // platform admin UI (persisted as deriv_account_id/deriv_environment); when
+    // nothing is picked we auto-select a demo account. Real is fail-closed
+    // unless it was explicitly selected and confirmed in the UI.
+    let pat = platform_deriv_pat();
 
     let (account_id, currency, environment, token) = if let Some(pat) = pat {
         let discovered = ::market_data::deriv::DerivClient::from_env()
             .accounts(&pat)
             .await
             .map_err(|e| format!("Deriv account discovery failed: {e}"))?;
-        let requested = std::env::var("PLATFORM_ALGO_DERIV_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let chosen = if let Some(req) = requested.as_deref() {
-            discovered.iter().find(|a| a.account_id == req)
-                .ok_or_else(|| format!("requested Deriv account {req} not found for PAT"))?
+        let stored_account = selected_account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let env_override = std::env::var("PLATFORM_ALGO_DERIV_ACCOUNT_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let requested = stored_account.as_ref().or(env_override.as_ref());
+        let chosen = if let Some(req) = requested {
+            let found = discovered.iter().find(|a| &a.account_id == req)
+                .ok_or_else(|| format!("requested Deriv account {req} not found for PAT"))?;
+            if stored_account.is_some() {
+                let expected = if found.is_demo() { "demo" } else { "real" };
+                let stored_env = selected_environment.map(str::trim).unwrap_or("");
+                if !stored_env.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "stored Deriv environment '{stored_env}' does not match account {req} ({expected})"
+                    ));
+                }
+            }
+            found
         } else {
             discovered.iter().find(|a| a.is_demo())
-                .or_else(|| discovered.first())
-                .ok_or_else(|| "Deriv PAT has no accounts".to_string())?
+                .ok_or_else(|| "Deriv PAT has no demo account; select a Deriv account in the platform admin UI".to_string())?
         };
         let env = if chosen.is_demo() { "demo".to_string() } else { "real".to_string() };
-        if env != "demo" && std::env::var("PLATFORM_ALGO_DERIV_ALLOW_REAL").ok().as_deref() != Some("true") {
-            return Err(format!("platform automation refuses non-demo Deriv account ({env}); set PLATFORM_ALGO_DERIV_ALLOW_REAL=true only if you intentionally want real"));
+        if env == "real" {
+            let confirmed = stored_account.is_some()
+                && selected_environment
+                    .map(|s| s.trim().eq_ignore_ascii_case("real"))
+                    .unwrap_or(false);
+            if !confirmed {
+                return Err("platform automation refuses real Deriv account unless explicitly selected and confirmed in the platform admin UI".to_string());
+            }
         }
         (chosen.account_id.clone(), chosen.currency.clone().unwrap_or_else(|| "USD".to_string()), env, pat)
     } else {
@@ -3041,7 +3225,7 @@ async fn send_deriv_demo_market_order(
 
     let code = ::market_data::deriv::code_for_namespaced(symbol)
         .ok_or_else(|| format!("`{symbol}` is not a Deriv instrument"))?;
-    let mut adapter = trading_engine::deriv::DerivAdapter::new(
+    let adapter = trading_engine::deriv::DerivAdapter::new(
         ::market_data::deriv_trade::DerivTradingGateway::from_env(),
         account_id,
         token,
@@ -3061,16 +3245,17 @@ async fn send_deriv_demo_market_order(
     };
     let ack = trading_engine::ExchangeAdapter::place_order(&adapter, order)
         .await
-        .map_err(|e| format!("Deriv demo place_order failed: {e}"))?;
+        .map_err(|e| format!("Deriv place_order failed: {e}"))?;
     let filled_at_ns = chrono::Utc::now().timestamp_nanos_opt();
+    let demo_only = environment != "real";
     let venue_response = serde_json::json!({
         "client_order_id": ack.client_order_id,
         "exchange_order_id": ack.exchange_order_id,
         "status": ack.status.as_str(),
         "filled_qty": ack.filled_qty,
         "avg_price": ack.avg_price,
-        "deriv_environment": selection.environment,
-        "demo_only": true,
+        "deriv_environment": environment,
+        "demo_only": demo_only,
     });
     Ok(LiveSendResult {
         status: ack.status.as_str().to_ascii_lowercase(),
@@ -3417,6 +3602,8 @@ pub async fn update_bot(
             max_open_positions: None,
             symbol_cooldown_sec: None,
             broker_account_ref,
+            deriv_account_id: None,
+            deriv_environment: None,
         };
         updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
             .await

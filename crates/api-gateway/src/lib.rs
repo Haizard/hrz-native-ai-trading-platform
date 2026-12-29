@@ -465,6 +465,10 @@ pub fn router(state: AppState) -> Router {
             "/platform/algo/config",
             get(platform_algo_routes::get_config).put(platform_algo_routes::update_config),
         )
+        .route(
+            "/platform/algo/deriv/accounts",
+            get(platform_algo_routes::get_deriv_accounts),
+        )
         .route("/platform/algo/runs", get(platform_algo_routes::runs))
         .route(
             "/platform/algo/decisions",
