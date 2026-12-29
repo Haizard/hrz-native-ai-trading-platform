@@ -344,6 +344,9 @@ a { color: inherit; }
 
 .pa-chip.good { border-color: rgba(15, 191, 143, 0.32); }
 .pa-chip.bad  { border-color: rgba(242, 54, 69, 0.36); }
+.pa-syncLine { margin-top: 8px; line-height: 1.45; }
+.pa-syncOk { color: #0fbf8f; }
+.pa-syncErr { color: #f23645; }
 
 /* ---- KPI cards ------------------------------------------------------------ */
 

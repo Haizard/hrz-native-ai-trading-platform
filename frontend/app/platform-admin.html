@@ -58,9 +58,13 @@
           </p>
         </div>
         <div class="pa-heroTools">
-          <label class="pa-selectLabel" for="paBot">Bot
+          <label class="pa-selectLabel" for="paBot">Watch bot
             <select id="paBot"></select>
           </label>
+          <label class="pa-selectLabel" for="paActiveBot">Auto-trade bot
+            <select id="paActiveBot"></select>
+          </label>
+          <span class="pa-sub" id="paActiveBotMsg" aria-live="polite"></span>
           <span class="pa-auto" id="paAuto">Auto-refresh 30s</span>
           <button type="button" class="pa-ghost" id="paDetailsBtn">Bot details</button>
         </div>
@@ -109,6 +113,7 @@
               <button type="button" class="pa-ghost" id="paDerivAccountSave" disabled>Save account</button>
               <span class="pa-sub" id="paDerivAccountMsg" aria-live="polite"></span>
             </div>
+            <div class="pa-sub" id="paDerivSync" aria-live="polite"></div>
           </section>
 
           <section class="pa-kpis" id="paKpis"></section>

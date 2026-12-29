@@ -10,6 +10,7 @@
   const token = () => localStorage.getItem(TOKEN_KEY) || "";
   const state = {
     bots: [],
+    activeBotId: null,
     data: null,
     loading: false,
     deriv: {
@@ -272,16 +273,58 @@
       const bot = summary.bot || {};
       const opt = document.createElement("option");
       opt.value = bot.id || "";
+      const deriv = bot.deriv_account_id
+        ? ` · ${bot.deriv_account_id}/${String(bot.deriv_environment || "demo").toUpperCase()}`
+        : "";
+      const active = state.activeBotId === bot.id ? " · ACTIVE" : "";
       opt.textContent = `${bot.name || "platform-master"} · ${bot.venue || "-"} · ${
         bot.mode || "paper"
-      } · ${bot.status || "-"}`;
+      } · ${bot.status || "-"}${deriv}${active}`;
       select.append(opt);
     }
+  }
+
+  function renderActiveBotOptions(bots, activeId) {
+    const select = $("paActiveBot");
+    if (!select) return;
+    select.replaceChildren();
+    if (!bots.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No bots yet";
+      select.append(opt);
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    const hasActive = Boolean(activeId && bots.some((s) => s.bot && s.bot.id === activeId));
+    if (!hasActive) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Default fallback (platform-master)";
+      select.append(opt);
+    }
+    for (const summary of bots) {
+      const bot = summary.bot || {};
+      const opt = document.createElement("option");
+      opt.value = bot.id || "";
+      const deriv = bot.deriv_account_id
+        ? ` · ${bot.deriv_account_id}/${String(bot.deriv_environment || "demo").toUpperCase()}`
+        : "";
+      opt.textContent = `${bot.name || "platform-master"} · ${bot.venue || "-"} · ${
+        bot.mode || "paper"
+      } · ${bot.status || "-"}${deriv}`;
+      select.append(opt);
+    }
+    select.value = hasActive ? activeId : "";
   }
 
   function pickBot(bots) {
     const saved = localStorage.getItem(BOT_KEY) || "";
     let chosen = bots.find((b) => b.bot && b.bot.id === saved);
+    if (!chosen && state.activeBotId) {
+      chosen = bots.find((b) => b.bot && b.bot.id === state.activeBotId);
+    }
     if (!chosen) chosen = bots.find((b) => b.bot && b.bot.name === "platform-master");
     if (!chosen) chosen = bots[0];
     const id = chosen.bot.id;
@@ -302,7 +345,9 @@
       const status = await call("/platform/algo/status");
       const bots = Array.isArray(status.bots) ? status.bots : [];
       state.bots = bots;
+      state.activeBotId = status.active_bot_id || null;
       renderBotOptions(bots);
+      renderActiveBotOptions(bots, state.activeBotId);
       showContent();
       if (!bots.length) {
         state.data = null;
@@ -319,6 +364,25 @@
     } catch (err) {
       handleAccessError(err);
     }
+  }
+
+  async function refreshStatusAndSelect(preferredId) {
+    const status = await call("/platform/algo/status");
+    const bots = Array.isArray(status.bots) ? status.bots : [];
+    state.bots = bots;
+    state.activeBotId = status.active_bot_id || null;
+    renderBotOptions(bots);
+    renderActiveBotOptions(bots, state.activeBotId);
+    const exists = preferredId && bots.some((s) => s.bot && s.bot.id === preferredId);
+    const id = exists ? preferredId : pickBot(bots);
+    const select = $("paBot");
+    if (select) select.value = id;
+    localStorage.setItem(BOT_KEY, id);
+    state.deriv.botId = null;
+    state.deriv.loaded = false;
+    state.deriv.accounts = [];
+    state.deriv.configured = false;
+    await loadPerformance(id);
   }
 
   async function loadPerformance(botId) {
@@ -350,6 +414,15 @@
 
   function render(data) {
     const bot = data.bot || {};
+    if (data.active_bot_id !== undefined) {
+      const nextActive = data.active_bot_id || null;
+      if (nextActive !== state.activeBotId) {
+        state.activeBotId = nextActive;
+        try {
+          renderActiveBotOptions(state.bots, state.activeBotId);
+        } catch (_) {}
+      }
+    }
     const killed = Boolean(bot.kill_switch) || bot.status === "killed";
     const active = bot.status === "active" && data.scheduler_enabled;
     const label = `${String(bot.status || "unknown").toUpperCase()} · ${String(
@@ -359,8 +432,17 @@
 
     renderMeta(data);
     renderDerivAccountSelector(bot);
+    renderAccountSync(data);
     renderKpis(data.kpis || {});
-    renderEquity(data.equity_curve || [], num(data.kpis && data.kpis.capital, 0));
+    renderEquity(
+      data.equity_curve || [],
+      num(
+        data.kpis && data.kpis.starting_capital !== undefined && data.kpis.starting_capital !== null
+          ? data.kpis.starting_capital
+          : data.kpis && data.kpis.capital,
+        0
+      )
+    );
     renderDaily(data.daily_pnl || []);
     renderOpen(data.open_positions || []);
     renderSymbols(data.symbol_performance || []);
@@ -404,6 +486,12 @@
       bot.mode === "live" ? `live${data.live_dry_run ? " (dry-run)" : ""}` : bot.mode || "paper"
     );
     add("Venue", bot.venue || "-");
+    const isActive = Boolean(data.active_bot_id && bot.id === data.active_bot_id);
+    add(
+      "Auto-trade",
+      isActive ? (bot.status === "active" && !bot.kill_switch ? "ACTIVE" : "selected (inactive)") : "no",
+      isActive ? (bot.status === "active" && !bot.kill_switch ? "good" : "bad") : ""
+    );
     add("Scheduler", data.scheduler_enabled ? "on" : "off", data.scheduler_enabled ? "good" : "");
     add("Run", data.run_active ? "in progress" : "idle");
     add(
@@ -427,6 +515,50 @@
       latest ? `${latest.status} · ${fmtTime(latest.started_at)}` : "never",
       latest && latest.status === "error" ? "bad" : ""
     );
+  }
+
+  function renderAccountSync(data) {
+    const box = $("paDerivSync");
+    if (!box) return;
+    box.replaceChildren();
+    const bot = data.bot || {};
+    const sync = data.account_sync;
+    if (sync) {
+      const line = make("span", "pa-syncLine " + (sync.ok ? "pa-syncOk" : "pa-syncErr"));
+      if (sync.ok) {
+        const ageSec = Math.max(0, Math.round(num(sync.age_ns, 0) / 1e9));
+        const cur = sync.currency ? ` ${sync.currency}` : "";
+        const warnings =
+          Array.isArray(sync.warnings) && sync.warnings.length
+            ? ` · warnings: ${sync.warnings.join("; ")}`
+            : "";
+        line.textContent =
+          `Account sync OK · ${sync.account_id || "-"} · ${String(sync.environment || "").toUpperCase()}${cur}` +
+          ` · balance ${money(sync.balance)} · equity ${money(sync.equity)}` +
+          ` · open PnL ${money(sync.open_pnl, true)} · realized ${money(sync.realized_pnl, true)}` +
+          ` · ${num(sync.open_contracts, 0)} open / ${num(sync.closed_contracts, 0)} closed contracts` +
+          ` · fetched ${ageSec}s ago${sync.cached ? " (cached 15s)" : ""}${warnings}`;
+      } else {
+        line.textContent =
+          `Account sync FAILED · ${sync.error || "unknown error"}` +
+          (sync.selected_account_id
+            ? ` · selected ${sync.selected_account_id} (${String(sync.selected_environment || "").toUpperCase()})`
+            : "");
+      }
+      box.append(line);
+      return;
+    }
+    if (String(bot.venue || "").toLowerCase() === "deriv") {
+      box.append(make("span", "pa-sub", "Deriv venue sync metadata is not available in this response."));
+    } else {
+      box.append(
+        make(
+          "span",
+          "pa-sub",
+          "Showing platform ledger metrics for this bot. Save a Deriv account above to bind and watch the Deriv execution bot synced to that account."
+        )
+      );
+    }
   }
 
   // --- Deriv execution account selector ------------------------------------
@@ -622,20 +754,24 @@
           method: "PUT",
           body: JSON.stringify(payload),
         });
-        if (msg) {
-          msg.textContent = accountId
-            ? `Saved. Platform bot will trade with ${accountId} (${String(env).toUpperCase()}).`
-            : "Saved. Platform bot will auto-select the default demo account.";
-        }
         if (checkbox) checkbox.checked = false;
         const updated = (res && res.bot) || null;
-        if (updated && state.data) {
-          state.data.bot = updated;
-          updateDerivCurrent(updated);
+        const targetId = updated && updated.id ? updated.id : bot.id;
+        const boundNote =
+          updated && updated.venue === "deriv"
+            ? ` Bound to ${updated.venue} bot${updated.deriv_account_id ? ` (${updated.deriv_account_id} · ${String(updated.deriv_environment || "demo").toUpperCase()})` : ""}, now active for auto-trade.`
+            : "";
+        if (msg) {
+          msg.textContent = accountId
+            ? `Saved. Platform bot will trade with ${accountId} (${String(env).toUpperCase()}).${boundNote}`
+            : `Saved. Platform bot will auto-select the default demo account.${boundNote}`;
         }
-        state.deriv.loaded = true;
-        select.dataset.initialised = "1";
-        await loadPerformance(bot.id);
+        state.deriv.botId = null;
+        state.deriv.loaded = false;
+        state.deriv.accounts = [];
+        state.deriv.configured = false;
+        select.dataset.initialised = "";
+        await refreshStatusAndSelect(targetId);
       } catch (err) {
         if (msg) msg.textContent = err.message || "Save failed";
       } finally {
@@ -655,12 +791,25 @@
       card.append(make("div", "pa-kpi__sub", sub));
       wrap.append(card);
     };
-    const equity = num(k.capital, 0) + num(k.realized_pnl, 0);
+    const venueEquity =
+      k.equity !== undefined && k.equity !== null
+        ? num(k.equity, 0)
+        : k.account_equity !== undefined && k.account_equity !== null
+          ? num(k.account_equity, 0)
+          : null;
+    const equity = venueEquity !== null ? venueEquity : num(k.capital, 0) + num(k.realized_pnl, 0);
+    const equitySub =
+      venueEquity !== null
+        ? `Balance ${plainMoney(k.account_balance !== undefined ? k.account_balance : k.capital)} · Open PnL ${money(
+            k.open_pnl,
+            true
+          )} · Fees ${plainMoney(k.fees_paid)}`
+        : `Capital ${plainMoney(k.capital)} · Fees ${plainMoney(k.fees_paid)}`;
     add(
       "Equity",
       plainMoney(equity),
-      `Capital ${plainMoney(k.capital)} · Fees ${plainMoney(k.fees_paid)}`,
-      pnlClass(k.realized_pnl)
+      equitySub,
+      pnlClass(venueEquity !== null && k.open_pnl !== undefined ? k.open_pnl : k.realized_pnl)
     );
     add(
       "Realized PnL",
@@ -862,19 +1011,38 @@
   function renderOpen(rows) {
     renderTable(
       $("paOpen"),
-      ["Symbol", "Side", "Qty", "Entry", { label: "Stop", cls: "num" }, { label: "Target", cls: "num" }, { label: "Value", cls: "num" }, "Opened"],
+      [
+        "Symbol",
+        "Side",
+        { label: "Qty / stake", cls: "num" },
+        { label: "Entry", cls: "num" },
+        { label: "Mark", cls: "num" },
+        { label: "PnL", cls: "num" },
+        { label: "Stop", cls: "num" },
+        { label: "Target", cls: "num" },
+        "Opened",
+      ],
       rows,
       "No open positions.",
       (row, tr) => {
+        const meta = row.metadata || {};
         tr.append(cell(row.symbol, "mono"));
         const side = cell("");
         side.append(pill(row.side || "-", row.side === "long" ? "long" : "short"));
         tr.append(side);
         tr.append(cell(qty(row.quantity), "num"));
         tr.append(cell(price(row.entry_price), "num"));
+        const mark = meta.current_spot !== undefined ? meta.current_spot : row.entry_price;
+        tr.append(cell(price(mark), "num"));
+        const pnl =
+          row.unrealized_pnl !== undefined && row.unrealized_pnl !== null
+            ? row.unrealized_pnl
+            : row.profit !== undefined && row.profit !== null
+              ? row.profit
+              : meta.profit;
+        tr.append(cell(money(pnl, true), "num " + pnlClass(pnl)));
         tr.append(cell(price(row.stop_loss), "num"));
         tr.append(cell(price(row.take_profit), "num"));
-        tr.append(cell(plainMoney(num(row.quantity, 0) * num(row.entry_price, 0)), "num"));
         tr.append(cell(fmtTime(row.opened_at), "mono dim"));
       }
     );
@@ -1289,6 +1457,38 @@
       loadPerformance(state.data.bot.id);
     } else {
       boot();
+    }
+  });
+
+  $("paActiveBot").addEventListener("change", async () => {
+    const select = $("paActiveBot");
+    const msg = $("paActiveBotMsg");
+    const id = select.value;
+    if (!id) {
+      if (msg) msg.textContent = "Choose a persisted bot to auto-trade.";
+      renderActiveBotOptions(state.bots, state.activeBotId);
+      return;
+    }
+    select.disabled = true;
+    if (msg) msg.textContent = "Saving active auto-trade bot…";
+    try {
+      const res = await call("/platform/algo/active-bot", {
+        method: "POST",
+        body: JSON.stringify({ bot_id: id }),
+      });
+      state.activeBotId = (res && res.active_bot_id) || id;
+      const bot = (res && res.bot) || {};
+      if (msg) {
+        msg.textContent = `Active auto-trade bot: ${bot.name || id} · ${bot.venue || "-"} · ${
+          bot.status || "-"
+        }.`;
+      }
+      await refreshStatusAndSelect(id);
+    } catch (err) {
+      if (msg) msg.textContent = err.message || "Could not set active bot";
+      renderActiveBotOptions(state.bots, state.activeBotId);
+    } finally {
+      select.disabled = false;
     }
   });
 

@@ -435,6 +435,10 @@ pub fn router(state: AppState) -> Router {
             "/platform/algo/performance",
             get(platform_algo_routes::performance),
         )
+        .route(
+            "/platform/algo/active-bot",
+            post(platform_algo_routes::set_active_bot),
+        )
         .route("/platform/algo/summary", get(platform_algo_routes::summary))
         .route("/platform/algo/replay", post(platform_algo_routes::replay))
         .route("/platform/algo/backtest/by-symbol", post(platform_algo_routes::jobs::backtest))

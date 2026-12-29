@@ -177,6 +177,29 @@ pub async fn list_bots(pool: &PgPool, limit: i64) -> Result<Vec<PlatformAlgoBotR
     rows.iter().map(bot_from_row).collect()
 }
 
+/// Read the selected watch/auto-trade platform bot id, if any.
+pub async fn active_bot_id(pool: &PgPool) -> Result<Option<Uuid>, DbError> {
+    let id: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT active_bot_id FROM platform_algo_state WHERE id = 1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(id.flatten())
+}
+
+/// Persist the selected watch/auto-trade platform bot id.
+pub async fn set_active_bot(pool: &PgPool, bot_id: Option<Uuid>) -> Result<Option<Uuid>, DbError> {
+    let saved: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO platform_algo_state (id, active_bot_id, updated_at) \
+         VALUES (1, $1, now()) \
+         ON CONFLICT (id) DO UPDATE SET active_bot_id = EXCLUDED.active_bot_id, updated_at = now() \
+         RETURNING active_bot_id",
+    )
+    .bind(bot_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(saved)
+}
+
 /// Stored run row.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PlatformAlgoRunRow {

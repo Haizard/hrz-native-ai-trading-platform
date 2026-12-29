@@ -15,7 +15,7 @@
 //! Platform capital and kill switches are not user-owned data, so the default
 //! is deny.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
 use analytics_core::types::{Candle, Timeframe};
@@ -462,6 +462,421 @@ fn platform_deriv_pat() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Default Deriv instrument universe for a platform Deriv bot.
+fn default_deriv_symbols() -> Vec<String> {
+    ["R_75", "R_100", "R_50"]
+        .into_iter()
+        .filter_map(::market_data::deriv::namespaced_symbol_for)
+        .collect()
+}
+
+/// A resolved Deriv execution account (never exposes the PAT in logs/API).
+#[derive(Debug, Clone)]
+struct ResolvedDerivAccount {
+    account_id: String,
+    currency: String,
+    environment: String,
+    token: String,
+}
+
+/// Resolve the Deriv account a platform bot should read/trade.
+///
+/// Preference order: explicit persisted account selection (matching its stored
+/// environment), env override account id, then the first discovered demo
+/// account. Real accounts are fail-closed unless explicitly persisted as real.
+async fn resolve_platform_deriv_account(
+    state: &AppState,
+    selected_account_id: Option<&str>,
+    selected_environment: Option<&str>,
+    broker_account_ref: Option<&str>,
+) -> Result<ResolvedDerivAccount, String> {
+    let stored_account = selected_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let stored_environment = selected_environment
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(pat) = platform_deriv_pat() {
+        let discovered = ::market_data::deriv::DerivClient::from_env()
+            .accounts(&pat)
+            .await
+            .map_err(|e| format!("Deriv account discovery failed: {e}"))?;
+        let env_override = std::env::var("PLATFORM_ALGO_DERIV_ACCOUNT_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let requested = stored_account.as_ref().or(env_override.as_ref());
+        let chosen = if let Some(req) = requested {
+            let found = discovered
+                .iter()
+                .find(|a| &a.account_id == req)
+                .ok_or_else(|| format!("requested Deriv account {req} not found for PAT"))?;
+            if stored_account.is_some() {
+                let expected = found.environment();
+                let stored_env = stored_environment.as_deref().unwrap_or("");
+                if !stored_env.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "stored Deriv environment '{stored_env}' does not match account {req} ({expected})"
+                    ));
+                }
+            }
+            found
+        } else {
+            discovered
+                .iter()
+                .find(|a| a.is_demo())
+                .ok_or_else(|| {
+                    "Deriv PAT has no demo account; select a Deriv account in the platform admin UI"
+                        .to_string()
+                })?
+        };
+        let environment = chosen.environment().to_string();
+        if environment == "real" {
+            let confirmed = stored_account.is_some()
+                && stored_environment
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("real"));
+            if !confirmed {
+                return Err("platform automation refuses real Deriv account unless explicitly selected and confirmed in the platform admin UI".to_string());
+            }
+        }
+        return Ok(ResolvedDerivAccount {
+            account_id: chosen.account_id.clone(),
+            currency: chosen.currency.clone().unwrap_or_else(|| "USD".to_string()),
+            environment,
+            token: pat,
+        });
+    }
+
+    // Legacy fallback: a verified broker_accounts row + BROKER_KEK.
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| "database unavailable for Deriv platform execution".to_string())?;
+    let vault = state
+        .vault
+        .as_ref()
+        .ok_or_else(|| "BROKER_KEK is not set for Deriv platform execution".to_string())?;
+    let user_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_USER_ID").map_err(|_| {
+        "Set PLATFORM_ALGO_DERIV_PAT (recommended) or PLATFORM_ALGO_DERIV_DEMO_USER_ID+BROKER_ACCOUNT_ID"
+            .to_string()
+    })?;
+    let broker_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID")
+        .ok()
+        .or_else(|| broker_account_ref.map(str::to_string))
+        .ok_or_else(|| "PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID not set".to_string())?;
+    let user_id = uuid::Uuid::parse_str(user_id_raw.trim())
+        .map_err(|e| format!("invalid PLATFORM_ALGO_DERIV_DEMO_USER_ID: {e}"))?;
+    let broker_id = uuid::Uuid::parse_str(broker_id_raw.trim())
+        .map_err(|e| format!("invalid Deriv broker account id: {e}"))?;
+    let row = db::broker_accounts::get_broker_account(db.pool(), user_id, broker_id)
+        .await
+        .map_err(|e| format!("load Deriv broker account failed: {e}"))?
+        .ok_or_else(|| "configured Deriv broker account not found".to_string())?;
+    if row.venue != "deriv" {
+        return Err("configured broker account is not a Deriv account".to_string());
+    }
+    if row.status != "verified" {
+        return Err(format!(
+            "configured Deriv broker account status is {}",
+            row.status
+        ));
+    }
+    let selection = crate::broker_routes::resolve_deriv_selection(&row.permissions, None)
+        .map_err(|e| format!("Deriv account selection invalid: {}", e.message()))?;
+    if selection.environment != "demo" {
+        return Err(format!(
+            "platform automation refuses non-demo Deriv account ({})",
+            selection.environment
+        ));
+    }
+    let stored = db::broker_accounts::broker_account_secrets(db.pool(), user_id, row.id)
+        .await
+        .map_err(|e| format!("load Deriv broker secret failed: {e}"))?
+        .ok_or_else(|| "Deriv broker secret not found".to_string())?;
+    let scope = trading_engine::SecretScope::new(user_id, &stored.venue);
+    let credentials = vault
+        .open_credentials(
+            &scope,
+            &trading_engine::SealedCredentials {
+                key_ciphertext: stored.key_ciphertext,
+                secret_ciphertext: stored.secret_ciphertext,
+                kek_fingerprint: stored.kek_fingerprint,
+            },
+        )
+        .map_err(|e| format!("open Deriv broker secret failed: {e}"))?;
+    Ok(ResolvedDerivAccount {
+        account_id: selection.account_id,
+        currency: selection.currency,
+        environment: selection.environment,
+        token: credentials.key().to_string(),
+    })
+}
+
+/// Merged, deduplicated Deriv profit table plus open portfolio at one point.
+#[derive(Debug, Clone)]
+struct DerivVenueSnapshot {
+    account_id: String,
+    environment: String,
+    currency: Option<String>,
+    balance: f64,
+    open_pnl: f64,
+    open_stake: f64,
+    open_contracts: Vec<::market_data::deriv_trade::OpenContract>,
+    closed_contracts: Vec<::market_data::deriv_trade::ClosedContract>,
+    realized_pnl: f64,
+    fetched_at_ns: i64,
+    warnings: Vec<String>,
+}
+
+/// Short-lived cache so repeated dashboard polls do not pressure Deriv OTP.
+#[derive(Debug, Clone)]
+struct CachedDerivSnapshot {
+    fetched_at_ns: i64,
+    snapshot: DerivVenueSnapshot,
+}
+
+const DERIV_SNAPSHOT_TTL_NS: i64 = 15 * 1_000_000_000;
+
+static DERIV_SNAPSHOT_CACHE: LazyLock<StdMutex<HashMap<String, CachedDerivSnapshot>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn derive_snapshot_cache_key(bot: &db::platform_algo::PlatformAlgoBotRow) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        bot.id,
+        bot.deriv_account_id.as_deref().unwrap_or(""),
+        bot.deriv_environment.as_deref().unwrap_or(""),
+        bot.broker_account_ref.as_deref().unwrap_or("")
+    )
+}
+
+/// Merge profit-table rows per contract id. Deriv sometimes returns separate
+/// buy/sell rows for one contract; combine them into one closed contract.
+fn normalize_closed_contract(
+    mut row: ::market_data::deriv_trade::ClosedContract,
+) -> ::market_data::deriv_trade::ClosedContract {
+    let action = row
+        .action
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if action == "buy" {
+        if row.buy_price.is_none() {
+            row.buy_price = row.amount;
+        }
+        if row.purchase_time.is_none() {
+            row.purchase_time = row.date;
+        }
+    } else if action == "sell" {
+        if row.sell_price.is_none() {
+            row.sell_price = row.amount;
+        }
+        if row.sell_time.is_none() {
+            row.sell_time = row.date;
+        }
+    } else {
+        if row.buy_price.is_none() && row.sell_price.is_none() {
+            row.buy_price = row.amount;
+        }
+        if row.sell_time.is_none() {
+            row.sell_time = row.date;
+        }
+    }
+    row
+}
+
+fn merge_closed_contracts(
+    rows: Vec<::market_data::deriv_trade::ClosedContract>,
+) -> Vec<::market_data::deriv_trade::ClosedContract> {
+    let mut merged: BTreeMap<u64, ::market_data::deriv_trade::ClosedContract> = BTreeMap::new();
+    for raw in rows {
+        let row = normalize_closed_contract(raw);
+        match merged.get_mut(&row.contract_id) {
+            Some(existing) => {
+                if existing.buy_price.is_none() {
+                    existing.buy_price = row.buy_price;
+                }
+                if row.sell_price.is_some() {
+                    existing.sell_price = row.sell_price;
+                }
+                if row.profit.is_some() {
+                    existing.profit = row.profit;
+                }
+                if existing.payout.is_none() {
+                    existing.payout = row.payout;
+                }
+                if row.profit_percentage.is_some() {
+                    existing.profit_percentage = row.profit_percentage;
+                }
+                if existing.purchase_time.is_none() {
+                    existing.purchase_time = row.purchase_time;
+                }
+                if row.sell_time.is_some() {
+                    existing.sell_time = row.sell_time;
+                }
+                if existing.contract_type.is_none() {
+                    existing.contract_type = row.contract_type;
+                }
+                if existing.symbol.is_none() {
+                    existing.symbol = row.symbol;
+                }
+                if existing.shortcode.is_none() {
+                    existing.shortcode = row.shortcode;
+                }
+                if existing.longcode.is_none() {
+                    existing.longcode = row.longcode;
+                }
+                if existing.currency.is_none() {
+                    existing.currency = row.currency;
+                }
+                if existing.entry_spot.is_none() {
+                    existing.entry_spot = row.entry_spot;
+                }
+                if existing.exit_spot.is_none() {
+                    existing.exit_spot = row.exit_spot;
+                }
+            }
+            None => {
+                merged.insert(row.contract_id, row);
+            }
+        }
+    }
+    let mut out: Vec<::market_data::deriv_trade::ClosedContract> = merged.into_values().collect();
+    for row in &mut out {
+        // Derive missing stake/exit/PnL figures from any two known values so
+        // statement-style rows (amount-only) still produce a complete trade.
+        if row.buy_price.is_none() {
+            if let (Some(sell), Some(profit)) = (row.sell_price, row.profit) {
+                row.buy_price = Some(sell - profit);
+            } else if let Some(profit) = row.profit {
+                if row.payout.is_some() {
+                    row.buy_price = Some(0.0_f64.max(-profit));
+                }
+            }
+        }
+        if row.sell_price.is_none() {
+            if let (Some(buy), Some(profit)) = (row.buy_price, row.profit) {
+                row.sell_price = Some(buy + profit);
+            }
+        }
+        if row.profit.is_none() {
+            if let (Some(buy), Some(sell)) = (row.buy_price, row.sell_price) {
+                row.profit = Some(sell - buy);
+            }
+        }
+        if row.sell_time.is_none() {
+            row.sell_time = row.date.or(row.purchase_time);
+        }
+        if row.purchase_time.is_none() {
+            row.purchase_time = row.date;
+        }
+    }
+    out.sort_by_key(|r| r.sell_time.or(r.purchase_time).unwrap_or(0));
+    out
+}
+
+fn invalidate_deriv_snapshot_cache(bot: &db::platform_algo::PlatformAlgoBotRow) {
+    let key = derive_snapshot_cache_key(bot);
+    if let Ok(mut cache) = DERIV_SNAPSHOT_CACHE.lock() {
+        cache.remove(&key);
+    }
+}
+
+/// Fetch (or reuse a 15s cached) Deriv account snapshot for a Deriv bot.
+async fn fetch_deriv_snapshot(
+    state: &AppState,
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+    force: bool,
+) -> Result<(DerivVenueSnapshot, bool), String> {
+    let key = derive_snapshot_cache_key(bot);
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    if !force {
+        if let Ok(cache) = DERIV_SNAPSHOT_CACHE.lock() {
+            if let Some(entry) = cache.get(&key) {
+                if now_ns.saturating_sub(entry.fetched_at_ns) <= DERIV_SNAPSHOT_TTL_NS {
+                    return Ok((entry.snapshot.clone(), true));
+                }
+            }
+        }
+    }
+    let resolved = resolve_platform_deriv_account(
+        state,
+        bot.deriv_account_id.as_deref(),
+        bot.deriv_environment.as_deref(),
+        bot.broker_account_ref.as_deref(),
+    )
+    .await?;
+    let gateway = ::market_data::deriv_trade::DerivTradingGateway::from_env();
+    let expected_currency = if resolved.currency.trim().is_empty() {
+        None
+    } else {
+        Some(resolved.currency.clone())
+    };
+    let (verified, (open_contracts, raw_closed, closed_warning)) = gateway
+        .session_checked(
+            &resolved.account_id,
+            &resolved.token,
+            Some(&resolved.environment),
+            expected_currency.as_deref(),
+            |mut session| {
+                Box::pin(async move {
+                    let open = session.portfolio().await?;
+                    let (closed, warning) = match session.profit_table(1000).await {
+                        Ok(rows) => (rows, None),
+                        Err(e) => (Vec::new(), Some(format!("Deriv profit_table unavailable: {e}"))),
+                    };
+                    Ok((open, closed, warning))
+                })
+            },
+        )
+        .await
+        .map_err(|e| format!("Deriv account sync failed: {e}"))?;
+    let closed_contracts = merge_closed_contracts(raw_closed);
+    let realized_pnl = closed_contracts
+        .iter()
+        .map(|c| c.profit.unwrap_or(0.0))
+        .sum::<f64>();
+    let open_pnl = open_contracts
+        .iter()
+        .map(|c| c.profit.unwrap_or(0.0))
+        .sum::<f64>();
+    let open_stake = open_contracts
+        .iter()
+        .map(|c| c.buy_price.unwrap_or(0.0))
+        .sum::<f64>();
+    let mut warnings = Vec::new();
+    if let Some(w) = closed_warning {
+        warnings.push(w);
+    }
+    let snapshot = DerivVenueSnapshot {
+        account_id: verified.account_id.clone(),
+        environment: verified.environment.clone(),
+        currency: verified.currency.clone(),
+        balance: verified.balance,
+        open_pnl,
+        open_stake,
+        open_contracts,
+        closed_contracts,
+        realized_pnl,
+        fetched_at_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        warnings,
+    };
+    if let Ok(mut cache) = DERIV_SNAPSHOT_CACHE.lock() {
+        cache.insert(
+            key,
+            CachedDerivSnapshot {
+                fetched_at_ns: snapshot.fetched_at_ns,
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
+    Ok((snapshot, false))
+}
+
 fn env_paper_capital() -> f64 {
     std::env::var("PLATFORM_ALGO_PAPER_CAPITAL")
         .ok()
@@ -755,6 +1170,9 @@ pub struct RunOnceRequest {
     pub persist: Option<bool>,
     /// Platform paper capital override.
     pub capital: Option<f64>,
+    /// Explicit persisted platform bot to run. Used by the scheduler to run
+    /// the operator-selected active bot (and its venue/account binding).
+    pub bot_id: Option<uuid::Uuid>,
 }
 
 /// Run one platform-algo cycle over symbols (paper). Optionally persists
@@ -786,7 +1204,16 @@ pub async fn run_once_inner(
     let symbols: Vec<String> = req
         .symbols
         .iter()
-        .map(|s| s.trim().to_uppercase())
+        .map(|s| {
+            let trimmed = s.trim();
+            // Preserve namespaced venue symbols (e.g. DERIV:Volatility 75); their
+            // instrument segment is case-sensitive in our canonical mapping.
+            if trimmed.contains(':') {
+                trimmed.to_string()
+            } else {
+                trimmed.to_uppercase()
+            }
+        })
         .filter(|s| !s.is_empty())
         .collect();
     if symbols.is_empty() {
@@ -814,17 +1241,28 @@ pub async fn run_once_inner(
 
     let db = state.db.clone();
     let run_started = std::time::Instant::now();
-    let (bot_id, run_id, mut bot_cfg, bot_key, mut portfolio) = if persist {
+    let (bot_id, run_id, mut bot_cfg, bot_key, mut portfolio, bot_row) = if persist {
         let Some(db) = db.as_ref() else {
             return Err(ApiError::bad_request(
                 "DB_UNAVAILABLE",
                 "database is not configured; set persist=false for dry run",
             ));
         };
-        let mut bot = match db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue)
-            .await
-            .map_err(|e| ApiError::internal(format!("find bot failed: {e}")))?
-        {
+        let existing_bot = if let Some(requested_id) = req.bot_id {
+            Some(
+                db::platform_algo::get_bot(db.pool(), requested_id)
+                    .await
+                    .map_err(|e| ApiError::internal(format!("load bot failed: {e}")))?
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!("platform bot {requested_id} not found"))
+                    })?,
+            )
+        } else {
+            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &venue)
+                .await
+                .map_err(|e| ApiError::internal(format!("find bot failed: {e}")))?
+        };
+        let mut bot = match existing_bot {
             Some(existing) => {
                 if let Some(capital) = req.capital.filter(|c| c.is_finite() && *c > 0.0) {
                     if (existing.capital - capital).abs() > 1e-9 {
@@ -909,6 +1347,7 @@ pub async fn run_once_inner(
             cfg,
             bot.id.to_string(),
             portfolio,
+            Some(bot.clone()),
         )
     } else {
         let capital = req
@@ -924,6 +1363,7 @@ pub async fn run_once_inner(
             cfg,
             "dry-run".to_string(),
             Portfolio::new(capital),
+            None,
         )
     };
 
@@ -957,6 +1397,39 @@ pub async fn run_once_inner(
     let mut errors = Vec::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let econ_events = load_recent_econ_concepts(&state, now_ns);
+
+    // For a Deriv bot, read the venue's open contracts (and which of them were
+    // opened by this platform bot) once per cycle so we can avoid duplicate
+    // entries and close the right contract id on a SELL signal.
+    let mut deriv_open_contracts: Vec<::market_data::deriv_trade::OpenContract> = Vec::new();
+    let mut deriv_owned_contract_ids: HashSet<String> = HashSet::new();
+    if persist && bot_cfg.venue.eq_ignore_ascii_case("deriv") {
+        if let Some(bot_row) = bot_row.as_ref() {
+            match fetch_deriv_snapshot(&state, bot_row, true).await {
+                Ok((snapshot, _)) => {
+                    deriv_open_contracts = snapshot.open_contracts;
+                }
+                Err(e) => {
+                    record_run_error(&state.metrics, "deriv_snapshot");
+                    errors.push(serde_json::json!({
+                        "stage": "deriv_snapshot",
+                        "error": e
+                    }));
+                }
+            }
+        }
+        if let (Some(database), Some(bot_id)) = (db.as_ref(), bot_id) {
+            if let Ok(rows) = db::platform_algo::list_orders(database.pool(), bot_id, 1000).await {
+                for row in rows {
+                    if row.action.eq_ignore_ascii_case("entry") {
+                        if let Some(vid) = row.venue_order_id.filter(|v| !v.trim().is_empty()) {
+                            deriv_owned_contract_ids.insert(vid);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for symbol in &symbols {
         match load_series(&state, symbol, &ladder, lookback, now_ns).await {
             Ok(series) => {
@@ -1077,53 +1550,118 @@ pub async fn run_once_inner(
                     })
                 }) {
                     Some((_, bar)) => {
-                        if bot_cfg.venue.eq_ignore_ascii_case("deriv") {
+                        if bot_cfg.kill_switch || !matches!(bot_cfg.status, BotStatus::Active) {
+                            (
+                                ExecutionOutcome::blocked("bot is not active or kill switch is engaged; execution skipped"),
+                                "blocked",
+                            )
+                        } else if bot_cfg.venue.eq_ignore_ascii_case("deriv") {
                             let notional = bot_cfg.capital * (bot_cfg.risk.max_position_pct / 100.0);
-                            let open = portfolio.position_for(symbol).cloned();
-                            // Deriv multipliers are contract entries (MULTUP/MULTDOWN), not spot
-                            // position closes. Only open a MULTUP on a BUY signal when flat.
-                            // Closing existing Deriv contracts requires contract-id sell flow,
-                            // so we fail closed here instead of opening an opposite contract.
-                            let intended_side = match (decision.decision, open.as_ref()) {
-                                (TradeDecision::Buy, None) => Some(platform_algo::OrderSide::Buy),
-                                _ => None,
+                            let open_contract = deriv_open_contracts
+                                .iter()
+                                .find(|c| open_contract_matches_symbol(c, symbol));
+                            let owned_contract = open_contract.filter(|c| {
+                                deriv_owned_contract_ids.contains(&c.contract_id.to_string())
+                            });
+                            // Deriv multipliers are contract entries (MULTUP), not spot
+                            // position closes. Close an open contract by contract id only
+                            // when it belongs to this platform bot; never stack a second
+                            // MULTUP while one is already open.
+                            let (intended_side, contract_id) = match decision.decision {
+                                TradeDecision::Buy if open_contract.is_none() => {
+                                    (Some(platform_algo::OrderSide::Buy), None)
+                                }
+                                TradeDecision::Sell => match owned_contract {
+                                    Some(c) => {
+                                        (Some(platform_algo::OrderSide::Sell), Some(c.contract_id))
+                                    }
+                                    None => (None, None),
+                                },
+                                _ => (None, None),
                             };
-                            let qty = match (intended_side, open.as_ref()) {
-                                (Some(platform_algo::OrderSide::Buy), None) => notional.max(1.0),
-                                (Some(platform_algo::OrderSide::Sell), Some(_)) => notional.max(1.0),
-                                (Some(platform_algo::OrderSide::Buy), Some(_)) => notional.max(1.0),
-                                _ => 0.0,
+                            let reason = if intended_side.is_none() {
+                                if decision.decision == TradeDecision::Sell && open_contract.is_some() {
+                                    "deriv close blocked: open contract is not tracked as this platform bot's entry"
+                                } else if decision.decision == TradeDecision::Buy && open_contract.is_some() {
+                                    "deriv entry skipped: contract already open for symbol"
+                                } else {
+                                    "no actionable deriv order for decision/position state"
+                                }
+                            } else {
+                                ""
+                            };
+                            let qty = match intended_side {
+                                Some(platform_algo::OrderSide::Buy) => notional.max(1.0),
+                                Some(platform_algo::OrderSide::Sell) => owned_contract
+                                    .and_then(|c| c.buy_price)
+                                    .unwrap_or_else(|| notional.max(1.0)),
+                                None => 0.0,
                             };
                             if let Some(side) = intended_side {
-                                let client_order_id = format!(
-                                    "palgo-deriv-demo-{}-{}-{}-{}-{}",
-                                    bot_key,
-                                    symbol.to_ascii_lowercase(),
-                                    match decision.decision { TradeDecision::Buy => "buy", TradeDecision::Sell => "sell", _ => "na" },
-                                    match side { platform_algo::OrderSide::Buy => "buy", platform_algo::OrderSide::Sell => "sell" },
-                                    bar.bar_close_ns
-                                );
-                                match send_deriv_demo_market_order(
-                                    &state,
-                                    bot_cfg.deriv_account_id.as_deref(),
-                                    bot_cfg.deriv_environment.as_deref(),
-                                    bot_cfg.broker_account_ref.as_deref(),
-                                    symbol,
-                                    &client_order_id,
-                                    side,
-                                    qty,
-                                ).await {
+                                let client_order_id = if side == platform_algo::OrderSide::Sell {
+                                    format!(
+                                        "palgo-deriv-close-{}-{}-{}-{}",
+                                        bot_key,
+                                        symbol.to_ascii_lowercase(),
+                                        contract_id.unwrap_or(0),
+                                        bar.bar_close_ns
+                                    )
+                                } else {
+                                    format!(
+                                        "palgo-deriv-open-{}-{}-{}-{}",
+                                        bot_key,
+                                        symbol.to_ascii_lowercase(),
+                                        "buy",
+                                        bar.bar_close_ns
+                                    )
+                                };
+                                let send_result = if side == platform_algo::OrderSide::Sell {
+                                    match contract_id {
+                                        Some(cid) => close_deriv_contract(
+                                            &state,
+                                            bot_cfg.deriv_account_id.as_deref(),
+                                            bot_cfg.deriv_environment.as_deref(),
+                                            bot_cfg.broker_account_ref.as_deref(),
+                                            cid,
+                                            qty,
+                                        )
+                                        .await
+                                        .map_err(|e| format!("deriv close failed: {e}")),
+                                        None => Err("deriv close missing contract id".to_string()),
+                                    }
+                                } else {
+                                    send_deriv_demo_market_order(
+                                        &state,
+                                        bot_cfg.deriv_account_id.as_deref(),
+                                        bot_cfg.deriv_environment.as_deref(),
+                                        bot_cfg.broker_account_ref.as_deref(),
+                                        symbol,
+                                        &client_order_id,
+                                        side,
+                                        qty,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("deriv entry failed: {e}"))
+                                };
+                                match send_result {
                                     Ok(sent) => {
                                         live_orders_sent_this_run = live_orders_sent_this_run.saturating_add(1);
-                                        let deriv_env = bot_cfg
+                                        if let Some(bot_row) = bot_row.as_ref() {
+                                            invalidate_deriv_snapshot_cache(bot_row);
+                                        }
+                                        let deriv_env = sent
                                             .deriv_environment
-                                            .as_deref()
-                                            .unwrap_or("demo")
-                                            .to_ascii_uppercase();
+                                            .clone()
+                                            .or_else(|| bot_cfg.deriv_environment.clone())
+                                            .unwrap_or_else(|| "demo".to_string());
+                                        let deriv_account = sent
+                                            .deriv_account_id
+                                            .clone()
+                                            .or_else(|| bot_cfg.deriv_account_id.clone());
                                         telegram_activity.push(format!(
                                             "DERIV {} {} {} {} stake {:.2} @ {:.5} · status {} · order {}",
-                                            deriv_env,
-                                            if open.is_some() { "close" } else { "open" },
+                                            deriv_env.to_ascii_uppercase(),
+                                            if side == platform_algo::OrderSide::Sell { "close" } else { "open" },
                                             symbol,
                                             side.as_str(),
                                             qty,
@@ -1132,25 +1670,27 @@ pub async fn run_once_inner(
                                             sent.venue_order_id.as_deref().unwrap_or("pending")
                                         ));
                                         if let (Some(db), Some(bot_id), Some(run_id)) = (db.as_ref(), bot_id, run_id) {
+                                            let is_exit = side == platform_algo::OrderSide::Sell;
                                             let order_row = db::platform_algo::NewPlatformOrder {
                                                 bot_id,
                                                 run_id: Some(run_id),
                                                 decision_id,
                                                 client_order_id: client_order_id.clone(),
                                                 symbol: symbol.clone(),
-                                                action: match open.as_ref() { Some(_) => "exit".to_string(), None => "entry".to_string() },
-                                                side: match side { platform_algo::OrderSide::Buy => "buy".to_string(), platform_algo::OrderSide::Sell => "sell".to_string() },
+                                                action: if is_exit { "exit".to_string() } else { "entry".to_string() },
+                                                side: if is_exit { "sell".to_string() } else { "buy".to_string() },
                                                 quantity: sent.quantity,
                                                 price: bar.close,
                                                 notional: sent.quantity,
                                                 fee: 0.0,
                                                 status: sent.status.clone(),
-                                                reason: Some("deriv_demo_market_order".to_string()),
+                                                reason: Some(if is_exit { "deriv_close_contract".to_string() } else { "deriv_demo_market_order".to_string() }),
                                                 metadata: serde_json::json!({
                                                     "decision": format!("{:?}", decision.decision),
-                                                    "demo_only": bot_cfg.deriv_environment.as_deref() != Some("real"),
-                                                    "deriv_environment": bot_cfg.deriv_environment.clone().unwrap_or_else(|| "demo".to_string()),
-                                                    "deriv_account_id": bot_cfg.deriv_account_id.clone(),
+                                                    "demo_only": !deriv_env.eq_ignore_ascii_case("real"),
+                                                    "deriv_environment": deriv_env,
+                                                    "deriv_account_id": deriv_account,
+                                                    "contract_id": contract_id,
                                                 }),
                                                 filled_at_ns: sent.filled_at_ns,
                                                 execution_mode: "live".to_string(),
@@ -1159,25 +1699,26 @@ pub async fn run_once_inner(
                                                 venue_response: sent.venue_response.clone(),
                                             };
                                             if let Err(e) = db::platform_algo::insert_order(db.pool(), &order_row).await {
-                                                errors.push(serde_json::json!({"symbol": symbol, "stage":"deriv_demo_order_persist", "error": format!("{e}")}));
+                                                record_run_error(&state.metrics, "deriv_order_persist");
+                                                errors.push(serde_json::json!({"symbol": symbol, "stage":"deriv_order_persist", "error": format!("{e}")}));
                                             }
                                         }
                                         (
-                                            ExecutionOutcome::blocked(format!("deriv demo order sent: status={} venue_order_id={}", sent.status, sent.venue_order_id.clone().unwrap_or_default())),
-                                            "deriv_demo",
+                                            ExecutionOutcome::blocked(format!("deriv {} sent: status={} venue_order_id={}", if side == platform_algo::OrderSide::Sell { "close" } else { "entry" }, sent.status, sent.venue_order_id.clone().unwrap_or_default())),
+                                            "deriv_live",
                                         )
                                     }
                                     Err(e) => {
-                                        record_run_error(&state.metrics, "deriv_demo_send");
-                                        record_execution_failure(&state.metrics, "deriv_demo_send");
+                                        record_run_error(&state.metrics, "deriv_send");
+                                        record_execution_failure(&state.metrics, "deriv_send");
                                         (
-                                            ExecutionOutcome::blocked(format!("deriv demo send failed: {e}")),
-                                            "deriv_demo",
+                                            ExecutionOutcome::blocked(e),
+                                            "deriv_live",
                                         )
                                     }
                                 }
                             } else {
-                                (ExecutionOutcome::no_action("no actionable deriv demo order for decision/position state"), "deriv_demo")
+                                (ExecutionOutcome::no_action(reason), "deriv_live")
                             }
                         } else if matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
                             let notional = bot_cfg.capital * (bot_cfg.risk.max_position_pct / 100.0);
@@ -1529,6 +2070,19 @@ async fn resolve_bot(
             .map_err(|e| ApiError::internal(format!("load bot failed: {e}")))?
             .ok_or_else(|| ApiError::not_found(format!("platform bot {bot_id} not found")));
     }
+    if venue.is_none() {
+        if let Some(active_id) = db::platform_algo::active_bot_id(database.pool())
+            .await
+            .map_err(|e| ApiError::internal(format!("load active bot failed: {e}")))?
+        {
+            if let Some(bot) = db::platform_algo::get_bot(database.pool(), active_id)
+                .await
+                .map_err(|e| ApiError::internal(format!("load active bot failed: {e}")))?
+            {
+                return Ok(bot);
+            }
+        }
+    }
     let venue = venue
         .map(str::to_string)
         .unwrap_or_else(default_venue);
@@ -1589,6 +2143,10 @@ pub async fn status(
     let bots = db::platform_algo::list_bots(database.pool(), 20)
         .await
         .map_err(|e| ApiError::internal(format!("list bots failed: {e}")))?;
+    let active_bot_id = db::platform_algo::active_bot_id(database.pool())
+        .await
+        .ok()
+        .flatten();
     let mut summaries = Vec::with_capacity(bots.len());
     for bot in bots {
         let latest_run = db::platform_algo::list_runs(database.pool(), bot.id, 1)
@@ -1603,7 +2161,10 @@ pub async fn status(
         let realized_pnl = db::platform_algo::realized_pnl_total(database.pool(), bot.id)
             .await
             .unwrap_or(0.0);
+        let is_active = active_bot_id == Some(bot.id);
         summaries.push(serde_json::json!({
+            "active": is_active,
+            "auto_trade": is_active && bot.status == "active" && !bot.kill_switch,
             "bot": bot,
             "latest_run": latest_run,
             "open_positions": open_positions,
@@ -1617,6 +2178,7 @@ pub async fn status(
         "scheduler_enabled": scheduler_enabled,
         "run_active": state.platform_algo.run_active(),
         "max_symbols_per_run": max_symbols_per_run(),
+        "active_bot_id": active_bot_id,
         "bots": summaries,
     })))
 }
@@ -1625,6 +2187,545 @@ pub async fn status(
 /// workstation shell to reveal the admin-only navigation entry.
 pub async fn whoami(_admin: PlatformAdmin) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "operator": true }))
+}
+
+fn secs_to_ns(sec: Option<i64>, fallback_ns: i64) -> i64 {
+    sec.filter(|s| *s > 0)
+        .map(|s| s.saturating_mul(1_000_000_000))
+        .unwrap_or(fallback_ns)
+}
+
+fn closed_contract_symbol(c: &::market_data::deriv_trade::ClosedContract, fallback: &str) -> String {
+    c.resolved_namespaced_symbol()
+        .or_else(|| c.longcode.clone().filter(|s| !s.trim().is_empty()))
+        .or_else(|| c.shortcode.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn open_contract_symbol(c: &::market_data::deriv_trade::OpenContract, fallback: &str) -> String {
+    c.resolved_namespaced_symbol()
+        .or_else(|| c.longcode.clone().filter(|s| !s.trim().is_empty()))
+        .or_else(|| c.symbol.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn open_contract_matches_symbol(
+    c: &::market_data::deriv_trade::OpenContract,
+    symbol: &str,
+) -> bool {
+    if let Some(expected_code) = ::market_data::deriv::code_for_namespaced(symbol) {
+        if let Some(code) = c.resolved_symbol_code() {
+            return code.eq_ignore_ascii_case(expected_code);
+        }
+    }
+    if let Some(ns) = c.resolved_namespaced_symbol() {
+        if ns.eq_ignore_ascii_case(symbol) {
+            return true;
+        }
+    }
+    c.symbol
+        .as_deref()
+        .is_some_and(|raw| raw.eq_ignore_ascii_case(symbol))
+}
+
+/// Build the dashboard sections from the live Deriv account snapshot so the
+/// platform panel matches the selected Deriv account (including contracts the
+/// operator opened manually on the venue).
+fn build_deriv_performance_overlay(
+    snapshot: &DerivVenueSnapshot,
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+    now_ns: i64,
+    cached: bool,
+    db_orders: &[db::platform_algo::PlatformOrderRow],
+) -> serde_json::Value {
+    let fallback_ns = snapshot.fetched_at_ns;
+    let realized_pnl = snapshot.realized_pnl;
+    let open_pnl = snapshot.open_pnl;
+    let account_balance = snapshot.balance;
+    let account_equity = snapshot.balance + snapshot.open_pnl;
+    let starting_capital = snapshot.balance - realized_pnl;
+    let starting_positive = if starting_capital > 0.0 {
+        starting_capital
+    } else {
+        0.0
+    };
+
+    let mut sorted_closed = snapshot.closed_contracts.clone();
+    sorted_closed.sort_by_key(|c| c.sell_time.or(c.purchase_time).unwrap_or(0));
+
+    let mut closed_positions: Vec<serde_json::Value> = Vec::with_capacity(sorted_closed.len());
+    let mut equity_curve: Vec<serde_json::Value> = Vec::with_capacity(sorted_closed.len());
+    let mut daily: BTreeMap<String, (f64, usize, usize)> = BTreeMap::new();
+    let mut symbols: BTreeMap<String, (usize, usize, f64, f64, f64)> = BTreeMap::new();
+    let mut exit_reasons: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    let mut closed_times: Vec<(i64, f64)> = Vec::with_capacity(sorted_closed.len());
+
+    let mut cumulative = 0.0_f64;
+    let mut peak_cumulative = 0.0_f64;
+    let mut max_drawdown = 0.0_f64;
+    let mut gross_profit = 0.0_f64;
+    let mut gross_loss = 0.0_f64;
+    let mut wins = 0usize;
+    let mut losses = 0usize;
+    let mut best_trade = f64::NEG_INFINITY;
+    let mut worst_trade = f64::INFINITY;
+    let mut win_run = 0i64;
+    let mut loss_run = 0i64;
+    let mut max_win_streak = 0i64;
+    let mut max_loss_streak = 0i64;
+
+    for c in &sorted_closed {
+        let pnl = c.profit.unwrap_or(0.0);
+        let symbol = closed_contract_symbol(c, &bot.venue);
+        let side = match ::market_data::deriv_trade::contract_direction(c.contract_type.as_deref()) {
+            Some("sell") => "short",
+            _ => "long",
+        };
+        let opened_ns = secs_to_ns(c.purchase_time, fallback_ns);
+        let closed_ns = secs_to_ns(c.sell_time.or(c.purchase_time), fallback_ns);
+        let stake = c.buy_price.unwrap_or(0.0);
+        let entry_price = c.entry_spot.unwrap_or(stake);
+        let exit_price = c
+            .exit_spot
+            .or(c.sell_price)
+            .unwrap_or(entry_price + pnl);
+
+        if pnl > 0.0 {
+            wins += 1;
+            gross_profit += pnl;
+            win_run += 1;
+            loss_run = 0;
+            max_win_streak = max_win_streak.max(win_run);
+        } else if pnl < 0.0 {
+            losses += 1;
+            gross_loss += pnl.abs();
+            loss_run += 1;
+            win_run = 0;
+            max_loss_streak = max_loss_streak.max(loss_run);
+        } else {
+            win_run = 0;
+            loss_run = 0;
+        }
+        best_trade = best_trade.max(pnl);
+        worst_trade = worst_trade.min(pnl);
+        cumulative += pnl;
+        peak_cumulative = peak_cumulative.max(cumulative);
+        max_drawdown = max_drawdown.max(peak_cumulative - cumulative);
+        closed_times.push((closed_ns, pnl));
+
+        equity_curve.push(serde_json::json!({
+            "closed_at": closed_ns,
+            "symbol": symbol,
+            "side": side,
+            "pnl": pnl,
+            "cumulative_pnl": cumulative,
+            "equity": starting_capital + cumulative,
+        }));
+
+        let secs = closed_ns.div_euclid(1_000_000_000);
+        let day = chrono::DateTime::from_timestamp(secs, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let day_entry = daily.entry(day).or_insert((0.0, 0, 0));
+        day_entry.0 += pnl;
+        day_entry.1 += 1;
+        if pnl > 0.0 {
+            day_entry.2 += 1;
+        }
+
+        let sym_entry = symbols
+            .entry(symbol.clone())
+            .or_insert((0, 0, 0.0, 0.0, 0.0));
+        sym_entry.0 += 1;
+        if pnl > 0.0 {
+            sym_entry.1 += 1;
+            sym_entry.3 += pnl;
+        } else if pnl < 0.0 {
+            sym_entry.4 += pnl.abs();
+        }
+        sym_entry.2 += pnl;
+
+        let reason = if pnl > 0.0 {
+            "deriv_profit"
+        } else if pnl < 0.0 {
+            "deriv_loss"
+        } else {
+            "deriv_flat"
+        };
+        let reason_entry = exit_reasons.entry(reason.to_string()).or_insert((0, 0.0));
+        reason_entry.0 += 1;
+        reason_entry.1 += pnl;
+
+        closed_positions.push(serde_json::json!({
+            "id": c.contract_id.to_string(),
+            "bot_id": bot.id,
+            "symbol": symbol,
+            "side": side,
+            "status": "closed",
+            "quantity": stake,
+            "entry_price": entry_price,
+            "stop_loss": null,
+            "take_profit": null,
+            "entry_fee": 0.0,
+            "exit_price": exit_price,
+            "exit_fee": 0.0,
+            "realized_pnl": pnl,
+            "exit_reason": reason,
+            "opened_decision_id": null,
+            "open_order_id": null,
+            "close_order_id": null,
+            "opened_at": opened_ns,
+            "closed_at": closed_ns,
+            "metadata": {
+                "source": "deriv_venue",
+                "contract_id": c.contract_id,
+                "contract_type": c.contract_type,
+                "buy_price": c.buy_price,
+                "sell_price": c.sell_price,
+                "payout": c.payout,
+                "profit_percentage": c.profit_percentage,
+                "currency": c.currency,
+                "longcode": c.longcode,
+            },
+        }));
+    }
+
+    let closed_count = closed_positions.len();
+    let win_rate_pct = if closed_count > 0 {
+        wins as f64 / closed_count as f64 * 100.0
+    } else {
+        0.0
+    };
+    let avg_win = if wins > 0 {
+        gross_profit / wins as f64
+    } else {
+        0.0
+    };
+    let avg_loss = if losses > 0 {
+        gross_loss / losses as f64
+    } else {
+        0.0
+    };
+    let profit_factor = if gross_loss > 0.0 {
+        Some(gross_profit / gross_loss)
+    } else if gross_profit > 0.0 {
+        None
+    } else {
+        Some(0.0)
+    };
+    let peak_equity = starting_capital + peak_cumulative;
+    let max_drawdown_pct = if peak_equity > 0.0 {
+        max_drawdown / peak_equity * 100.0
+    } else {
+        0.0
+    };
+    let current_streak = if win_run > 0 {
+        win_run
+    } else if loss_run > 0 {
+        -loss_run
+    } else {
+        0
+    };
+    let return_pct = if starting_positive > 0.0 {
+        realized_pnl / starting_positive * 100.0
+    } else {
+        0.0
+    };
+    let day_start_ns = utc_day_start_ns(now_ns);
+    let sum_since = |since_ns: i64| -> f64 {
+        closed_times
+            .iter()
+            .filter(|(ts, _)| *ts >= since_ns)
+            .map(|(_, pnl)| *pnl)
+            .sum()
+    };
+    let realized_today = sum_since(day_start_ns);
+    let realized_7d = sum_since(now_ns - 7 * 86_400_000_000_000_i64);
+    let realized_30d = sum_since(now_ns - 30 * 86_400_000_000_000_i64);
+
+    let open_positions: Vec<serde_json::Value> = snapshot
+        .open_contracts
+        .iter()
+        .map(|c| {
+            let symbol = open_contract_symbol(c, &bot.venue);
+            let side = match ::market_data::deriv_trade::contract_direction(c.contract_type.as_deref()) {
+                Some("sell") => "short",
+                _ => "long",
+            };
+            let stake = c.buy_price.unwrap_or(0.0);
+            let entry_price = c.entry_spot.or(c.entry_tick).unwrap_or(0.0);
+            let opened_ns = secs_to_ns(c.purchase_time.or(c.date_start), fallback_ns);
+            let stop_loss = c
+                .limit_order
+                .as_ref()
+                .and_then(|l| l.stop_loss.as_ref())
+                .and_then(|l| l.order_amount.or(l.value));
+            let take_profit = c
+                .limit_order
+                .as_ref()
+                .and_then(|l| l.take_profit.as_ref())
+                .and_then(|l| l.order_amount.or(l.value));
+            serde_json::json!({
+                "id": c.contract_id.to_string(),
+                "bot_id": bot.id,
+                "symbol": symbol,
+                "side": side,
+                "status": "open",
+                "quantity": stake,
+                "entry_price": entry_price,
+                "stop_loss": stop_loss,
+                "take_profit": take_profit,
+                "entry_fee": 0.0,
+                "exit_price": null,
+                "exit_fee": 0.0,
+                "realized_pnl": null,
+                "unrealized_pnl": c.profit.unwrap_or(0.0),
+                "exit_reason": null,
+                "opened_decision_id": null,
+                "open_order_id": null,
+                "close_order_id": null,
+                "opened_at": opened_ns,
+                "closed_at": null,
+                "metadata": {
+                    "source": "deriv_venue",
+                    "contract_id": c.contract_id,
+                    "contract_type": c.contract_type,
+                    "current_spot": c.current_spot,
+                    "profit": c.profit,
+                    "profit_percentage": c.profit_percentage,
+                    "multiplier": c.multiplier,
+                    "currency": c.currency,
+                    "longcode": c.longcode,
+                },
+                "contract_id": c.contract_id,
+                "profit": c.profit,
+            })
+        })
+        .collect();
+    let open_exposure: f64 = snapshot.open_stake;
+
+    let daily_pnl: Vec<serde_json::Value> = daily
+        .into_iter()
+        .map(|(day, (pnl, trades, day_wins))| {
+            serde_json::json!({
+                "day": day,
+                "pnl": pnl,
+                "trades": trades,
+                "wins": day_wins,
+            })
+        })
+        .collect();
+
+    let mut symbol_rows: Vec<serde_json::Value> = symbols
+        .into_iter()
+        .map(|(symbol, (trades, symbol_wins, pnl, gp, gl))| {
+            let win_rate = if trades > 0 {
+                symbol_wins as f64 / trades as f64 * 100.0
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "symbol": symbol,
+                "trades": trades,
+                "wins": symbol_wins,
+                "losses": trades.saturating_sub(symbol_wins),
+                "win_rate_pct": win_rate,
+                "pnl": pnl,
+                "gross_profit": gp,
+                "gross_loss": gl,
+            })
+        })
+        .collect();
+    symbol_rows.sort_by(|a, b| {
+        b["pnl"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["pnl"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut exit_reason_rows: Vec<serde_json::Value> = exit_reasons
+        .into_iter()
+        .map(|(reason, (count, pnl))| {
+            serde_json::json!({
+                "reason": reason,
+                "count": count,
+                "pnl": pnl,
+            })
+        })
+        .collect();
+    exit_reason_rows.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+    });
+
+    // Merge venue contracts into orders so the orders table reflects everything
+    // on the selected account, including trades opened outside the platform.
+    let mut orders: Vec<serde_json::Value> = db_orders
+        .iter()
+        .map(|o| serde_json::to_value(o).unwrap_or(serde_json::json!({})))
+        .collect();
+    let known_contracts: HashSet<String> = db_orders
+        .iter()
+        .filter_map(|o| o.venue_order_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let contracts = ::market_data::deriv_trade::contract_direction;
+    for c in &snapshot.open_contracts {
+        let id = c.contract_id.to_string();
+        if known_contracts.contains(&id) {
+            continue;
+        }
+        let symbol = open_contract_symbol(c, &bot.venue);
+        let side = contracts(c.contract_type.as_deref()).unwrap_or("buy");
+        let stake = c.buy_price.unwrap_or(0.0);
+        let price = c.entry_spot.or(c.entry_tick).unwrap_or(stake);
+        let opened_ns = secs_to_ns(c.purchase_time.or(c.date_start), fallback_ns);
+        orders.push(serde_json::json!({
+            "id": format!("deriv-open-{id}"),
+            "bot_id": bot.id,
+            "run_id": null,
+            "decision_id": null,
+            "client_order_id": format!("deriv-venue-open-{id}"),
+            "symbol": symbol,
+            "action": "entry",
+            "side": side,
+            "quantity": stake,
+            "price": price,
+            "notional": stake,
+            "fee": 0.0,
+            "status": "open",
+            "reason": "deriv_open_contract",
+            "metadata": {"source": "deriv_venue", "contract_id": id, "profit": c.profit},
+            "created_at": opened_ns,
+            "filled_at": opened_ns,
+            "execution_mode": "live",
+            "venue_order_id": id,
+            "live_dry_run": false,
+            "venue_response": {"source": "deriv_venue", "contract_id": id, "profit": c.profit},
+        }));
+    }
+    for c in &sorted_closed {
+        let id = c.contract_id.to_string();
+        if known_contracts.contains(&id) {
+            continue;
+        }
+        let symbol = closed_contract_symbol(c, &bot.venue);
+        let stake = c.buy_price.unwrap_or(0.0);
+        let filled_ns = secs_to_ns(c.sell_time.or(c.purchase_time), fallback_ns);
+        let price = c
+            .exit_spot
+            .or(c.sell_price)
+            .unwrap_or(stake + c.profit.unwrap_or(0.0));
+        orders.push(serde_json::json!({
+            "id": format!("deriv-closed-{id}"),
+            "bot_id": bot.id,
+            "run_id": null,
+            "decision_id": null,
+            "client_order_id": format!("deriv-venue-closed-{id}"),
+            "symbol": symbol,
+            "action": "exit",
+            "side": match contracts(c.contract_type.as_deref()) {
+                Some("sell") => "buy",
+                _ => "sell",
+            },
+            "quantity": stake,
+            "price": price,
+            "notional": stake,
+            "fee": 0.0,
+            "status": "filled",
+            "reason": "deriv_closed_contract",
+            "metadata": {"source": "deriv_venue", "contract_id": id, "profit": c.profit},
+            "created_at": filled_ns,
+            "filled_at": filled_ns,
+            "execution_mode": "live",
+            "venue_order_id": id,
+            "live_dry_run": false,
+            "venue_response": {"source": "deriv_venue", "contract_id": id, "profit": c.profit, "sell_price": c.sell_price},
+        }));
+    }
+    orders.sort_by(|a, b| {
+        let ta = a["filled_at"].as_i64().or_else(|| a["created_at"].as_i64()).unwrap_or(0);
+        let tb = b["filled_at"].as_i64().or_else(|| b["created_at"].as_i64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    let mut order_status: BTreeMap<String, usize> = BTreeMap::new();
+    let mut order_mode: BTreeMap<String, usize> = BTreeMap::new();
+    for order in &orders {
+        let status = order["status"].as_str().unwrap_or("unknown").to_string();
+        let mode = order["execution_mode"].as_str().unwrap_or("live").to_string();
+        *order_status.entry(status).or_insert(0) += 1;
+        *order_mode.entry(mode).or_insert(0) += 1;
+    }
+    let recent_orders: Vec<serde_json::Value> = orders.iter().take(100).cloned().collect();
+
+    serde_json::json!({
+        "kpis": {
+            "capital": account_balance,
+            "starting_capital": starting_capital,
+            "equity": account_equity,
+            "account_balance": account_balance,
+            "account_equity": account_equity,
+            "open_pnl": open_pnl,
+            "realized_pnl": realized_pnl,
+            "realized_pnl_today": realized_today,
+            "realized_pnl_7d": realized_7d,
+            "realized_pnl_30d": realized_30d,
+            "return_pct": return_pct,
+            "closed_trades": closed_count,
+            "open_positions": open_positions.len(),
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "win_rate_pct": win_rate_pct,
+            "gross_profit": gross_profit,
+            "gross_loss": gross_loss,
+            "profit_factor": profit_factor,
+            "avg_win": avg_win,
+            "avg_loss": avg_loss,
+            "expectancy": if closed_count > 0 { realized_pnl / closed_count as f64 } else { 0.0 },
+            "best_trade": if closed_count > 0 { best_trade } else { 0.0 },
+            "worst_trade": if closed_count > 0 { worst_trade } else { 0.0 },
+            "max_drawdown": max_drawdown,
+            "max_drawdown_pct": max_drawdown_pct,
+            "current_streak": current_streak,
+            "max_win_streak": max_win_streak,
+            "max_loss_streak": max_loss_streak,
+            "fees_paid": 0.0,
+            "open_exposure": open_exposure,
+        },
+        "equity_curve": equity_curve,
+        "daily_pnl": daily_pnl,
+        "symbol_performance": symbol_rows,
+        "exit_reasons": exit_reason_rows,
+        "open_positions": open_positions,
+        "closed_positions": closed_positions.iter().rev().take(100).cloned().collect::<Vec<_>>(),
+        "orders": {
+            "sampled": orders.len(),
+            "by_status": order_status,
+            "by_mode": order_mode,
+            "recent": recent_orders,
+        },
+        "account_sync": {
+            "ok": true,
+            "source": "deriv_account",
+            "account_id": snapshot.account_id,
+            "environment": snapshot.environment,
+            "currency": snapshot.currency,
+            "balance": account_balance,
+            "equity": account_equity,
+            "open_pnl": open_pnl,
+            "open_stake": snapshot.open_stake,
+            "realized_pnl": realized_pnl,
+            "open_contracts": snapshot.open_contracts.len(),
+            "closed_contracts": snapshot.closed_contracts.len(),
+            "fetched_at_ns": snapshot.fetched_at_ns,
+            "age_ns": now_ns.saturating_sub(snapshot.fetched_at_ns),
+            "cached": cached,
+            "warnings": snapshot.warnings,
+        },
+    })
 }
 
 /// `GET /platform/algo/performance` -- operator-only performance dashboard
@@ -1927,13 +3028,15 @@ pub async fn performance(
     let live_dry_run = std::env::var("PLATFORM_ALGO_LIVE_DRY_RUN")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);
+    let active_bot_id = db::platform_algo::active_bot_id(pool).await.ok().flatten();
 
-    Ok(Json(serde_json::json!({
+    let mut response = serde_json::json!({
         "ok": true,
         "generated_at_ns": now_ns,
         "scheduler_enabled": scheduler_enabled,
         "run_active": state.platform_algo.run_active(),
         "live_dry_run": live_dry_run,
+        "active_bot_id": active_bot_id,
         "bot": bot,
         "latest_run": latest_run,
         "kpis": {
@@ -1991,6 +3094,94 @@ pub async fn performance(
             "avg_duration_ms": avg_run_duration_ms,
             "recent": runs.iter().take(30).collect::<Vec<_>>(),
         },
+    });
+
+    if bot.venue.eq_ignore_ascii_case("deriv") {
+        match fetch_deriv_snapshot(&state, &bot, false).await {
+            Ok((snapshot, cached)) => {
+                let overlay = build_deriv_performance_overlay(&snapshot, &bot, now_ns, cached, &orders);
+                if let Some(obj) = response.as_object_mut() {
+                    for key in [
+                        "kpis",
+                        "equity_curve",
+                        "daily_pnl",
+                        "symbol_performance",
+                        "exit_reasons",
+                        "open_positions",
+                        "closed_positions",
+                        "orders",
+                        "account_sync",
+                    ] {
+                        if let Some(value) = overlay.get(key) {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(obj) = response.as_object_mut() {
+                    obj.insert(
+                        "account_sync".to_string(),
+                        serde_json::json!({
+                            "ok": false,
+                            "source": "deriv_account",
+                            "error": error,
+                            "selected_account_id": bot.deriv_account_id,
+                            "selected_environment": bot.deriv_environment,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(Json(response))
+}
+
+/// Request body for `POST /platform/algo/active-bot`.
+#[derive(Debug, Deserialize)]
+pub struct SetActiveBotRequest {
+    /// Bot the operator wants to watch and auto-trade.
+    pub bot_id: Option<uuid::Uuid>,
+    /// Venue fallback when `bot_id` is omitted.
+    pub venue: Option<String>,
+}
+
+/// `POST /platform/algo/active-bot` -- persist which platform bot is watched
+/// and auto-traded by the scheduler. The scheduler runs this bot's venue,
+/// symbol universe, ladder, cadence and Deriv account binding.
+pub async fn set_active_bot(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<SetActiveBotRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    let saved = db::platform_algo::set_active_bot(database.pool(), Some(bot.id))
+        .await
+        .map_err(|e| ApiError::internal(format!("set active bot failed: {e}")))?;
+    let _ = db::platform_algo::record_operator_action(
+        database.pool(),
+        Some(bot.id),
+        "platform-admin",
+        "set_active_bot",
+        serde_json::json!({
+            "venue": bot.venue,
+            "name": bot.name,
+            "deriv_account_id": bot.deriv_account_id,
+            "deriv_environment": bot.deriv_environment,
+        }),
+    )
+    .await;
+    tracing::info!(
+        bot_id = %bot.id,
+        venue = %bot.venue,
+        "platform algo active watch/auto-trade bot updated"
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active_bot_id": saved,
+        "bot": bot,
     })))
 }
 
@@ -2245,6 +3436,7 @@ pub async fn update_config(
     // PAT's discovered account list. Real requires `confirm_real: true`.
     let mut deriv_account_id: Option<Option<String>> = None;
     let mut deriv_environment: Option<Option<String>> = None;
+    let mut selected_deriv: Option<(String, String)> = None;
     if let Some(raw_account) = req.deriv_account_id.as_ref() {
         let account = raw_account.trim();
         if account.is_empty() {
@@ -2294,6 +3486,7 @@ pub async fn update_config(
                     "saving a real Deriv account requires confirm_real: true",
                 ));
             }
+            selected_deriv = Some((chosen.account_id.clone(), discovered_env.to_string()));
             deriv_account_id = Some(Some(chosen.account_id.clone()));
             deriv_environment = Some(Some(discovered_env.to_string()));
         }
@@ -2303,6 +3496,77 @@ pub async fn update_config(
             "deriv_account_id is required when setting deriv_environment",
         ));
     }
+
+    // Binding a Deriv account to a non-Deriv bot creates (or reuses) the
+    // dedicated venue=deriv bot so execution and dashboard sync actually run
+    // against the selected Deriv account instead of the Binance paper ledger.
+    let mut target_bot = bot.clone();
+    let mut created_deriv_bot = false;
+    if let Some((ref account, ref environment)) = selected_deriv {
+        if !bot.venue.eq_ignore_ascii_case("deriv") {
+            target_bot = match db::platform_algo::find_bot_by_name(
+                database.pool(),
+                PLATFORM_BOT_NAME,
+                "deriv",
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("find Deriv bot failed: {e}")))?
+            {
+                Some(existing) => existing,
+                None => {
+                    let deriv_symbols = {
+                        let defaults = default_deriv_symbols();
+                        if defaults.is_empty() {
+                            vec!["DERIV:R_75".to_string()]
+                        } else {
+                            defaults
+                        }
+                    };
+                    let base_cfg = PlatformBotConfig::paper_v1(
+                        PLATFORM_BOT_NAME,
+                        "deriv",
+                        deriv_symbols.clone(),
+                    );
+                    let ladder_json = if parse_ladder(&ladder_from_json(&bot.ladder).unwrap_or_default()).is_ok() {
+                        bot.ladder.clone()
+                    } else {
+                        serde_json::to_value(
+                            base_cfg.ladder.iter().map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>(),
+                        )
+                        .unwrap_or(serde_json::json!(["4h", "1h", "15m", "5m"]))
+                    };
+                    let created = db::platform_algo::create_bot(
+                        database.pool(),
+                        &db::platform_algo::NewPlatformAlgoBot {
+                            name: PLATFORM_BOT_NAME.to_string(),
+                            mode: "live".to_string(),
+                            venue: "deriv".to_string(),
+                            status: "active".to_string(),
+                            symbol_universe: serde_json::json!(deriv_symbols),
+                            ladder: ladder_json,
+                            cadence_sec: 300,
+                            capital: if bot.capital > 0.0 { bot.capital } else { env_paper_capital() },
+                            max_daily_loss_pct: bot.max_daily_loss_pct,
+                            max_position_pct: bot.max_position_pct,
+                            max_open_positions: bot.max_open_positions,
+                            symbol_cooldown_sec: bot.symbol_cooldown_sec,
+                            kill_switch: false,
+                            broker_account_ref: bot.broker_account_ref.clone(),
+                            deriv_account_id: Some(account.clone()),
+                            deriv_environment: Some(environment.clone()),
+                            slaves: serde_json::to_value(&base_cfg.slaves)
+                                .unwrap_or(serde_json::json!([])),
+                        },
+                    )
+                    .await
+                    .map_err(|e| ApiError::internal(format!("create Deriv bot failed: {e}")))?;
+                    created_deriv_bot = true;
+                    created
+                }
+            };
+        }
+    }
+
     let update = db::platform_algo::PlatformBotConfigUpdate {
         slaves,
         symbol_universe,
@@ -2317,11 +3581,41 @@ pub async fn update_config(
         deriv_account_id,
         deriv_environment,
     };
-    let updated = db::platform_algo::update_bot_config(database.pool(), bot.id, &update)
+    let updated = db::platform_algo::update_bot_config(database.pool(), target_bot.id, &update)
         .await
         .map_err(|e| ApiError::internal(format!("update config failed: {e}")))?
-        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", bot.id)))?;
-    Ok(Json(serde_json::json!({ "ok": true, "bot": updated })))
+        .ok_or_else(|| ApiError::not_found(format!("platform bot {} not found", target_bot.id)))?;
+
+    let mut active_bot_id: Option<uuid::Uuid> = None;
+    if let Some((ref account, ref environment)) = selected_deriv {
+        // The selected Deriv account is the one being watched/auto-traded;
+        // persist that binding so the scheduler runs this bot after restarts.
+        active_bot_id = db::platform_algo::set_active_bot(database.pool(), Some(updated.id))
+            .await
+            .map_err(|e| ApiError::internal(format!("set active bot failed: {e}")))?;
+        let _ = db::platform_algo::record_operator_action(
+            database.pool(),
+            Some(updated.id),
+            "platform-admin",
+            "select_deriv_account",
+            serde_json::json!({
+                "account_id": account,
+                "environment": environment,
+                "source_bot_id": bot.id,
+                "bound_bot_id": updated.id,
+                "created_deriv_bot": created_deriv_bot,
+            }),
+        )
+        .await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot": updated,
+        "active_bot_id": active_bot_id,
+        "bound_venue": updated.venue,
+        "created_deriv_bot": created_deriv_bot,
+    })))
 }
 
 /// `GET /platform/algo/runs` -- recent runs for a bot.
@@ -2684,10 +3978,28 @@ pub async fn run_scheduled_once(
 ) -> Result<serde_json::Value, ApiError> {
     let mut symbols = default_symbols;
     let mut ladder = default_ladder.to_string();
+    let mut resolved_venue = venue.to_string();
+    let mut bot_id: Option<uuid::Uuid> = None;
     if let Some(db) = state.db.as_ref() {
-        if let Ok(Some(bot)) =
-            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, venue).await
-        {
+        // The operator-selected active bot wins across venues; otherwise fall
+        // back to the configured default venue's master bot.
+        let active = match db::platform_algo::active_bot_id(db.pool()).await {
+            Ok(Some(active_id)) => db::platform_algo::get_bot(db.pool(), active_id)
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        let chosen = match active {
+            Some(bot) => Some(bot),
+            None => db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, venue)
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(bot) = chosen {
+            bot_id = Some(bot.id);
+            resolved_venue = bot.venue.clone();
             if let Some(configured) = symbols_from_json(&bot.symbol_universe) {
                 symbols = configured;
             }
@@ -2702,9 +4014,10 @@ pub async fn run_scheduled_once(
         symbols,
         ladder: Some(ladder),
         lookback: Some(lookback),
-        venue: Some(venue.to_string()),
+        venue: Some(resolved_venue),
         persist: Some(true),
         capital: None,
+        bot_id,
     };
     run_once_inner(state, req).await.map(|Json(v)| v)
 }
@@ -2740,21 +4053,41 @@ pub fn spawn(state: AppState) {
         .ok().as_deref().map(|v| v != "false" && v != "0").unwrap_or(true);
     tokio::spawn(async move {
         if let Some(db) = state.db.as_ref() { jobs::restore(db).await; }
-        // Prefer the persisted bot cadence when a row exists; env is the
-        // bootstrap default before the first run creates the bot.
-        let cadence = if let Some(db) = state.db.as_ref() {
-            db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &trading_venue)
-                .await
-                .ok()
-                .flatten()
-                .map(|bot| bot.cadence_sec.max(60) as u64)
-                .unwrap_or(env_cadence)
-        } else {
-            env_cadence
-        };
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(cadence.max(60)));
+        // Each cycle resolves the operator-selected active bot (falling back to
+        // the env default venue's platform-master bot) so the scheduler follows
+        // that bot's venue, symbol universe, ladder, Deriv binding and cadence.
+        let mut first_cycle = true;
         loop {
-            tick.tick().await;
+            let selected_bot = if let Some(db) = state.db.as_ref() {
+                let active = match db::platform_algo::active_bot_id(db.pool()).await {
+                    Ok(Some(active_id)) => db::platform_algo::get_bot(db.pool(), active_id)
+                        .await
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                };
+                match active {
+                    Some(bot) => Some(bot),
+                    None => db::platform_algo::find_bot_by_name(
+                        db.pool(),
+                        PLATFORM_BOT_NAME,
+                        &trading_venue,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                }
+            } else {
+                None
+            };
+            let cadence = selected_bot
+                .as_ref()
+                .map(|bot| bot.cadence_sec.max(60) as u64)
+                .unwrap_or(env_cadence);
+            if !first_cycle {
+                tokio::time::sleep(std::time::Duration::from_secs(cadence.max(60))).await;
+            }
+            first_cycle = false;
             match run_scheduled_once(
                 state.clone(),
                 &trading_venue,
@@ -2766,11 +4099,22 @@ pub fn spawn(state: AppState) {
             {
                 Ok(v) => {
                     tracing::info!(result=%v, "platform algo run complete");
-                    // Best-effort auto-reconcile for live bot orders.
+                    // Best-effort auto-reconcile for the bot that just ran.
                     if let Some(db) = state.db.as_ref() {
-                        if let Ok(Some(bot)) = db::platform_algo::find_bot_by_name(db.pool(), PLATFORM_BOT_NAME, &trading_venue).await {
-                            if bot.mode == "live" {
-                                match reconcile_live_orders_for_bot(db, &bot).await {
+                        let ran_bot = match v
+                            .get("bot_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                        {
+                            Some(id) => db::platform_algo::get_bot(db.pool(), id)
+                                .await
+                                .ok()
+                                .flatten(),
+                            None => selected_bot.clone(),
+                        };
+                        if let Some(bot) = ran_bot {
+                            if bot.mode == "live" && !bot.kill_switch && bot.status == "active" {
+                                match reconcile_live_orders_for_bot(&state, db, &bot).await {
                                     Ok(r) => {
                                         let fills = r.get("details").and_then(serde_json::Value::as_array)
                                             .into_iter().flatten().filter(|item| {
@@ -3105,6 +4449,8 @@ struct LiveSendResult {
     venue_response: serde_json::Value,
     filled_at_ns: Option<i64>,
     quantity: f64,
+    deriv_account_id: Option<String>,
+    deriv_environment: Option<String>,
 }
 
 fn constraints_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (trading_engine::SymbolConstraints, i64)>> {
@@ -3129,99 +4475,17 @@ async fn send_deriv_demo_market_order(
     // platform admin UI (persisted as deriv_account_id/deriv_environment); when
     // nothing is picked we auto-select a demo account. Real is fail-closed
     // unless it was explicitly selected and confirmed in the UI.
-    let pat = platform_deriv_pat();
-
-    let (account_id, currency, environment, token) = if let Some(pat) = pat {
-        let discovered = ::market_data::deriv::DerivClient::from_env()
-            .accounts(&pat)
-            .await
-            .map_err(|e| format!("Deriv account discovery failed: {e}"))?;
-        let stored_account = selected_account_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let env_override = std::env::var("PLATFORM_ALGO_DERIV_ACCOUNT_ID")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let requested = stored_account.as_ref().or(env_override.as_ref());
-        let chosen = if let Some(req) = requested {
-            let found = discovered.iter().find(|a| &a.account_id == req)
-                .ok_or_else(|| format!("requested Deriv account {req} not found for PAT"))?;
-            if stored_account.is_some() {
-                let expected = if found.is_demo() { "demo" } else { "real" };
-                let stored_env = selected_environment.map(str::trim).unwrap_or("");
-                if !stored_env.eq_ignore_ascii_case(expected) {
-                    return Err(format!(
-                        "stored Deriv environment '{stored_env}' does not match account {req} ({expected})"
-                    ));
-                }
-            }
-            found
-        } else {
-            discovered.iter().find(|a| a.is_demo())
-                .ok_or_else(|| "Deriv PAT has no demo account; select a Deriv account in the platform admin UI".to_string())?
-        };
-        let env = if chosen.is_demo() { "demo".to_string() } else { "real".to_string() };
-        if env == "real" {
-            let confirmed = stored_account.is_some()
-                && selected_environment
-                    .map(|s| s.trim().eq_ignore_ascii_case("real"))
-                    .unwrap_or(false);
-            if !confirmed {
-                return Err("platform automation refuses real Deriv account unless explicitly selected and confirmed in the platform admin UI".to_string());
-            }
-        }
-        (chosen.account_id.clone(), chosen.currency.clone().unwrap_or_else(|| "USD".to_string()), env, pat)
-    } else {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| "database unavailable for Deriv platform execution".to_string())?;
-        let vault = state
-            .vault
-            .as_ref()
-            .ok_or_else(|| "BROKER_KEK is not set for Deriv platform execution".to_string())?;
-        let user_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_USER_ID")
-            .map_err(|_| "Set PLATFORM_ALGO_DERIV_PAT (recommended) or PLATFORM_ALGO_DERIV_DEMO_USER_ID+BROKER_ACCOUNT_ID".to_string())?;
-        let broker_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID")
-            .ok()
-            .or_else(|| broker_account_ref.map(str::to_string))
-            .ok_or_else(|| "PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID not set".to_string())?;
-        let user_id = uuid::Uuid::parse_str(user_id_raw.trim()).map_err(|e| format!("invalid PLATFORM_ALGO_DERIV_DEMO_USER_ID: {e}"))?;
-        let broker_id = uuid::Uuid::parse_str(broker_id_raw.trim()).map_err(|e| format!("invalid Deriv broker account id: {e}"))?;
-        let row = db::broker_accounts::get_broker_account(db.pool(), user_id, broker_id)
-            .await
-            .map_err(|e| format!("load Deriv broker account failed: {e}"))?
-            .ok_or_else(|| "configured Deriv broker account not found".to_string())?;
-        if row.venue != "deriv" {
-            return Err("configured broker account is not a Deriv account".to_string());
-        }
-        if row.status != "verified" {
-            return Err(format!("configured Deriv broker account status is {}", row.status));
-        }
-        let selection = crate::broker_routes::resolve_deriv_selection(&row.permissions, None)
-            .map_err(|e| format!("Deriv account selection invalid: {}", e.message()))?;
-        if selection.environment != "demo" {
-            return Err(format!("platform automation refuses non-demo Deriv account ({})", selection.environment));
-        }
-        let stored = db::broker_accounts::broker_account_secrets(db.pool(), user_id, row.id)
-            .await
-            .map_err(|e| format!("load Deriv broker secret failed: {e}"))?
-            .ok_or_else(|| "Deriv broker secret not found".to_string())?;
-        let scope = trading_engine::SecretScope::new(user_id, &stored.venue);
-        let credentials = vault
-            .open_credentials(
-                &scope,
-                &trading_engine::SealedCredentials {
-                    key_ciphertext: stored.key_ciphertext,
-                    secret_ciphertext: stored.secret_ciphertext,
-                    kek_fingerprint: stored.kek_fingerprint,
-                },
-            )
-            .map_err(|e| format!("open Deriv broker secret failed: {e}"))?;
-        (selection.account_id, selection.currency, selection.environment, credentials.key().to_string())
-    };
+    let resolved = resolve_platform_deriv_account(
+        state,
+        selected_account_id,
+        selected_environment,
+        broker_account_ref,
+    )
+    .await?;
+    let account_id = resolved.account_id;
+    let currency = resolved.currency;
+    let environment = resolved.environment;
+    let token = resolved.token;
 
     let code = ::market_data::deriv::code_for_namespaced(symbol)
         .ok_or_else(|| format!("`{symbol}` is not a Deriv instrument"))?;
@@ -3263,6 +4527,64 @@ async fn send_deriv_demo_market_order(
         venue_response,
         filled_at_ns,
         quantity: stake_usd,
+        deriv_account_id: Some(account_id),
+        deriv_environment: Some(environment),
+    })
+}
+
+/// Close one Deriv open contract early at market (sell with price 0).
+async fn close_deriv_contract(
+    state: &AppState,
+    selected_account_id: Option<&str>,
+    selected_environment: Option<&str>,
+    broker_account_ref: Option<&str>,
+    contract_id: u64,
+    stake: f64,
+) -> Result<LiveSendResult, String> {
+    if contract_id == 0 {
+        return Err("invalid Deriv contract id".to_string());
+    }
+    let resolved = resolve_platform_deriv_account(
+        state,
+        selected_account_id,
+        selected_environment,
+        broker_account_ref,
+    )
+    .await?;
+    let expected_currency = if resolved.currency.trim().is_empty() {
+        None
+    } else {
+        Some(resolved.currency.clone())
+    };
+    let gateway = ::market_data::deriv_trade::DerivTradingGateway::from_env();
+    let (verified, sold_for) = gateway
+        .session_checked(
+            &resolved.account_id,
+            &resolved.token,
+            Some(&resolved.environment),
+            expected_currency.as_deref(),
+            |mut session| Box::pin(async move { session.sell(contract_id, 0.0).await }),
+        )
+        .await
+        .map_err(|e| format!("Deriv close contract failed: {e}"))?;
+    let filled_at_ns = chrono::Utc::now().timestamp_nanos_opt();
+    let venue_response = serde_json::json!({
+        "contract_id": contract_id.to_string(),
+        "sold_for": sold_for,
+        "status": "filled",
+        "deriv_environment": verified.environment,
+        "deriv_account_id": verified.account_id,
+        "demo_only": verified.environment != "real",
+        "closed_at_market": true,
+    });
+    Ok(LiveSendResult {
+        status: "filled".to_string(),
+        venue_order_id: Some(contract_id.to_string()),
+        venue_response,
+        filled_at_ns,
+        quantity: stake.max(0.0),
+        deriv_account_id: Some(verified.account_id),
+        deriv_environment: Some(verified.environment),
     })
 }
 
@@ -3356,10 +4678,16 @@ async fn send_live_market_order(
         venue_response,
         filled_at_ns,
         quantity,
+        deriv_account_id: None,
+        deriv_environment: None,
     })
 }
 
-pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::platform_algo::PlatformAlgoBotRow) -> Result<serde_json::Value, ApiError> {
+pub async fn reconcile_live_orders_for_bot(
+    state: &AppState,
+    database: &db::Database,
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+) -> Result<serde_json::Value, ApiError> {
     let rows = db::platform_algo::list_live_orders(database.pool(), bot.id, 100)
         .await
         .map_err(|e| ApiError::internal(format!("list live orders failed: {e}")))?;
@@ -3367,6 +4695,164 @@ pub async fn reconcile_live_orders_for_bot(database: &db::Database, bot: &db::pl
     let mut updated = 0usize;
     let mut errors = Vec::new();
     let mut details = Vec::new();
+
+    if bot.venue.eq_ignore_ascii_case("deriv") {
+        let (snapshot, cached) = match fetch_deriv_snapshot(state, bot, false).await {
+            Ok(v) => v,
+            Err(error) => {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "bot_id": bot.id,
+                    "venue": "deriv",
+                    "checked": 0,
+                    "updated": 0,
+                    "errors": [{"stage": "deriv_snapshot", "error": error}],
+                    "details": [],
+                }));
+            }
+        };
+        let open_by_id: HashMap<u64, &::market_data::deriv_trade::OpenContract> = snapshot
+            .open_contracts
+            .iter()
+            .map(|c| (c.contract_id, c))
+            .collect();
+        let closed_by_id: HashMap<u64, &::market_data::deriv_trade::ClosedContract> = snapshot
+            .closed_contracts
+            .iter()
+            .map(|c| (c.contract_id, c))
+            .collect();
+        for order in rows
+            .into_iter()
+            .filter(|r| r.execution_mode == "live" && !r.live_dry_run)
+        {
+            checked += 1;
+            let contract_id = order
+                .venue_order_id
+                .as_deref()
+                .map(str::to_string)
+                .or_else(|| {
+                    order
+                        .metadata
+                        .get("contract_id")
+                        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                })
+                .and_then(|raw| raw.trim().parse::<u64>().ok());
+            let Some(cid) = contract_id else {
+                details.push(serde_json::json!({
+                    "order_id": order.id,
+                    "client_order_id": order.client_order_id,
+                    "symbol": order.symbol,
+                    "status": order.status,
+                    "error": "missing Deriv contract id",
+                }));
+                continue;
+            };
+            let prev_status = order.status.to_ascii_lowercase();
+            let is_entry = order.action.eq_ignore_ascii_case("entry");
+            let (status, mut venue_response, filled_qty, avg_price, realized_pnl) =
+                if let Some(c) = open_by_id.get(&cid) {
+                    let status = if is_entry { "open" } else { "pending" };
+                    let venue_response = serde_json::json!({
+                        "contract_id": cid.to_string(),
+                        "status": status,
+                        "profit": c.profit,
+                        "profit_percentage": c.profit_percentage,
+                        "current_spot": c.current_spot,
+                        "entry_spot": c.entry_spot.or(c.entry_tick),
+                        "buy_price": c.buy_price,
+                        "is_valid_to_sell": c.is_valid_to_sell,
+                        "reconciled": true,
+                        "source": "deriv_portfolio",
+                        "cached": cached,
+                    });
+                    let filled_qty = if is_entry {
+                        c.buy_price.unwrap_or(order.quantity)
+                    } else {
+                        order.quantity
+                    };
+                    let avg_price = if is_entry {
+                        c.entry_spot.or(c.entry_tick).or(c.buy_price)
+                    } else {
+                        c.current_spot
+                    };
+                    (status, venue_response, filled_qty, avg_price, None)
+                } else if let Some(c) = closed_by_id.get(&cid) {
+                    let status = "filled";
+                    let venue_response = serde_json::json!({
+                        "contract_id": cid.to_string(),
+                        "status": status,
+                        "profit": c.profit,
+                        "profit_percentage": c.profit_percentage,
+                        "entry_spot": c.entry_spot,
+                        "exit_spot": c.exit_spot,
+                        "buy_price": c.buy_price,
+                        "sell_price": c.sell_price,
+                        "sell_time": c.sell_time,
+                        "reconciled": true,
+                        "source": "deriv_profit_table",
+                        "cached": cached,
+                    });
+                    let filled_qty = c.buy_price.unwrap_or(order.quantity);
+                    let avg_price = if is_entry {
+                        c.entry_spot.or(c.buy_price)
+                    } else {
+                        c.exit_spot.or(c.sell_price)
+                    };
+                    let realized_pnl = if is_entry { None } else { c.profit };
+                    (status, venue_response, filled_qty, avg_price, realized_pnl)
+                } else {
+                    let status = "unknown";
+                    let venue_response = serde_json::json!({
+                        "contract_id": cid.to_string(),
+                        "status": status,
+                        "reconciled": true,
+                        "source": "deriv",
+                        "note": "contract not found in open portfolio or profit table",
+                    });
+                    (status, venue_response, order.quantity, None, None)
+                };
+            venue_response["deriv_environment"] = serde_json::json!(snapshot.environment.as_str());
+            venue_response["deriv_account_id"] = serde_json::json!(snapshot.account_id.as_str());
+            if let Err(e) = db::platform_algo::update_order_reconcile_state(
+                database.pool(),
+                order.id,
+                status,
+                Some(&cid.to_string()),
+                venue_response,
+                filled_qty,
+                avg_price,
+                None,
+            )
+            .await
+            {
+                errors.push(serde_json::json!({"order_id": order.id, "error": format!("update failed: {e}")}));
+            } else {
+                updated += 1;
+                details.push(serde_json::json!({
+                    "order_id": order.id,
+                    "client_order_id": order.client_order_id,
+                    "symbol": order.symbol,
+                    "action": order.action,
+                    "side": order.side,
+                    "status": status,
+                    "status_changed": prev_status != status,
+                    "venue_order_id": cid.to_string(),
+                    "filled_qty": filled_qty,
+                    "avg_price": avg_price,
+                    "realized_pnl": realized_pnl,
+                }));
+            }
+        }
+        return Ok(serde_json::json!({
+            "ok": errors.is_empty(),
+            "bot_id": bot.id,
+            "venue": "deriv",
+            "checked": checked,
+            "updated": updated,
+            "errors": errors,
+            "details": details,
+        }));
+    }
 
     // Group by symbol for per-symbol BinanceRest.
     let mut by_symbol: std::collections::BTreeMap<String, Vec<db::platform_algo::PlatformOrderRow>> = std::collections::BTreeMap::new();
@@ -3524,7 +5010,7 @@ pub async fn live_reconcile(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let database = require_db(&state)?;
     let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
-    let result = reconcile_live_orders_for_bot(&database, &bot).await?;
+    let result = reconcile_live_orders_for_bot(&state, &database, &bot).await?;
     Ok(Json(result))
 }
 
@@ -3629,6 +5115,115 @@ pub async fn live_account_snapshot(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let database = require_db(&state)?;
     let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    if bot.venue.eq_ignore_ascii_case("deriv") {
+        let (snapshot, cached) = fetch_deriv_snapshot(&state, &bot, true)
+            .await
+            .map_err(|e| ApiError::internal(e))?;
+        let equity = snapshot.balance + snapshot.open_pnl;
+        let balances_json = serde_json::json!({
+            "currency": snapshot.currency.as_deref(),
+            "balance": snapshot.balance,
+            "equity": equity,
+            "open_pnl": snapshot.open_pnl,
+            "open_stake": snapshot.open_stake,
+            "account_id": snapshot.account_id.as_str(),
+            "environment": snapshot.environment.as_str(),
+        });
+        let open_positions = db::platform_algo::list_open_positions(database.pool(), bot.id)
+            .await
+            .map_err(|e| ApiError::internal(format!("list open positions failed: {e}")))?;
+        let venue_open_ids: HashSet<u64> = snapshot
+            .open_contracts
+            .iter()
+            .map(|c| c.contract_id)
+            .collect();
+        let mut drift = Vec::new();
+        for p in &open_positions {
+            let contract_id = p
+                .metadata
+                .get("contract_id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+            if let Some(cid) = contract_id {
+                if !venue_open_ids.contains(&cid) {
+                    drift.push(serde_json::json!({
+                        "symbol": p.symbol,
+                        "type": "missing_deriv_contract",
+                        "contract_id": cid.to_string(),
+                    }));
+                }
+            }
+        }
+        let has_drift = !drift.is_empty();
+        let positions_json = serde_json::json!(&open_positions);
+        let drift_json = serde_json::json!(&drift);
+        let snapshot_id = db::platform_algo::insert_account_snapshot(
+            database.pool(),
+            bot.id,
+            &bot.venue,
+            balances_json.clone(),
+            positions_json,
+            drift_json,
+            has_drift,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("insert snapshot failed: {e}")))?;
+        let pause_on_drift = req.pause_on_drift.unwrap_or(true);
+        let mut paused = false;
+        if has_drift && pause_on_drift {
+            let _ = db::platform_algo::update_bot_operational(
+                database.pool(),
+                bot.id,
+                None,
+                Some("paused"),
+                Some(true),
+            )
+            .await;
+            paused = true;
+        }
+        let _ = db::platform_algo::record_operator_action(
+            database.pool(),
+            Some(bot.id),
+            "platform-admin",
+            "account_snapshot",
+            serde_json::json!({
+                "has_drift": has_drift,
+                "paused": paused,
+                "drift_count": drift.len(),
+                "venue": "deriv",
+                "account_id": snapshot.account_id.as_str(),
+                "environment": snapshot.environment.as_str(),
+                "cached": cached,
+            }),
+        )
+        .await;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "bot_id": bot.id,
+            "venue": "deriv",
+            "snapshot_id": snapshot_id,
+            "has_drift": has_drift,
+            "paused_on_drift": paused,
+            "balances": balances_json,
+            "drift": drift,
+            "open_contracts": snapshot.open_contracts.len(),
+            "account_sync": {
+                "source": "deriv_account",
+                "account_id": snapshot.account_id.as_str(),
+                "environment": snapshot.environment.as_str(),
+                "currency": snapshot.currency.as_deref(),
+                "balance": snapshot.balance,
+                "equity": equity,
+                "open_pnl": snapshot.open_pnl,
+                "open_stake": snapshot.open_stake,
+                "realized_pnl": snapshot.realized_pnl,
+                "open_contracts": snapshot.open_contracts.len(),
+                "closed_contracts": snapshot.closed_contracts.len(),
+                "fetched_at_ns": snapshot.fetched_at_ns,
+                "cached": cached,
+                "warnings": snapshot.warnings.as_slice(),
+            },
+        })));
+    }
     let creds = trading_engine::ExchangeCredentials::from_env("BINANCE")
         .map_err(|e| ApiError::internal(format!("credentials unavailable: {e}")))?;
     let base_url = trading_engine::binance_base_url();

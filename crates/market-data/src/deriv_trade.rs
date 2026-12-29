@@ -213,6 +213,44 @@ pub struct OpenContract {
     pub limit_order: Option<LimitOrder>,
 }
 
+impl OpenContract {
+    /// Best-effort Deriv instrument code (`R_75`) for this open contract.
+    #[must_use]
+    pub fn resolved_symbol_code(&self) -> Option<String> {
+        contract_code_from_parts(
+            self.symbol.as_deref(),
+            self.longcode.as_deref(),
+            self.display_name.as_deref(),
+        )
+    }
+
+    /// Best-effort namespaced platform symbol (`DERIV:Volatility 75`).
+    #[must_use]
+    pub fn resolved_namespaced_symbol(&self) -> Option<String> {
+        self.resolved_symbol_code()
+            .and_then(|code| crate::deriv::namespaced_symbol_for(&code))
+    }
+
+    /// Contract direction: `buy` for MULTUP/CALL, `sell` for MULTDOWN/PUT.
+    #[must_use]
+    pub fn direction(&self) -> Option<&'static str> {
+        contract_direction(self.contract_type.as_deref())
+    }
+}
+
+/// Map a Deriv contract type to the platform's order side label.
+#[must_use]
+pub fn contract_direction(contract_type: Option<&str>) -> Option<&'static str> {
+    let upper = contract_type?.trim().to_ascii_uppercase();
+    if upper.starts_with("MULTUP") || upper.starts_with("CALL") || upper == "UP" {
+        Some("buy")
+    } else if upper.starts_with("MULTDOWN") || upper.starts_with("PUT") || upper == "DOWN" {
+        Some("sell")
+    } else {
+        None
+    }
+}
+
 /// Limit orders attached to an open contract.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 pub struct LimitOrder {
@@ -240,6 +278,128 @@ pub struct LimitOrderLevel {
     /// Order id/reference when present.
     #[serde(default)]
     pub order_date: Option<i64>,
+}
+
+/// One closed contract from Deriv's `profit_table` history.
+///
+/// Every monetary/timing field is optional because Deriv's table shape varies
+/// across account types and API revisions; identity (`contract_id`) is required.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ClosedContract {
+    /// The venue's contract id.
+    #[serde(deserialize_with = "deserialize_u64_flexible")]
+    pub contract_id: u64,
+    /// Stake paid to open the contract.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub buy_price: Option<f64>,
+    /// Value returned when the contract closed.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub sell_price: Option<f64>,
+    /// Realized profit/loss in account currency.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub profit: Option<f64>,
+    /// Payout reported by the venue, when present.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub payout: Option<f64>,
+    /// Profit as a percentage of stake, when reported.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub profit_percentage: Option<f64>,
+    /// Purchase time, unix seconds.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub purchase_time: Option<i64>,
+    /// Close/sale time, unix seconds (`sale_time` in some replies).
+    #[serde(default, alias = "sale_time", deserialize_with = "deserialize_optional_i64")]
+    pub sell_time: Option<i64>,
+    /// `MULTUP`, `MULTDOWN`, or another venue contract type.
+    #[serde(default)]
+    pub contract_type: Option<String>,
+    /// Venue symbol code when reported explicitly.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// Compact venue contract code (often embeds the instrument code).
+    #[serde(default)]
+    pub shortcode: Option<String>,
+    /// Human-readable contract description.
+    #[serde(default)]
+    pub longcode: Option<String>,
+    /// Account currency.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Underlying spot at entry, when the venue includes it in the table.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub entry_spot: Option<f64>,
+    /// Underlying spot at exit, when the venue includes it in the table.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub exit_spot: Option<f64>,
+    /// Transaction action (`buy` / `sell`) when the venue reports one row per side.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Cash amount moved by this row (debit on buy, credit on sell).
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
+    pub amount: Option<f64>,
+    /// Transaction time (unix seconds) on statement-style rows.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub date: Option<i64>,
+}
+
+impl ClosedContract {
+    /// Best-effort Deriv instrument code (`R_75`) for this closed contract.
+    #[must_use]
+    pub fn resolved_symbol_code(&self) -> Option<String> {
+        contract_code_from_parts(
+            self.symbol.as_deref(),
+            self.shortcode.as_deref(),
+            self.longcode.as_deref(),
+        )
+    }
+
+    /// Best-effort namespaced platform symbol (`DERIV:Volatility 75`).
+    #[must_use]
+    pub fn resolved_namespaced_symbol(&self) -> Option<String> {
+        self.resolved_symbol_code()
+            .and_then(|code| crate::deriv::namespaced_symbol_for(&code))
+    }
+}
+
+/// Resolve a Deriv instrument code from a contract's symbol/shortcode/longcode.
+fn contract_code_from_parts(
+    symbol: Option<&str>,
+    shortcode: Option<&str>,
+    longcode: Option<&str>,
+) -> Option<String> {
+    for raw in [symbol, shortcode, longcode].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(instrument) = crate::deriv::DERIV_INSTRUMENTS
+            .iter()
+            .find(|i| i.code.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(instrument.code.to_string());
+        }
+        if let Some(code) = crate::deriv::code_for(trimmed) {
+            return Some(code.to_string());
+        }
+    }
+    // Fall back to the longest known code/display-name substring found in the
+    // venue text. Longest wins so "Volatility 75 (1s)" is not matched as
+    // "Volatility 75".
+    let mut best: Option<(usize, &'static str)> = None;
+    for raw in [symbol, shortcode, longcode].into_iter().flatten() {
+        let haystack = raw.to_ascii_lowercase();
+        for instrument in crate::deriv::DERIV_INSTRUMENTS {
+            for needle in [instrument.code, instrument.symbol] {
+                let needle_l = needle.to_ascii_lowercase();
+                if haystack.contains(&needle_l)
+                    && best.is_none_or(|(best_len, _)| needle_l.len() > best_len)
+                {
+                    best = Some((needle_l.len(), instrument.code));
+                }
+            }
+        }
+    }
+    best.map(|(_, code)| code.to_string())
 }
 
 /// Accept an optional contract id encoded as a JSON number or decimal string.
@@ -333,6 +493,7 @@ struct TradeResponse {
     balance: Option<serde_json::Value>,
     portfolio: Option<serde_json::Value>,
     proposal_open_contract: Option<serde_json::Value>,
+    profit_table: Option<serde_json::Value>,
     sell: Option<serde_json::Value>,
     error: Option<TradeError>,
 }
@@ -812,6 +973,50 @@ impl<'a> TradingSession<'a> {
             out.push(serde_json::from_value(c).map_err(|e| {
                 MarketDataError::Normalization(format!("deriv contract shape: {e}"))
             })?);
+        }
+        Ok(out)
+    }
+
+    /// Closed contract history from Deriv's `profit_table`.
+    ///
+    /// # Errors
+    /// As [`DerivTradingGateway::otp_url`].
+    pub async fn profit_table(&mut self, limit: u32) -> Result<Vec<ClosedContract>, MarketDataError> {
+        let id = self.req_id();
+        let body = serde_json::json!({
+            "profit_table": 1,
+            "description": 1,
+            "limit": limit.clamp(1, 1000),
+            "sort": "DESC",
+            "req_id": id,
+        });
+        let reply = self.gateway.call(&mut self.socket, body).await?;
+        let p = reply.profit_table.ok_or_else(|| {
+            MarketDataError::Normalization("deriv profit_table reply missing".to_string())
+        })?;
+        let transactions = p
+            .get("transactions")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(transactions.len());
+        for tx in transactions {
+            // Statement/profit-table replies include non-contract cash rows
+            // (deposits, withdrawals, adjustments) that have no contract id.
+            let has_contract = tx
+                .get("contract_id")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+            if !has_contract {
+                continue;
+            }
+            match serde_json::from_value::<ClosedContract>(tx) {
+                Ok(contract) => out.push(contract),
+                Err(e) => {
+                    return Err(MarketDataError::Normalization(format!(
+                        "deriv closed contract shape: {e}"
+                    )));
+                }
+            }
         }
         Ok(out)
     }
