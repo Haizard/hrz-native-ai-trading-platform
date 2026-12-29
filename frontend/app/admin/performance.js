@@ -1103,6 +1103,25 @@
     box.append(wrap);
   }
 
+  async function closeDerivPosition(row) {
+    const bot = currentBot();
+    if (!bot || !bot.id) return;
+    const meta = row.metadata || {};
+    const contractId = row.contract_id || meta.contract_id || row.id;
+    if (!contractId) return;
+    const ok = window.confirm(`Close Deriv contract ${contractId} for ${row.symbol || "position"}?`);
+    if (!ok) return;
+    try {
+      await call("/platform/algo/deriv/close", {
+        method: "POST",
+        body: JSON.stringify({ bot_id: bot.id, venue: bot.venue, contract_id: Number(contractId), stake: Number(row.quantity || 0) }),
+      });
+      await refreshStatusAndSelect(bot.id);
+    } catch (err) {
+      window.alert(err.message || "Failed to close contract");
+    }
+  }
+
   function renderOpen(rows) {
     renderTable(
       $("paOpen"),
@@ -1116,6 +1135,7 @@
         { label: "Stop", cls: "num" },
         { label: "Target", cls: "num" },
         "Opened",
+        "Action",
       ],
       rows,
       "No open positions.",
@@ -1139,6 +1159,19 @@
         tr.append(cell(price(row.stop_loss), "num"));
         tr.append(cell(price(row.take_profit), "num"));
         tr.append(cell(fmtTime(row.opened_at), "mono dim"));
+        const action = cell("");
+        const bot = currentBot();
+        const contractId = row.contract_id || meta.contract_id || (String(row.id || "").match(/^\d+$/) ? row.id : null);
+        if (bot && String(bot.venue || "").toLowerCase() === "deriv" && contractId) {
+          const btn = make("button", "pa-ghost", "Close");
+          btn.type = "button";
+          btn.style.padding = "4px 8px";
+          btn.addEventListener("click", () => { void closeDerivPosition(row); });
+          action.append(btn);
+        } else {
+          action.append(make("span", "pa-sub", "-"));
+        }
+        tr.append(action);
       }
     );
   }

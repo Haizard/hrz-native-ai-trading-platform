@@ -376,6 +376,30 @@ fn parse_ladder(s: &str) -> Result<Vec<Timeframe>, ApiError> {
     Ok(ladder)
 }
 
+fn normalize_loaded_candle_symbol(requested: &str, candles: &mut [analytics_core::types::Candle]) {
+    if candles.is_empty() {
+        return;
+    }
+    let requested_deriv_code = ::market_data::deriv::code_for_namespaced(requested)
+        .map(str::to_string)
+        .or_else(|| ::market_data::deriv::code_for(requested).map(str::to_string));
+    for candle in candles.iter_mut() {
+        if candle.symbol == requested {
+            continue;
+        }
+        let same_deriv = requested_deriv_code.as_ref().is_some_and(|code| {
+            ::market_data::deriv::code_for_namespaced(&candle.symbol)
+                .map(|c| c == code)
+                .or_else(|| ::market_data::deriv::code_for(&candle.symbol).map(|c| c == code))
+                .unwrap_or(false)
+        });
+        let case_only = candle.symbol.eq_ignore_ascii_case(requested);
+        if same_deriv || case_only {
+            candle.symbol = requested.to_string();
+        }
+    }
+}
+
 async fn load_series(
     state: &AppState,
     symbol: &str,
@@ -386,7 +410,7 @@ async fn load_series(
     let mut series = Vec::new();
     for tf in ladder {
         let from = now_ns.saturating_sub(tf.nanos().saturating_mul(lookback as i64 + 2));
-        let window = state
+        let mut window = state
             .windows
             .candles(symbol, *tf, from, now_ns)
             .await
@@ -395,6 +419,7 @@ async fn load_series(
                     "failed to load candles for {symbol} {tf:?}: {e}"
                 ))
             })?;
+        normalize_loaded_candle_symbol(symbol, &mut window.candles);
         series.push((*tf, window.candles));
     }
     // Auxiliary frames feed APA and Alchemist without changing the bot ladder.
@@ -402,7 +427,8 @@ async fn load_series(
         if series.iter().any(|(existing, _)| *existing == tf) { continue; }
         let bars = if tf == Timeframe::W1 { 120 } else { lookback.clamp(120, 500) };
         let from = now_ns.saturating_sub(tf.nanos().saturating_mul(bars as i64 + 2));
-        if let Ok(window) = state.windows.candles_capped(symbol, tf, from, now_ns, bars).await {
+        if let Ok(mut window) = state.windows.candles_capped(symbol, tf, from, now_ns, bars).await {
+            normalize_loaded_candle_symbol(symbol, &mut window.candles);
             series.push((tf, window.candles));
         }
     }
@@ -5674,6 +5700,58 @@ async fn web_search_snippets(query: &str, limit: usize) -> Vec<String> {
         }
     }
     snippets
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DerivCloseRequest {
+    pub bot_id: Option<uuid::Uuid>,
+    pub venue: Option<String>,
+    pub contract_id: u64,
+    pub stake: Option<f64>,
+}
+
+/// `POST /platform/algo/deriv/close` - manually close a Deriv contract for the active platform bot.
+pub async fn deriv_close_contract(
+    State(state): State<AppState>,
+    _admin: PlatformAdmin,
+    Json(req): Json<DerivCloseRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let database = require_db(&state)?;
+    let bot = resolve_bot(&database, req.bot_id, req.venue.as_deref()).await?;
+    if !bot.venue.eq_ignore_ascii_case("deriv") {
+        return Err(ApiError::bad_request("NOT_DERIV_BOT", "selected bot is not a Deriv bot"));
+    }
+    let result = close_deriv_contract(
+        &state,
+        bot.deriv_account_id.as_deref(),
+        bot.deriv_environment.as_deref(),
+        bot.broker_account_ref.as_deref(),
+        req.contract_id,
+        req.stake.unwrap_or(0.0),
+    )
+    .await
+    .map_err(|e| ApiError::bad_request("DERIV_CLOSE_FAILED", e))?;
+    invalidate_deriv_snapshot_cache(&bot);
+    notify_platform_algo_telegram(format!(
+        "Platform algo manual close\nbot={} {}\ncontract_id={} sold_for={}",
+        bot.name,
+        bot.venue,
+        req.contract_id,
+        result.venue_response.get("sold_for").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    ));
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bot_id": bot.id,
+        "contract_id": req.contract_id,
+        "result": {
+            "status": result.status,
+            "venue_order_id": result.venue_order_id,
+            "filled_at_ns": result.filled_at_ns,
+            "deriv_account_id": result.deriv_account_id,
+            "deriv_environment": result.deriv_environment,
+            "venue_response": result.venue_response,
+        }
+    })))
 }
 
 /// `POST /platform/algo/edge-research` - LLM-assisted edge/strategy research.

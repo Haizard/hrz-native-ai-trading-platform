@@ -481,6 +481,10 @@ pub fn router(state: AppState) -> Router {
             "/platform/algo/edge-research",
             post(platform_algo_routes::edge_research),
         )
+        .route(
+            "/platform/algo/deriv/close",
+            post(platform_algo_routes::deriv_close_contract),
+        )
         .route("/platform/algo/runs", get(platform_algo_routes::runs))
         .route(
             "/platform/algo/decisions",
