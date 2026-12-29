@@ -2961,62 +2961,94 @@ async fn send_deriv_demo_market_order(
     if !stake_usd.is_finite() || stake_usd <= 0.0 {
         return Err("invalid Deriv stake".to_string());
     }
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| "database unavailable for Deriv platform execution".to_string())?;
-    let vault = state
-        .vault
-        .as_ref()
-        .ok_or_else(|| "BROKER_KEK is not set for Deriv platform execution".to_string())?;
-    let user_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_USER_ID")
-        .map_err(|_| "PLATFORM_ALGO_DERIV_DEMO_USER_ID not set".to_string())?;
-    let broker_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID")
+
+    // Preferred simple setup: one PAT env. We discover accounts and auto-pick a
+    // demo account (or a requested account if explicitly provided). No DB user/broker IDs.
+    let pat = std::env::var("PLATFORM_ALGO_DERIV_PAT")
         .ok()
-        .or_else(|| broker_account_ref.map(str::to_string))
-        .ok_or_else(|| "PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID not set".to_string())?;
-    let user_id = uuid::Uuid::parse_str(user_id_raw.trim()).map_err(|e| format!("invalid PLATFORM_ALGO_DERIV_DEMO_USER_ID: {e}"))?;
-    let broker_id = uuid::Uuid::parse_str(broker_id_raw.trim()).map_err(|e| format!("invalid Deriv broker account id: {e}"))?;
-    let row = db::broker_accounts::get_broker_account(db.pool(), user_id, broker_id)
-        .await
-        .map_err(|e| format!("load Deriv broker account failed: {e}"))?
-        .ok_or_else(|| "configured Deriv broker account not found".to_string())?;
-    if row.venue != "deriv" {
-        return Err("configured broker account is not a Deriv account".to_string());
-    }
-    if row.status != "verified" {
-        return Err(format!("configured Deriv broker account status is {}", row.status));
-    }
-    let selection = crate::broker_routes::resolve_deriv_selection(&row.permissions, None)
-        .map_err(|e| format!("Deriv account selection invalid: {}", e.message()))?;
-    if selection.environment != "demo" {
-        return Err(format!("platform automation refuses non-demo Deriv account ({})", selection.environment));
-    }
-    let stored = db::broker_accounts::broker_account_secrets(db.pool(), user_id, row.id)
-        .await
-        .map_err(|e| format!("load Deriv broker secret failed: {e}"))?
-        .ok_or_else(|| "Deriv broker secret not found".to_string())?;
-    let scope = trading_engine::SecretScope::new(user_id, &stored.venue);
-    let credentials = vault
-        .open_credentials(
-            &scope,
-            &trading_engine::SealedCredentials {
-                key_ciphertext: stored.key_ciphertext,
-                secret_ciphertext: stored.secret_ciphertext,
-                kek_fingerprint: stored.kek_fingerprint,
-            },
-        )
-        .map_err(|e| format!("open Deriv broker secret failed: {e}"))?;
+        .or_else(|| std::env::var("DERIV_API_TOKEN").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let (account_id, currency, environment, token) = if let Some(pat) = pat {
+        let discovered = ::market_data::deriv::DerivClient::from_env()
+            .accounts(&pat)
+            .await
+            .map_err(|e| format!("Deriv account discovery failed: {e}"))?;
+        let requested = std::env::var("PLATFORM_ALGO_DERIV_ACCOUNT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let chosen = if let Some(req) = requested.as_deref() {
+            discovered.iter().find(|a| a.account_id == req)
+                .ok_or_else(|| format!("requested Deriv account {req} not found for PAT"))?
+        } else {
+            discovered.iter().find(|a| a.is_demo())
+                .or_else(|| discovered.first())
+                .ok_or_else(|| "Deriv PAT has no accounts".to_string())?
+        };
+        let env = if chosen.is_demo() { "demo".to_string() } else { "real".to_string() };
+        if env != "demo" && std::env::var("PLATFORM_ALGO_DERIV_ALLOW_REAL").ok().as_deref() != Some("true") {
+            return Err(format!("platform automation refuses non-demo Deriv account ({env}); set PLATFORM_ALGO_DERIV_ALLOW_REAL=true only if you intentionally want real"));
+        }
+        (chosen.account_id.clone(), chosen.currency.clone().unwrap_or_else(|| "USD".to_string()), env, pat)
+    } else {
+        let db = state
+            .db
+            .as_ref()
+            .ok_or_else(|| "database unavailable for Deriv platform execution".to_string())?;
+        let vault = state
+            .vault
+            .as_ref()
+            .ok_or_else(|| "BROKER_KEK is not set for Deriv platform execution".to_string())?;
+        let user_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_USER_ID")
+            .map_err(|_| "Set PLATFORM_ALGO_DERIV_PAT (recommended) or PLATFORM_ALGO_DERIV_DEMO_USER_ID+BROKER_ACCOUNT_ID".to_string())?;
+        let broker_id_raw = std::env::var("PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID")
+            .ok()
+            .or_else(|| broker_account_ref.map(str::to_string))
+            .ok_or_else(|| "PLATFORM_ALGO_DERIV_DEMO_BROKER_ACCOUNT_ID not set".to_string())?;
+        let user_id = uuid::Uuid::parse_str(user_id_raw.trim()).map_err(|e| format!("invalid PLATFORM_ALGO_DERIV_DEMO_USER_ID: {e}"))?;
+        let broker_id = uuid::Uuid::parse_str(broker_id_raw.trim()).map_err(|e| format!("invalid Deriv broker account id: {e}"))?;
+        let row = db::broker_accounts::get_broker_account(db.pool(), user_id, broker_id)
+            .await
+            .map_err(|e| format!("load Deriv broker account failed: {e}"))?
+            .ok_or_else(|| "configured Deriv broker account not found".to_string())?;
+        if row.venue != "deriv" {
+            return Err("configured broker account is not a Deriv account".to_string());
+        }
+        if row.status != "verified" {
+            return Err(format!("configured Deriv broker account status is {}", row.status));
+        }
+        let selection = crate::broker_routes::resolve_deriv_selection(&row.permissions, None)
+            .map_err(|e| format!("Deriv account selection invalid: {}", e.message()))?;
+        if selection.environment != "demo" {
+            return Err(format!("platform automation refuses non-demo Deriv account ({})", selection.environment));
+        }
+        let stored = db::broker_accounts::broker_account_secrets(db.pool(), user_id, row.id)
+            .await
+            .map_err(|e| format!("load Deriv broker secret failed: {e}"))?
+            .ok_or_else(|| "Deriv broker secret not found".to_string())?;
+        let scope = trading_engine::SecretScope::new(user_id, &stored.venue);
+        let credentials = vault
+            .open_credentials(
+                &scope,
+                &trading_engine::SealedCredentials {
+                    key_ciphertext: stored.key_ciphertext,
+                    secret_ciphertext: stored.secret_ciphertext,
+                    kek_fingerprint: stored.kek_fingerprint,
+                },
+            )
+            .map_err(|e| format!("open Deriv broker secret failed: {e}"))?;
+        (selection.account_id, selection.currency, selection.environment, credentials.key().to_string())
+    };
+
     let code = ::market_data::deriv::code_for_namespaced(symbol)
         .ok_or_else(|| format!("`{symbol}` is not a Deriv instrument"))?;
     let mut adapter = trading_engine::deriv::DerivAdapter::new(
         ::market_data::deriv_trade::DerivTradingGateway::from_env(),
-        selection.account_id,
-        credentials.key().to_string(),
+        account_id,
+        token,
         code,
-        selection.currency,
+        currency,
     )
-    .with_environment(selection.environment.clone());
+    .with_environment(environment.clone());
     let order = trading_engine::OrderRequest {
         client_order_id: client_order_id.to_string(),
         symbol: symbol.to_string(),
