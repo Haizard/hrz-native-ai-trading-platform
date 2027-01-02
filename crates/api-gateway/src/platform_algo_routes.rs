@@ -4572,6 +4572,21 @@ async fn send_deriv_demo_market_order(
         currency,
     )
     .with_environment(environment.clone());
+    // Deriv publishes a per-instrument multiplier ladder (Volatility 100
+    // accepts 40/100/... not 50; Volatility 50 starts at 80). Resolve the
+    // adapter's configured rung against the venue's list before placing the
+    // proposal so a wrong default cannot silently reject every entry.
+    let leverage = match ::market_data::deriv::DerivClient::from_env()
+        .multiplier_options(code)
+        .await
+    {
+        Ok(options) if !options.is_empty() => ::market_data::deriv::DerivClient::compatible_multiplier(
+            adapter.leverage(),
+            &options,
+        ),
+        _ => adapter.leverage(),
+    };
+    let adapter = adapter.with_leverage(leverage);
     let order = trading_engine::OrderRequest {
         client_order_id: client_order_id.to_string(),
         symbol: symbol.to_string(),
@@ -4593,6 +4608,7 @@ async fn send_deriv_demo_market_order(
         "status": ack.status.as_str(),
         "filled_qty": ack.filled_qty,
         "avg_price": ack.avg_price,
+        "multiplier": leverage,
         "deriv_environment": environment,
         "demo_only": demo_only,
     });

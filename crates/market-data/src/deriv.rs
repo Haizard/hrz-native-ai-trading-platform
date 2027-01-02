@@ -519,6 +519,44 @@ impl DerivClient {
         Ok(range)
     }
 
+    /// Pick the multiplier a venue will accept: the requested rung when the
+    /// instrument lists it, otherwise the closest listed rung (ties go to the
+    /// lower one). Every synthetic has its own ladder -- Volatility 100 lists
+    /// 40/100/... and Volatility 50 lists 80/200/... -- so a hard-coded
+    /// default is rejected on some symbols.
+    #[must_use]
+    pub fn compatible_multiplier(requested: f64, options: &[f64]) -> f64 {
+        let valid: Vec<f64> = options
+            .iter()
+            .copied()
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .collect();
+        if valid.is_empty() {
+            return requested;
+        }
+        if requested.is_finite() && requested > 0.0 {
+            if let Some(exact) = valid.iter().copied().find(|m| (m - requested).abs() < 1e-9) {
+                return exact;
+            }
+            let mut best = valid[0];
+            for option in valid.iter().copied().skip(1) {
+                let option_gap = (option - requested).abs();
+                let best_gap = (best - requested).abs();
+                if option_gap < best_gap - 1e-9
+                    || ((option_gap - best_gap).abs() <= 1e-9 && option < best)
+                {
+                    best = option;
+                }
+            }
+            best
+        } else {
+            valid
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+        }
+    }
+
     /// Fetch historical quote observations for a price-by-tick-activity profile.
     /// Quote observations are counts of published prices, not executed trades.
     pub async fn quote_history(
@@ -1030,6 +1068,19 @@ pub fn code_for_namespaced(symbol: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatible_multiplier_respects_each_instruments_ladder() {
+        let v75 = [50.0, 100.0, 200.0, 300.0, 500.0];
+        let v100 = [40.0, 100.0, 200.0, 300.0, 400.0];
+        let v50 = [80.0, 200.0, 400.0, 600.0, 800.0];
+        assert_eq!(DerivClient::compatible_multiplier(50.0, &v75), 50.0);
+        assert_eq!(DerivClient::compatible_multiplier(50.0, &v100), 40.0);
+        assert_eq!(DerivClient::compatible_multiplier(50.0, &v50), 80.0);
+        assert_eq!(DerivClient::compatible_multiplier(150.0, &v100), 100.0);
+        assert_eq!(DerivClient::compatible_multiplier(500.0, &[]), 500.0);
+        assert_eq!(DerivClient::compatible_multiplier(-1.0, &v100), 40.0);
+    }
 
     #[test]
     fn quote_history_response_preserves_observed_price_and_time_pairs() {
