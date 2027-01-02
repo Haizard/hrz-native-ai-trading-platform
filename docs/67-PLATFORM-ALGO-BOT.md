@@ -22,7 +22,7 @@ V1 operating defaults (unless changed):
 - Cadence: every **5 minutes**.
 - Universe: configured liquid watchlist.
 - Ladder (coarsest -> finest): `4h, 1h, 15m, 5m` (add `1d` when available).
-- No LLM in the trading loop.
+- The deterministic pipeline decides. An optional loop LLM (`PLATFORM_ALGO_LLM_ENABLED`) may only veto a deterministic entry or propose one when fusion says `WAIT`; it never overrides a hard gate (kill switch, slave veto, missing data, `NO_TRADE`), never changes sizing/stops/risk limits, and its absence or failure never blocks a run.
 - Default decision on missing/conflicting/low-quality data: `WAIT` / `NO_TRADE`.
 
 ## Architecture
@@ -307,7 +307,7 @@ All adapters must set `vote_eligible=false` for `research_lab` and `kronos`.
 - [ ] Daily loss / max exposure / cooldown enforced before order.
 - [ ] Idempotent order key per `(bot_id,symbol,side,bar_close_ns)`.
 - [ ] Every decision has persisted slave reports + final explanation.
-- [ ] No LLM dependency in scheduler/execution path.
+- [x] No LLM dependency in the scheduler/execution path: the loop model is optional and env-gated, and a failed or missing call leaves the deterministic decision untouched.
 - [ ] Kronos/research-lab cannot vote.
 
 ## Open decisions (need confirmation before phase 4/6)
@@ -317,4 +317,83 @@ All adapters must set `vote_eligible=false` for `research_lab` and `kronos`.
 - Initial watchlist symbols: ______
 - Cadence/ladders per venue: ______
 - Who can pause/kill platform bot (admin role / config only): ______
+
+## Phase 8 - Deterministic hedge legs and the LLM strategy lab
+
+### Hedge legs (paper executor + backtester)
+
+The engine now models a second leg per symbol. A position is either the
+`primary` leg (opened from a master decision) or a `hedge` leg (opened by the
+deterministic hedge rule). `platform_algo::executor::manage_hedge_leg` runs on
+every bar, after the primary decision, in both the paper loop and the backtester:
+
+- It opens **one** opposite-side hedge leg when the primary position is at least
+  `trigger_pct` under water at the bar close (never on the primary's own entry bar,
+  never when a hedge leg already exists for that primary position).
+- Hedge notional is `ratio` x the primary entry notional, capped by
+  `max_position_pct` of current equity.
+- The hedge leg has its own stop/target (`stop_pct`, `target_pct`) and exits on them
+  independently; it is closed at market as soon as the primary leg is gone
+  (`primary_closed`), so a symbol never keeps an orphan leg.
+- Hedge exits are risk-reducing and run even when the bot is paused; opening a hedge
+  leg requires an active paper bot with the kill switch clear.
+- Hedge legs do not consume `max_open_positions` (they reduce exposure) and an
+  orphan hedge blocks a new primary entry on that symbol.
+
+Env (paper bot): `PLATFORM_ALGO_HEDGE_ENABLED`, `PLATFORM_ALGO_HEDGE_TRIGGER_PCT`,
+`PLATFORM_ALGO_HEDGE_RATIO`, `PLATFORM_ALGO_HEDGE_STOP_PCT`,
+`PLATFORM_ALGO_HEDGE_TARGET_PCT`. The rule is **off by default**. A lab-promoted
+candidate stores its execution config on the bot row (`platform_algo_bots.execution`)
+and the run loop prefers it over the environment. A deployment starts from the config
+the bot already runs with (environment defaults overlaid by the stored document) and
+swaps the hedge rule only when the candidate proposed an enabled, in-range one - a
+strategy that needs no hedge never switches hedging off for the whole bot.
+
+Backtest reports now carry `hedge_entries` and `hedge_trades` per split.
+Persistence: `crates/db/migrations/0038_platform_algo_position_legs.sql` adds
+`platform_algo_positions.leg` and replaces the one-open-per-symbol index with a
+one-open-per-(symbol, leg) index.
+
+### LLM strategy lab
+
+`crates/api-gateway/src/platform_algo_lab.rs` runs a full cycle:
+
+1. the loop model invents ideas (`slug`, `name`, `thesis`, search queries, optional hedge parameters);
+2. the platform researches each idea with its own web search (SearXNG via `state.web_search`, DuckDuckGo fallback);
+3. the model turns idea + research into a machine-checkable spec - a rule set
+   (`momentum|rsi|ema_trend|range_position|atr` conditions) or a vetted Pine-lite script;
+4. `platform_algo::adapters::dynamic::validate_spec` rejects anything unsafe;
+5. the deterministic backtester runs the lab candidate **and** the baseline roster on
+   the same chronological train/holdout split;
+6. a survivor must pass the holdout gates **and** not score worse than the baseline;
+7. the row is stored in `platform_algo_lab_slaves` and, for a paper bot with
+   `PLATFORM_ALGO_LAB_AUTO_APPLY_PAPER=true`, deployed as a runtime-registered slave.
+
+The model only proposes. It cannot place an order, change risk limits, or bypass a
+gate; live deployment additionally requires `PLATFORM_ALGO_LAB_AUTO_APPLY_LIVE=true`
+plus every live gate (`ensure_promotion_allowed`).
+
+Details that decide whether a deployment is sane:
+
+- The candidate is backtested under the execution config the bot really runs with
+  (environment defaults overlaid by `platform_algo_bots.execution`), so the holdout
+  verdict matches what the bot will actually do.
+- A hedge proposal is applied only when it is enabled and every parameter is in
+  range; an absent, disabled or out-of-range proposal keeps the bot's current rule.
+- `promote` and `retire` act on the bot recorded in the row's `origin.bot_id`, not on
+  whichever bot happens to be active, so a strategy cannot land on the wrong bot.
+- A Pine-lite slave reads direction from the entry intents recorded on the most recent
+  bar only, which is why the spec prompt asks for a state condition (`fast > slow`)
+  rather than a one-off event such as `ta.crossover`.
+
+Env: `PLATFORM_ALGO_LAB_MAX_IDEAS`, `PLATFORM_ALGO_LAB_MIN_HOLDOUT_TRADES`,
+`PLATFORM_ALGO_LAB_MIN_HOLDOUT_RETURN_PCT`, `PLATFORM_ALGO_LAB_MAX_HOLDOUT_DRAWDOWN_PCT`,
+`PLATFORM_ALGO_LAB_MIN_COMBINED_RETURN_PCT`, `PLATFORM_ALGO_LAB_AUTO_APPLY_PAPER`,
+`PLATFORM_ALGO_LAB_AUTO_APPLY_LIVE`, `PLATFORM_ALGO_LAB_SEARCH`,
+`PLATFORM_ALGO_LAB_LOOKBACK_BARS`, `PLATFORM_ALGO_LAB_TRAIN_FRACTION`,
+`PLATFORM_ALGO_LAB_MIN_COMPLETED_CANDLES`.
+
+Routes: `POST /platform/algo/lab/run`, `GET /platform/algo/lab/slaves`,
+`POST /platform/algo/lab/slaves/{id}/promote`, `POST /platform/algo/lab/slaves/{id}/retire`.
+The autonomous scheduler calls the same cycle after its existing search job.
 

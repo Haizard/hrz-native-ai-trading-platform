@@ -81,6 +81,33 @@ pub fn analyze_symbol_with_research(
     research: Option<&crate::runner::ResearchInputs>,
     metrics: Option<&Registry>,
 ) -> MasterDecision {
+    analyze_symbol_with_research_and_slaves(
+        config,
+        symbol,
+        as_of_ns,
+        series,
+        trades_by_timeframe,
+        econ_events,
+        research,
+        Vec::new(),
+        metrics,
+    )
+}
+
+/// The same analysis with runtime-registered slaves added to the built-in
+/// roster (see `adapters::dynamic`).
+#[must_use]
+pub fn analyze_symbol_with_research_and_slaves(
+    config: &PlatformBotConfig,
+    symbol: &str,
+    as_of_ns: i64,
+    series: &[(Timeframe, Vec<Candle>)],
+    trades_by_timeframe: &[(Timeframe, Vec<Trade>)],
+    econ_events: &[ConceptEvent],
+    research: Option<&crate::runner::ResearchInputs>,
+    extra_slaves: Vec<Box<dyn crate::runner::Slave>>,
+    metrics: Option<&Registry>,
+) -> MasterDecision {
     if series.is_empty() {
         let decision = MasterDecision::no_trade(symbol, as_of_ns, "no candle series");
         if let Some(registry) = metrics {
@@ -127,7 +154,8 @@ pub fn analyze_symbol_with_research(
         research,
     };
 
-    let slaves = adapters::default_slaves();
+    let mut slaves = adapters::default_slaves();
+    slaves.extend(extra_slaves);
     let reports = if let Some(registry) = metrics {
         run_slaves_observed(
             &slaves,

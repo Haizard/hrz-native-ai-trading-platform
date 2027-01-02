@@ -10,11 +10,64 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{BotMode, BotStatus, PlatformBotConfig};
 use crate::master::{MasterDecision, TradeDecision};
-use crate::portfolio::{ClosedTrade, OpenPosition, Portfolio, PositionSide};
+use crate::portfolio::{ClosedTrade, OpenPosition, Portfolio, PositionLeg, PositionSide};
 use crate::slave::{SlaveDirection, SlaveReport};
 
 /// Default paper capital when a bot row has none configured.
 pub const DEFAULT_PAPER_CAPITAL: f64 = 10_000.0;
+
+/// Deterministic protective hedge rule for an open primary position.
+///
+/// The rule is deliberately small and fully deterministic so the backtester
+/// can decide whether a candidate is worth trading: when a primary position
+/// has moved against itself by at least `trigger_pct`, one opposite-side hedge
+/// leg is opened at `ratio` of the primary entry notional. The hedge leg has
+/// its own stop/target, exits on them independently, and is closed at market
+/// once the primary leg is gone. At most one hedge leg can exist per primary
+/// position. Disabled by default, so a bot that never opts in behaves exactly
+/// as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HedgeRule {
+    /// Master switch.
+    pub enabled: bool,
+    /// Adverse excursion from the primary entry, in percent, that arms the hedge.
+    pub trigger_pct: f64,
+    /// Hedge notional as a fraction of the primary entry notional, in (0, 1].
+    pub ratio: f64,
+    /// Hedge stop distance in percent from the hedge entry.
+    pub stop_pct: f64,
+    /// Hedge target distance in percent from the hedge entry.
+    pub target_pct: f64,
+}
+
+impl Default for HedgeRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_pct: 0.6,
+            ratio: 0.5,
+            stop_pct: 1.0,
+            target_pct: 1.5,
+        }
+    }
+}
+
+impl HedgeRule {
+    /// Whether the rule is switched on and every parameter is usable.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        self.enabled
+            && self.trigger_pct.is_finite()
+            && self.trigger_pct > 0.0
+            && self.ratio.is_finite()
+            && self.ratio > 0.0
+            && self.ratio <= 1.0
+            && self.stop_pct.is_finite()
+            && self.stop_pct > 0.0
+            && self.target_pct.is_finite()
+            && self.target_pct > 0.0
+    }
+}
 
 /// Paper fill assumptions and fallback bracket distances.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -27,6 +80,9 @@ pub struct PaperExecutionConfig {
     pub default_stop_pct: f64,
     /// Fallback target distance in percent when no valid setup bracket exists.
     pub default_target_pct: f64,
+    /// Deterministic hedge rule applied to open primary positions.
+    #[serde(default)]
+    pub hedge: HedgeRule,
 }
 
 impl Default for PaperExecutionConfig {
@@ -36,6 +92,7 @@ impl Default for PaperExecutionConfig {
             slippage_bps: 2.0,
             default_stop_pct: 1.0,
             default_target_pct: 2.0,
+            hedge: HedgeRule::default(),
         }
     }
 }
@@ -131,6 +188,9 @@ pub struct OrderIntent {
     pub reason: String,
     /// Fill timestamp, unix ns.
     pub filled_at_ns: i64,
+    /// Which leg of the symbol's exposure this order belongs to.
+    #[serde(default)]
+    pub leg: PositionLeg,
 }
 
 /// Outcome status of executing one master decision.
@@ -215,6 +275,11 @@ pub fn execute_paper_decision(
             portfolio, config, exec, bot_key, decision, bar, now_ns, &position,
         );
     }
+    // A hedge leg without its primary is closed by `manage_hedge_leg` in the
+    // same bar; until then no new directional entry may stack on top of it.
+    if portfolio.hedge_for(&symbol).is_some() {
+        return ExecutionOutcome::blocked("hedge leg still open for symbol");
+    }
 
     if config.mode != BotMode::Paper {
         return ExecutionOutcome::blocked("live mode is not enabled (paper only)");
@@ -240,7 +305,7 @@ pub fn execute_paper_decision(
         }
     }
 
-    if portfolio.open_count() >= config.risk.max_open_positions as usize {
+    if portfolio.primary_open_count() >= config.risk.max_open_positions as usize {
         return ExecutionOutcome::blocked("max open positions reached");
     }
 
@@ -297,6 +362,7 @@ pub fn execute_paper_decision(
         take_profit,
         entry_fee: fee,
         opened_at_ns: now_ns,
+        leg: PositionLeg::Primary,
     };
     portfolio.open_position(position.clone());
     portfolio.record_trade_time(&symbol, now_ns);
@@ -318,6 +384,7 @@ pub fn execute_paper_decision(
             OrderSide::Sell => "SELL",
         }),
         filled_at_ns: now_ns,
+        leg: PositionLeg::Primary,
     };
 
     ExecutionOutcome {
@@ -440,10 +507,303 @@ fn manage_open_position(
         take_profit: None,
         reason: reason.to_string(),
         filled_at_ns: now_ns,
+        leg: PositionLeg::Primary,
     };
     ExecutionOutcome {
         status: ExecutionStatus::Filled,
         reason: format!("exit filled (paper): {reason}"),
+        orders: vec![order],
+        closed: Some(closed),
+        opened: None,
+    }
+}
+
+/// Apply the deterministic hedge rule for one symbol on one bar.
+///
+/// Runs after [`execute_paper_decision`] on the same bar. It never opens or
+/// modifies a primary position: it only manages the hedge leg -- opening it
+/// when the trigger is armed, closing it on its own stop/target, or closing it
+/// at market once the primary leg is gone.
+///
+/// Risk-reducing hedge exits run even when the bot is paused or killed;
+/// opening a hedge leg requires an active paper bot.
+pub fn manage_hedge_leg(
+    portfolio: &mut Portfolio,
+    config: &PlatformBotConfig,
+    exec: &PaperExecutionConfig,
+    bot_key: &str,
+    symbol: &str,
+    bar: &PriceBar,
+    now_ns: i64,
+) -> ExecutionOutcome {
+    let symbol = symbol.trim().to_uppercase();
+    if symbol.is_empty() {
+        return ExecutionOutcome::blocked("no symbol for hedge pass");
+    }
+    if !valid_bar(bar) {
+        return ExecutionOutcome::blocked("invalid/empty price bar");
+    }
+    let rule = exec.hedge;
+    if !rule.is_usable() {
+        return ExecutionOutcome::no_action(if rule.enabled {
+            "hedge rule parameters are invalid"
+        } else {
+            "hedge rule disabled"
+        });
+    }
+
+    let primary = portfolio.position_for(&symbol).cloned();
+    let hedge = portfolio.hedge_for(&symbol).cloned();
+
+    if let Some(hedge) = hedge {
+        if let Some((exit_price, reason)) = hedge_exit(&hedge, bar) {
+            return close_hedge_leg(
+                portfolio, exec, bot_key, &hedge, exit_price, reason, bar.bar_close_ns, now_ns,
+            );
+        }
+        if primary.is_none() {
+            let close_side = opposite_order_side(hedge.side);
+            let fill = market_fill_price(close_side, bar.close, exec.slippage_bps);
+            return close_hedge_leg(
+                portfolio,
+                exec,
+                bot_key,
+                &hedge,
+                fill,
+                "primary_closed",
+                bar.bar_close_ns,
+                now_ns,
+            );
+        }
+        return ExecutionOutcome::no_action("hedge leg open; no exit trigger");
+    }
+
+    let Some(primary) = primary else {
+        return ExecutionOutcome::no_action("no primary position to hedge");
+    };
+    if now_ns <= primary.opened_at_ns {
+        return ExecutionOutcome::no_action("hedge cannot open on the primary entry bar");
+    }
+    let active = config.mode == BotMode::Paper
+        && !config.kill_switch
+        && config.status == BotStatus::Active;
+    if !active {
+        return ExecutionOutcome::blocked("hedge requires an active paper bot");
+    }
+
+    let excursion = adverse_excursion_pct(&primary, bar.close);
+    if !excursion.is_finite() || excursion < rule.trigger_pct {
+        return ExecutionOutcome::no_action("hedge trigger not reached");
+    }
+
+    let mut prices = HashMap::new();
+    prices.insert(symbol.clone(), bar.close);
+    let equity = portfolio.equity(&prices);
+    if !equity.is_finite() || equity <= 0.0 {
+        return ExecutionOutcome::blocked("equity is not positive");
+    }
+
+    let primary_notional = primary.quantity * primary.entry_price;
+    let budget = (primary_notional * rule.ratio).min(equity * config.risk.max_position_pct / 100.0);
+    if !budget.is_finite() || budget <= 0.0 {
+        return ExecutionOutcome::blocked("hedge notional is zero");
+    }
+
+    let side = opposite_order_side(primary.side);
+    let fill_price = market_fill_price(side, bar.close, exec.slippage_bps);
+    if !fill_price.is_finite() || fill_price <= 0.0 {
+        return ExecutionOutcome::blocked("invalid hedge fill price");
+    }
+    let quantity = budget / fill_price;
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return ExecutionOutcome::blocked("computed hedge quantity is zero");
+    }
+
+    // Keyed by the primary entry, so one primary position can never collect a
+    // second hedge leg even if the first one already exited.
+    let client_order_id = format!(
+        "{bot_key}:{symbol}:hedge_entry:{}:{}",
+        side.as_str(),
+        primary.opened_at_ns
+    );
+    if portfolio.has_processed_order(&client_order_id) {
+        return ExecutionOutcome::no_action(format!("duplicate order {client_order_id}"));
+    }
+
+    let stop_pct = rule.stop_pct / 100.0;
+    let target_pct = rule.target_pct / 100.0;
+    let (stop_loss, take_profit) = match side {
+        OrderSide::Buy => (
+            fill_price * (1.0 - stop_pct),
+            fill_price * (1.0 + target_pct),
+        ),
+        OrderSide::Sell => (
+            fill_price * (1.0 + stop_pct),
+            fill_price * (1.0 - target_pct),
+        ),
+    };
+
+    let notional = quantity * fill_price;
+    let fee = notional * exec.fee_bps / 10_000.0;
+    let position = OpenPosition {
+        symbol: symbol.clone(),
+        side: side.as_position_side(),
+        quantity,
+        entry_price: fill_price,
+        stop_loss,
+        take_profit,
+        entry_fee: fee,
+        opened_at_ns: now_ns,
+        leg: PositionLeg::Hedge,
+    };
+    portfolio.open_position(position.clone());
+    portfolio.record_trade_time(&symbol, now_ns);
+    portfolio.mark_order_processed(&client_order_id);
+
+    let order = OrderIntent {
+        client_order_id,
+        symbol,
+        action: OrderAction::Entry,
+        side,
+        quantity,
+        price: fill_price,
+        notional,
+        fee,
+        stop_loss: Some(stop_loss),
+        take_profit: Some(take_profit),
+        reason: format!(
+            "hedge rule: adverse excursion {excursion:.3}% >= {:.3}%",
+            rule.trigger_pct
+        ),
+        filled_at_ns: now_ns,
+        leg: PositionLeg::Hedge,
+    };
+    ExecutionOutcome {
+        status: ExecutionStatus::Filled,
+        reason: "hedge entry filled (paper)".to_string(),
+        orders: vec![order],
+        closed: None,
+        opened: Some(position),
+    }
+}
+
+fn opposite_order_side(side: PositionSide) -> OrderSide {
+    match side {
+        PositionSide::Long => OrderSide::Sell,
+        PositionSide::Short => OrderSide::Buy,
+    }
+}
+
+/// Percent the primary position is under water at `price` (negative = in profit).
+fn adverse_excursion_pct(position: &OpenPosition, price: f64) -> f64 {
+    if !position.entry_price.is_finite() || position.entry_price <= 0.0 || !price.is_finite() {
+        return f64::NAN;
+    }
+    match position.side {
+        PositionSide::Long => (position.entry_price - price) / position.entry_price * 100.0,
+        PositionSide::Short => (price - position.entry_price) / position.entry_price * 100.0,
+    }
+}
+
+fn hedge_exit(hedge: &OpenPosition, bar: &PriceBar) -> Option<(f64, &'static str)> {
+    match hedge.side {
+        PositionSide::Long => {
+            if hedge.stop_loss > 0.0 && bar.low <= hedge.stop_loss {
+                let fill = if bar.open <= hedge.stop_loss {
+                    bar.open
+                } else {
+                    hedge.stop_loss
+                };
+                Some((fill, "hedge_stop_loss"))
+            } else if hedge.take_profit > 0.0 && bar.high >= hedge.take_profit {
+                let fill = if bar.open >= hedge.take_profit {
+                    bar.open
+                } else {
+                    hedge.take_profit
+                };
+                Some((fill, "hedge_take_profit"))
+            } else {
+                None
+            }
+        }
+        PositionSide::Short => {
+            if hedge.stop_loss > 0.0 && bar.high >= hedge.stop_loss {
+                let fill = if bar.open >= hedge.stop_loss {
+                    bar.open
+                } else {
+                    hedge.stop_loss
+                };
+                Some((fill, "hedge_stop_loss"))
+            } else if hedge.take_profit > 0.0 && bar.low <= hedge.take_profit {
+                let fill = if bar.open <= hedge.take_profit {
+                    bar.open
+                } else {
+                    hedge.take_profit
+                };
+                Some((fill, "hedge_take_profit"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_hedge_leg(
+    portfolio: &mut Portfolio,
+    exec: &PaperExecutionConfig,
+    bot_key: &str,
+    hedge: &OpenPosition,
+    exit_price: f64,
+    reason: &'static str,
+    bar_close_ns: i64,
+    now_ns: i64,
+) -> ExecutionOutcome {
+    if !exit_price.is_finite() || exit_price <= 0.0 {
+        return ExecutionOutcome::blocked("invalid hedge exit fill price");
+    }
+    let close_side = opposite_order_side(hedge.side);
+    let client_order_id = format!(
+        "{bot_key}:{}:hedge_exit:{}:{}",
+        hedge.symbol,
+        hedge.side.as_str(),
+        bar_close_ns
+    );
+    if portfolio.has_processed_order(&client_order_id) {
+        return ExecutionOutcome::no_action(format!("duplicate order {client_order_id}"));
+    }
+    let exit_notional = hedge.quantity * exit_price;
+    let exit_fee = exit_notional * exec.fee_bps / 10_000.0;
+    let Some(closed) = portfolio.close_leg(
+        &hedge.symbol,
+        PositionLeg::Hedge,
+        exit_price,
+        exit_fee,
+        now_ns,
+        reason,
+    ) else {
+        return ExecutionOutcome::no_action("hedge leg disappeared before close");
+    };
+    portfolio.mark_order_processed(&client_order_id);
+
+    let order = OrderIntent {
+        client_order_id,
+        symbol: hedge.symbol.clone(),
+        action: OrderAction::Exit,
+        side: close_side,
+        quantity: hedge.quantity,
+        price: exit_price,
+        notional: exit_notional,
+        fee: exit_fee,
+        stop_loss: None,
+        take_profit: None,
+        reason: reason.to_string(),
+        filled_at_ns: now_ns,
+        leg: PositionLeg::Hedge,
+    };
+    ExecutionOutcome {
+        status: ExecutionStatus::Filled,
+        reason: format!("hedge exit filled (paper): {reason}"),
         orders: vec![order],
         closed: Some(closed),
         opened: None,
@@ -790,6 +1150,7 @@ mod tests {
             take_profit: 20.0,
             entry_fee: 0.0,
             opened_at_ns: now,
+            leg: PositionLeg::Primary,
         });
         pf.close_position("OLD", 8.0, 0.0, now, "test").unwrap();
         let out = execute_paper_decision(
@@ -862,5 +1223,207 @@ mod tests {
         );
         assert_eq!(out.status, ExecutionStatus::Blocked);
         assert!(out.reason.contains("live"), "{}", out.reason);
+    }
+
+    fn hedge_exec() -> PaperExecutionConfig {
+        PaperExecutionConfig {
+            hedge: HedgeRule {
+                enabled: true,
+                trigger_pct: 0.5,
+                ratio: 0.5,
+                stop_pct: 1.0,
+                target_pct: 1.5,
+            },
+            ..PaperExecutionConfig::default()
+        }
+    }
+
+    #[test]
+    fn hedge_is_disabled_by_default() {
+        let mut pf = Portfolio::new(10_000.0);
+        let cfg = active_config();
+        let exec = PaperExecutionConfig::default();
+        let out = execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 1),
+            &bar(100.0, 10),
+            1,
+        );
+        assert_eq!(out.status, ExecutionStatus::Filled);
+        let hedge = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.0, 20), 2);
+        assert_eq!(hedge.status, ExecutionStatus::NoAction);
+        assert!(pf.hedge_for("BTCUSDT").is_none());
+    }
+
+    #[test]
+    fn hedge_opens_after_adverse_excursion() {
+        let mut pf = Portfolio::new(10_000.0);
+        let cfg = active_config();
+        let exec = hedge_exec();
+        let out = execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 1),
+            &bar(100.0, 10),
+            1,
+        );
+        let primary = out.opened.expect("primary opened");
+
+        // The hedge may not open on the bar that opened the primary.
+        let same_bar = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.4, 10), 1);
+        assert_eq!(same_bar.status, ExecutionStatus::NoAction);
+
+        let next = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.4, 20), 2);
+        assert_eq!(next.status, ExecutionStatus::Filled, "{}", next.reason);
+        let hedge = pf.hedge_for("BTCUSDT").expect("hedge leg open");
+        assert_eq!(hedge.side, PositionSide::Short);
+        assert_eq!(hedge.leg, PositionLeg::Hedge);
+        assert!(hedge.stop_loss > hedge.entry_price);
+        assert!(hedge.take_profit < hedge.entry_price);
+        let primary_notional = primary.quantity * primary.entry_price;
+        assert!(hedge.quantity * hedge.entry_price <= primary_notional * 0.5 + 1e-6);
+        assert_eq!(pf.primary_open_count(), 1);
+        assert_eq!(pf.open_count(), 2);
+        assert_eq!(next.orders.len(), 1);
+        assert_eq!(next.orders[0].leg, PositionLeg::Hedge);
+    }
+
+    #[test]
+    fn hedge_closes_when_primary_is_gone() {
+        let mut pf = Portfolio::new(10_000.0);
+        let cfg = active_config();
+        let exec = hedge_exec();
+        execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 1),
+            &bar(100.0, 10),
+            1,
+        );
+        let opened = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.4, 20), 2);
+        assert_eq!(opened.status, ExecutionStatus::Filled, "{}", opened.reason);
+
+        // Primary stops out on the next bar.
+        let mut stop_bar = bar(98.5, 30);
+        stop_bar.open = 99.0;
+        stop_bar.high = 99.1;
+        stop_bar.low = 98.4;
+        let closed = execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Wait, 3),
+            &stop_bar,
+            3,
+        );
+        assert_eq!(closed.status, ExecutionStatus::Filled, "{}", closed.reason);
+        assert!(pf.position_for("BTCUSDT").is_none());
+
+        let hedge_out = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &stop_bar, 3);
+        assert_eq!(hedge_out.status, ExecutionStatus::Filled, "{}", hedge_out.reason);
+        let trade = hedge_out.closed.expect("hedge closed");
+        assert_eq!(trade.leg, PositionLeg::Hedge);
+        assert_eq!(trade.exit_reason, "primary_closed");
+        assert!(
+            trade.realized_pnl > 0.0,
+            "hedge must offset the adverse move, got {}",
+            trade.realized_pnl
+        );
+        assert_eq!(pf.open_count(), 0);
+    }
+
+    #[test]
+    fn hedge_exits_on_its_own_target_and_never_repeats() {
+        let mut pf = Portfolio::new(10_000.0);
+        let cfg = active_config();
+        let exec = hedge_exec();
+        execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 1),
+            &bar(100.0, 10),
+            1,
+        );
+        let opened = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.4, 20), 2);
+        let hedge = opened.opened.expect("hedge opened");
+
+        let mut deep = bar(97.8, 30);
+        deep.open = 99.0;
+        deep.high = 99.05;
+        deep.low = 97.5;
+        let hedge_out = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &deep, 3);
+        assert_eq!(hedge_out.status, ExecutionStatus::Filled, "{}", hedge_out.reason);
+        let trade = hedge_out.closed.expect("hedge closed");
+        assert_eq!(trade.exit_reason, "hedge_take_profit");
+        assert!((trade.exit_price - hedge.take_profit).abs() < 1e-9);
+        assert!(trade.realized_pnl > 0.0);
+        // The primary is untouched by the hedge exit.
+        assert!(pf.position_for("BTCUSDT").is_some());
+
+        // One hedge leg per primary position: the trigger is still armed but
+        // the idempotency key for this primary is already used.
+        let again = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.0, 40), 4);
+        assert_eq!(again.status, ExecutionStatus::NoAction);
+        assert!(again.reason.contains("duplicate"), "{}", again.reason);
+        assert!(pf.hedge_for("BTCUSDT").is_none());
+    }
+
+    #[test]
+    fn hedge_requires_active_paper_bot() {
+        let mut pf = Portfolio::new(10_000.0);
+        let mut cfg = active_config();
+        let exec = hedge_exec();
+        execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 1),
+            &bar(100.0, 10),
+            1,
+        );
+        cfg.status = BotStatus::Paused;
+        let out = manage_hedge_leg(&mut pf, &cfg, &exec, "bot-1", "BTCUSDT", &bar(99.4, 20), 2);
+        assert_eq!(out.status, ExecutionStatus::Blocked);
+        assert!(pf.hedge_for("BTCUSDT").is_none());
+    }
+
+    #[test]
+    fn orphan_hedge_blocks_new_primary_entry() {
+        let mut pf = Portfolio::new(10_000.0);
+        let cfg = active_config();
+        let exec = hedge_exec();
+        pf.open_position(OpenPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Short,
+            quantity: 1.0,
+            entry_price: 100.0,
+            stop_loss: 101.0,
+            take_profit: 98.0,
+            entry_fee: 0.0,
+            opened_at_ns: 1,
+            leg: PositionLeg::Hedge,
+        });
+        let out = execute_paper_decision(
+            &mut pf,
+            &cfg,
+            &exec,
+            "bot-1",
+            &decision("BTCUSDT", TradeDecision::Buy, 2),
+            &bar(100.0, 20),
+            2,
+        );
+        assert_eq!(out.status, ExecutionStatus::Blocked);
+        assert!(out.reason.contains("hedge"), "{}", out.reason);
     }
 }

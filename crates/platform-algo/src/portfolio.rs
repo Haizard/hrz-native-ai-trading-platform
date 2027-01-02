@@ -31,6 +31,44 @@ impl PositionSide {
     }
 }
 
+/// Which leg of a symbol's exposure a position represents.
+///
+/// A symbol normally carries exactly one primary position. When the
+/// deterministic hedge rule is enabled the paper executor may add a second,
+/// opposite-side hedge leg that offsets part of the primary exposure. Both
+/// legs are tracked separately so PnL, stops and targets stay unambiguous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionLeg {
+    /// The directional position opened from a master decision.
+    #[default]
+    Primary,
+    /// The offsetting leg opened by the deterministic hedge rule.
+    Hedge,
+}
+
+impl PositionLeg {
+    /// Stable lowercase label for persistence and audit.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Hedge => "hedge",
+        }
+    }
+
+    /// Parse a stored label. Anything unknown is treated as a primary leg so
+    /// rows written before legs existed keep their original meaning.
+    #[must_use]
+    pub fn from_label(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("hedge") {
+            Self::Hedge
+        } else {
+            Self::Primary
+        }
+    }
+}
+
 /// An open paper position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenPosition {
@@ -50,6 +88,9 @@ pub struct OpenPosition {
     pub entry_fee: f64,
     /// Open timestamp, unix ns.
     pub opened_at_ns: i64,
+    /// Which leg of the symbol's exposure this position is.
+    #[serde(default)]
+    pub leg: PositionLeg,
 }
 
 /// A closed paper trade with realized PnL.
@@ -75,6 +116,9 @@ pub struct ClosedTrade {
     pub closed_at_ns: i64,
     /// Why the position closed (stop_loss, take_profit, opposite_signal, ...).
     pub exit_reason: String,
+    /// Which leg this trade closed.
+    #[serde(default)]
+    pub leg: PositionLeg,
 }
 
 /// UTC day index for a timestamp in nanoseconds.
@@ -160,12 +204,34 @@ impl Portfolio {
         self.open_positions.len()
     }
 
-    /// Find an open position for a symbol.
+    /// Find the open primary position for a symbol.
     #[must_use]
     pub fn position_for(&self, symbol: &str) -> Option<&OpenPosition> {
+        self.position_for_leg(symbol, PositionLeg::Primary)
+    }
+
+    /// Find the open hedge leg for a symbol.
+    #[must_use]
+    pub fn hedge_for(&self, symbol: &str) -> Option<&OpenPosition> {
+        self.position_for_leg(symbol, PositionLeg::Hedge)
+    }
+
+    /// Find the open position for one symbol and leg.
+    #[must_use]
+    pub fn position_for_leg(&self, symbol: &str, leg: PositionLeg) -> Option<&OpenPosition> {
         self.open_positions
             .iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            .find(|p| p.leg == leg && p.symbol.eq_ignore_ascii_case(symbol))
+    }
+
+    /// Number of open primary positions; hedge legs are not counted because
+    /// they reduce exposure rather than add a new directional bet.
+    #[must_use]
+    pub fn primary_open_count(&self) -> usize {
+        self.open_positions
+            .iter()
+            .filter(|p| p.leg == PositionLeg::Primary)
+            .count()
     }
 
     /// Total realized PnL (persisted offset + closes in this process).
@@ -256,10 +322,7 @@ impl Portfolio {
         self.open_positions.push(position);
     }
 
-    /// Close a position at `exit_price` and return the realized trade.
-    ///
-    /// `exit_fee` is subtracted from gross PnL together with the entry fee
-    /// stored on the open position.
+    /// Close the open primary position for a symbol at `exit_price`.
     pub fn close_position(
         &mut self,
         symbol: &str,
@@ -268,10 +331,62 @@ impl Portfolio {
         closed_at_ns: i64,
         exit_reason: impl Into<String>,
     ) -> Option<ClosedTrade> {
+        self.close_leg(
+            symbol,
+            PositionLeg::Primary,
+            exit_price,
+            exit_fee,
+            closed_at_ns,
+            exit_reason,
+        )
+    }
+
+    /// Close every open leg of a symbol at the same price.
+    ///
+    /// Used when a symbol is liquidated as a whole (backtest end, manual
+    /// flatten) so no leg can be left behind.
+    pub fn close_symbol_at(
+        &mut self,
+        symbol: &str,
+        exit_price: f64,
+        exit_fee: f64,
+        closed_at_ns: i64,
+        exit_reason: impl Into<String>,
+    ) -> Vec<ClosedTrade> {
+        let reason = exit_reason.into();
+        let mut closed = Vec::new();
+        for leg in [PositionLeg::Primary, PositionLeg::Hedge] {
+            if let Some(trade) = self.close_leg(
+                symbol,
+                leg,
+                exit_price,
+                exit_fee,
+                closed_at_ns,
+                reason.clone(),
+            ) {
+                closed.push(trade);
+            }
+        }
+        closed
+    }
+
+    /// Close one leg of a symbol at `exit_price` and return the realized trade.
+    ///
+    /// `exit_fee` is subtracted from gross PnL together with the entry fee
+    /// stored on the open position.
+    pub fn close_leg(
+        &mut self,
+        symbol: &str,
+        leg: PositionLeg,
+        exit_price: f64,
+        exit_fee: f64,
+        closed_at_ns: i64,
+        exit_reason: impl Into<String>,
+    ) -> Option<ClosedTrade> {
         let index = self
             .open_positions
             .iter()
-            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))?;
+            .position(|p| p.leg == leg && p.symbol.eq_ignore_ascii_case(symbol))?;
         let position = self.open_positions.remove(index);
         let gross = match position.side {
             PositionSide::Long => (exit_price - position.entry_price) * position.quantity,
@@ -289,6 +404,7 @@ impl Portfolio {
             opened_at_ns: position.opened_at_ns,
             closed_at_ns,
             exit_reason: exit_reason.into(),
+            leg: position.leg,
         };
         self.closed_trades.push(trade.clone());
         self.record_trade_time(&position.symbol, closed_at_ns);
@@ -310,6 +426,7 @@ mod tests {
             take_profit: 104.0,
             entry_fee: 0.8,
             opened_at_ns: 1,
+            leg: PositionLeg::Primary,
         }
     }
 
@@ -339,6 +456,7 @@ mod tests {
             take_profit: 96.0,
             entry_fee: 0.5,
             opened_at_ns: 1,
+            leg: PositionLeg::Primary,
         });
         let mut prices = HashMap::new();
         prices.insert("ETHUSDT".to_string(), 98.0);

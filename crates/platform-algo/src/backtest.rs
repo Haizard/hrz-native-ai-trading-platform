@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapters;
 use crate::config::{BotStatus, PlatformBotConfig, RiskLimits, SlaveSpec};
-use crate::executor::{execute_paper_decision, OrderAction, PaperExecutionConfig, PriceBar};
+use crate::executor::{
+    execute_paper_decision, manage_hedge_leg, OrderAction, PaperExecutionConfig, PriceBar,
+};
 use crate::fusion::{CategoryQuorum, CategoryWeights, FusionPolicy};
-use crate::portfolio::Portfolio;
+use crate::portfolio::{Portfolio, PositionLeg};
 use crate::runner::run_slaves;
 use crate::slave::SlaveReport;
 use crate::{BotMode, TradeDecision};
@@ -119,6 +121,12 @@ pub struct BacktestMetrics {
     pub actionable_decisions: u64,
     /// Executed entry fills.
     pub entries: u64,
+    /// Executed hedge-leg entry fills.
+    #[serde(default)]
+    pub hedge_entries: u64,
+    /// Closed hedge-leg trades.
+    #[serde(default)]
+    pub hedge_trades: u64,
     /// Closed trades.
     pub closed_trades: u64,
     /// Winning closed trades.
@@ -389,6 +397,7 @@ fn metrics_from_trades(
     decisions: u64,
     actionable: u64,
     entries: u64,
+    hedge_entries: u64,
     equity_curve: &[f64],
     objective: BacktestObjective,
 ) -> BacktestMetrics {
@@ -407,6 +416,10 @@ fn metrics_from_trades(
     }
     let net_pnl = gross_profit + gross_loss;
     let closed_trades = trades.len() as u64;
+    let hedge_trades = trades
+        .iter()
+        .filter(|t| t.leg == PositionLeg::Hedge)
+        .count() as u64;
     let net_return_pct = if capital > 0.0 { net_pnl / capital * 100.0 } else { 0.0 };
     let profit_factor = if gross_loss < 0.0 {
         gross_profit / gross_loss.abs()
@@ -449,6 +462,8 @@ fn metrics_from_trades(
         decisions,
         actionable_decisions: actionable,
         entries,
+        hedge_entries,
+        hedge_trades,
         closed_trades,
         wins,
         losses,
@@ -496,9 +511,31 @@ fn compute_reports_for_all_slaves_with_progress(
     include_apa: bool,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<HashMap<(String, i64), Vec<SlaveReport>>, String> {
+    compute_reports_for_all_slaves_with_progress_and_slaves(
+        bundles,
+        min_completed,
+        replay,
+        include_apa,
+        Vec::new(),
+        Vec::new(),
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_reports_for_all_slaves_with_progress_and_slaves(
+    bundles: &[SeriesBundle],
+    min_completed: usize,
+    replay: Option<&PortfolioNeuralReplay>,
+    include_apa: bool,
+    extra_slaves: Vec<Box<dyn crate::runner::Slave>>,
+    extra_specs: Vec<SlaveSpec>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<HashMap<(String, i64), Vec<SlaveReport>>, String> {
     // Cache all slave reports for every symbol/decision point. This is the expensive step.
     // Context-only research slaves are excluded by default for backtest speed; they do not vote.
-    let slaves = adapters::default_slaves();
+    let mut slaves = adapters::default_slaves();
+    slaves.extend(extra_slaves);
     let mut all_specs: Vec<SlaveSpec> = crate::config::default_v1_slaves();
     for s in &mut all_specs {
         if s.id == "apa_trading_physiology" && !include_apa { s.enabled = false; s.vote_eligible = false; }
@@ -520,6 +557,7 @@ fn compute_reports_for_all_slaves_with_progress(
             s.vote_eligible = replay.is_some_and(|r| r.neural_vote);
         }
     }
+    all_specs.extend(extra_specs);
     let mut cache = HashMap::new();
     let total_points: usize = bundles.iter().map(|b| b.decision_points.len()).sum();
     let mut done_points = 0usize;
@@ -595,11 +633,36 @@ pub fn run_backtest(
     run_backtest_with_neural(request, series_by_symbol, None)
 }
 
+/// Run a deterministic backtest for one candidate with runtime-registered
+/// slaves added to the roster (see `adapters::dynamic`).
+///
+/// The candidate's `slave_ids` must contain the dynamic ids for their reports
+/// to reach fusion.
+pub fn run_backtest_with_slaves(
+    request: &BacktestRequest,
+    series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
+    extra_slaves: Vec<Box<dyn crate::runner::Slave>>,
+    extra_specs: Vec<SlaveSpec>,
+) -> Result<BacktestReport, String> {
+    run_backtest_with_neural_and_slaves(request, series_by_symbol, None, extra_slaves, extra_specs)
+}
+
 /// Replay the complete paper portfolio with optional point-in-time neural evidence.
 pub fn run_backtest_with_neural(
     request: &BacktestRequest,
     series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
     replay: Option<&PortfolioNeuralReplay>,
+) -> Result<BacktestReport, String> {
+    run_backtest_with_neural_and_slaves(request, series_by_symbol, replay, Vec::new(), Vec::new())
+}
+
+/// The same replay with runtime-registered slaves added to the roster.
+pub fn run_backtest_with_neural_and_slaves(
+    request: &BacktestRequest,
+    series_by_symbol: &HashMap<String, Vec<(Timeframe, Vec<Candle>)>>,
+    replay: Option<&PortfolioNeuralReplay>,
+    extra_slaves: Vec<Box<dyn crate::runner::Slave>>,
+    extra_specs: Vec<SlaveSpec>,
 ) -> Result<BacktestReport, String> {
     let ladder = normalize_ladder(&request.ladder)?;
     let min_completed = request.min_completed_candles.clamp(5, 500);
@@ -623,8 +686,8 @@ pub fn run_backtest_with_neural(
         return Err("no usable symbol series for backtest".into());
     }
     let include_apa = request.candidate.slave_ids.iter().any(|id| id == "apa_trading_physiology" || id == "flipping_markets");
-    let report_cache = compute_reports_for_all_slaves_with_progress(&bundles, min_completed, replay,
-        include_apa, &mut |_, _| true)?;
+    let report_cache = compute_reports_for_all_slaves_with_progress_and_slaves(&bundles, min_completed, replay,
+        include_apa, extra_slaves, extra_specs, &mut |_, _| true)?;
     run_backtest_with_cache(request, &bundles, &report_cache, warnings)
 }
 
@@ -666,6 +729,9 @@ fn run_backtest_with_cache(
     let mut holdout_actionable = 0u64;
     let mut train_entries = 0u64;
     let mut holdout_entries = 0u64;
+    let mut hedge_entries_total = 0u64;
+    let mut train_hedge_entries = 0u64;
+    let mut holdout_hedge_entries = 0u64;
     let mut crossed_split = false;
 
     let mut timeline: Vec<(i64, usize)> = Vec::new();
@@ -711,6 +777,17 @@ fn run_backtest_with_cache(
             &bar,
             as_of_ns,
         );
+        // The hedge rule runs on the same bar, after the primary decision, so
+        // a hedged candidate is evaluated exactly like the live paper loop.
+        let hedge_outcome = manage_hedge_leg(
+            &mut portfolio,
+            &cfg,
+            &request.candidate.execution.execution,
+            "backtest",
+            &bundle.symbol,
+            &bar,
+            as_of_ns,
+        );
         decisions_total += 1;
         let is_actionable = matches!(decision.decision, TradeDecision::Buy | TradeDecision::Sell);
         if is_actionable {
@@ -719,6 +796,13 @@ fn run_backtest_with_cache(
         let is_entry = outcome.orders.iter().any(|o| o.action == OrderAction::Entry);
         if is_entry {
             entries += 1;
+        }
+        let is_hedge_entry = hedge_outcome
+            .orders
+            .iter()
+            .any(|o| o.action == OrderAction::Entry);
+        if is_hedge_entry {
+            hedge_entries_total += 1;
         }
 
         let mut prices = HashMap::new();
@@ -743,6 +827,9 @@ fn run_backtest_with_cache(
             if is_entry {
                 train_entries += 1;
             }
+            if is_hedge_entry {
+                train_hedge_entries += 1;
+            }
             train_equity.push(eq);
         } else {
             if !crossed_split {
@@ -756,6 +843,9 @@ fn run_backtest_with_cache(
             }
             if is_entry {
                 holdout_entries += 1;
+            }
+            if is_hedge_entry {
+                holdout_hedge_entries += 1;
             }
             holdout_equity.push(eq);
         }
@@ -777,7 +867,7 @@ fn run_backtest_with_cache(
     let open_symbols: Vec<String> = portfolio.open_positions().iter().map(|p| p.symbol.clone()).collect();
     for sym in open_symbols {
         if let Some(px) = final_prices.get(&sym).copied() {
-            let _ = portfolio.close_position(&sym, px, 0.0, final_ns, "backtest_end_liquidation");
+            let _ = portfolio.close_symbol_at(&sym, px, 0.0, final_ns, "backtest_end_liquidation");
         }
     }
     let final_eq = portfolio.equity(&HashMap::new());
@@ -807,9 +897,9 @@ fn run_backtest_with_cache(
         train_end_eq
     };
 
-    let train = metrics_from_trades(&train_closed, train_start_capital, train_end_eq, train_decisions, train_actionable, train_entries, &train_equity, request.objective);
-    let holdout = metrics_from_trades(&holdout_closed, holdout_start.max(1.0), final_eq, holdout_decisions, holdout_actionable, holdout_entries, &holdout_equity, request.objective);
-    let combined = metrics_from_trades(&all_closed, train_start_capital, final_eq, decisions_total, actionable, entries, &{
+    let train = metrics_from_trades(&train_closed, train_start_capital, train_end_eq, train_decisions, train_actionable, train_entries, train_hedge_entries, &train_equity, request.objective);
+    let holdout = metrics_from_trades(&holdout_closed, holdout_start.max(1.0), final_eq, holdout_decisions, holdout_actionable, holdout_entries, holdout_hedge_entries, &holdout_equity, request.objective);
+    let combined = metrics_from_trades(&all_closed, train_start_capital, final_eq, decisions_total, actionable, entries, hedge_entries_total, &{
         let mut v = train_equity.clone();
         if crossed_split {
             v.extend(holdout_equity.iter().skip(1).cloned());

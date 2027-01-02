@@ -83,6 +83,8 @@ pub mod metrics;
 pub mod multiscale_routes;
 pub mod orderflow_routes;
 pub mod parameter_sweep;
+pub mod platform_algo_lab;
+pub mod platform_algo_llm;
 pub mod platform_algo_routes;
 mod platform_neural;
 pub mod pine_cheatsheet;
@@ -458,6 +460,16 @@ pub fn router(state: AppState) -> Router {
             post(platform_algo_routes::backtest_search_cancel),
         )
         .route("/platform/algo/backtest/apply", post(platform_algo_routes::backtest_apply))
+        .route("/platform/algo/lab/run", post(platform_algo_lab::run_lab))
+        .route("/platform/algo/lab/slaves", get(platform_algo_lab::list_slaves))
+        .route(
+            "/platform/algo/lab/slaves/{id}/promote",
+            post(platform_algo_lab::promote_slave),
+        )
+        .route(
+            "/platform/algo/lab/slaves/{id}/retire",
+            post(platform_algo_lab::retire_slave),
+        )
         .route("/platform/algo/live/status", get(platform_algo_routes::live_status))
         .route("/platform/algo/live/shadow-report", get(platform_algo_routes::live_shadow_report))
         .route("/platform/algo/live/arm", post(platform_algo_routes::live_arm))

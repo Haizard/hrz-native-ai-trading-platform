@@ -31,9 +31,10 @@ use crate::error::ApiError;
 use crate::extract::ApiQuery;
 use crate::AppState;
 use platform_algo::{
-    analyze_symbol_with_research, execute_paper_decision, replay_stored_decision, utc_day_start_ns,
-    BotStatus, ExecutionOutcome, OpenPosition, PaperExecutionConfig, PlatformBotConfig, Portfolio,
-    PositionSide, PriceBar, TradeDecision, DEFAULT_PAPER_CAPITAL,
+    analyze_symbol_with_research_and_slaves, execute_paper_decision, manage_hedge_leg,
+    replay_stored_decision, utc_day_start_ns, BotStatus, ExecutionOutcome, OpenPosition,
+    PaperExecutionConfig, PlatformBotConfig, Portfolio, PositionLeg, PositionSide, PriceBar,
+    TradeDecision, DEFAULT_PAPER_CAPITAL,
 };
 use platform_algo::metrics::{
     record_execution, record_execution_failure, record_portfolio, record_run, record_run_error,
@@ -251,7 +252,7 @@ fn decision_db_str(decision: TradeDecision) -> &'static str {
 /// Deliver a concise platform-bot activity digest to each configured Telegram
 /// chat. `TELEGRAM_CHAT_ID` accepts comma-separated private or group chat IDs.
 /// Missing configuration and Telegram outages never affect a trading run.
-fn notify_platform_algo_telegram(text: String) {
+pub(crate) fn notify_platform_algo_telegram(text: String) {
     let token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
     let chat_ids = std::env::var("TELEGRAM_CHAT_ID")
         .ok()
@@ -322,7 +323,7 @@ fn parse_timeframe(s: &str) -> Option<Timeframe> {
 }
 
 /// Canonical, parseable ladder label for a timeframe.
-fn timeframe_label(tf: Timeframe) -> &'static str {
+pub(crate) fn timeframe_label(tf: Timeframe) -> &'static str {
     match tf {
         Timeframe::M1 => "1m",
         Timeframe::M3 => "3m",
@@ -341,7 +342,7 @@ fn timeframe_label(tf: Timeframe) -> &'static str {
     }
 }
 
-fn symbols_from_json(value: &serde_json::Value) -> Option<Vec<String>> {
+pub(crate) fn symbols_from_json(value: &serde_json::Value) -> Option<Vec<String>> {
     let arr = value.as_array()?;
     let symbols: Vec<String> = arr
         .iter()
@@ -911,7 +912,7 @@ fn env_paper_capital() -> f64 {
         .unwrap_or(DEFAULT_PAPER_CAPITAL)
 }
 
-fn exec_config_from_env() -> PaperExecutionConfig {
+pub(crate) fn exec_config_from_env() -> PaperExecutionConfig {
     let mut cfg = PaperExecutionConfig::default();
     if let Ok(v) = std::env::var("PLATFORM_ALGO_FEE_BPS") {
         if let Ok(parsed) = v.parse::<f64>() {
@@ -927,10 +928,44 @@ fn exec_config_from_env() -> PaperExecutionConfig {
             }
         }
     }
+    // Deterministic hedge rule. Off unless PLATFORM_ALGO_HEDGE_ENABLED=true,
+    // so an existing deployment keeps its current behaviour.
+    if std::env::var("PLATFORM_ALGO_HEDGE_ENABLED").ok().as_deref() == Some("true") {
+        cfg.hedge.enabled = true;
+    }
+    for (name, slot) in [
+        ("PLATFORM_ALGO_HEDGE_TRIGGER_PCT", &mut cfg.hedge.trigger_pct),
+        ("PLATFORM_ALGO_HEDGE_RATIO", &mut cfg.hedge.ratio),
+        ("PLATFORM_ALGO_HEDGE_STOP_PCT", &mut cfg.hedge.stop_pct),
+        ("PLATFORM_ALGO_HEDGE_TARGET_PCT", &mut cfg.hedge.target_pct),
+    ] {
+        if let Some(parsed) = std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+            if parsed.is_finite() && parsed > 0.0 {
+                *slot = parsed;
+            }
+        }
+    }
+    if cfg.hedge.enabled && !cfg.hedge.is_usable() {
+        tracing::warn!("platform algo hedge rule disabled: parameters are out of range");
+        cfg.hedge = platform_algo::HedgeRule::default();
+    }
     cfg
 }
 
-fn config_from_row(
+/// Overlay a stored per-bot execution config (written by the strategy lab).
+///
+/// Only a complete `PaperExecutionConfig` document replaces the env-derived
+/// defaults; anything else leaves the environment in charge.
+pub(crate) fn apply_stored_execution(cfg: &mut PaperExecutionConfig, stored: &serde_json::Value) {
+    if !stored.is_object() {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_value::<PaperExecutionConfig>(stored.clone()) {
+        *cfg = parsed;
+    }
+}
+
+pub(crate) fn config_from_row(
     row: &db::platform_algo::PlatformAlgoBotRow,
     symbols: Vec<String>,
 ) -> PlatformBotConfig {
@@ -970,6 +1005,14 @@ fn config_from_row(
                     *spec = saved.clone();
                 }
             }
+            // Runtime-registered lab strategies are not part of the built-in
+            // roster. Appending them keeps a deployed lab slave in the bot's
+            // configuration instead of silently dropping it.
+            for saved in &stored {
+                if !cfg.slaves.iter().any(|spec| spec.id == saved.id) {
+                    cfg.slaves.push(saved.clone());
+                }
+            }
         }
     }
     if row.mode != "paper" {
@@ -1004,6 +1047,7 @@ async fn load_portfolio(
             take_profit: row.take_profit.unwrap_or(0.0),
             entry_fee: row.entry_fee,
             opened_at_ns: row.opened_at,
+            leg: PositionLeg::from_label(&row.leg),
         })
         .collect();
     let realized_total = db::platform_algo::realized_pnl_total(database.pool(), bot_id)
@@ -1088,6 +1132,7 @@ async fn persist_execution(
                             bot_id,
                             symbol: pos.symbol.clone(),
                             side: pos.side.as_str().to_string(),
+                            leg: order.leg.as_str().to_string(),
                             quantity: pos.quantity,
                             entry_price: pos.entry_price,
                             stop_loss: Some(pos.stop_loss),
@@ -1101,24 +1146,27 @@ async fn persist_execution(
                     )
                     .await
                     .map_err(|e| format!("insert position failed: {e}"))?;
-                    platform_algo_draw_setup(
-                        database,
-                        &pos.symbol,
-                        pos.side.as_str(),
-                        pos.entry_price,
-                        pos.stop_loss,
-                        pos.take_profit,
-                        None,
-                    )
-                    .await;
+                    if order.leg == PositionLeg::Primary {
+                        platform_algo_draw_setup(
+                            database,
+                            &pos.symbol,
+                            pos.side.as_str(),
+                            pos.entry_price,
+                            pos.stop_loss,
+                            pos.take_profit,
+                            None,
+                        )
+                        .await;
+                    }
                 }
             }
             platform_algo::OrderAction::Exit => {
                 if let Some(closed) = &outcome.closed {
-                    let open_row = db::platform_algo::get_open_position(
+                    let open_row = db::platform_algo::get_open_position_leg(
                         database.pool(),
                         bot_id,
                         &order.symbol,
+                        order.leg.as_str(),
                     )
                     .await
                     .map_err(|e| format!("get open position failed: {e}"))?;
@@ -1136,8 +1184,10 @@ async fn persist_execution(
                         .await
                         .map_err(|e| format!("close position failed: {e}"))?;
                     }
-                    if let Some(user_id) = platform_algo_draw_user_id() {
-                        platform_algo_remove_setup_drawings(database, user_id, &order.symbol).await;
+                    if order.leg == PositionLeg::Primary {
+                        if let Some(user_id) = platform_algo_draw_user_id() {
+                            platform_algo_remove_setup_drawings(database, user_id, &order.symbol).await;
+                        }
                     }
                 }
             }
@@ -1176,6 +1226,7 @@ pub async fn analyze(
         &trades,
         &econ_events,
         Some(&research),
+        Vec::new(),
         Some(&state.metrics),
     ).await;
 
@@ -1263,7 +1314,7 @@ pub async fn run_once_inner(
     let venue = req.venue.unwrap_or_else(|| "binance".to_string());
     let persist = req.persist.unwrap_or(true);
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let exec_cfg = exec_config_from_env();
+    let mut exec_cfg = exec_config_from_env();
 
     let db = state.db.clone();
     let run_started = std::time::Instant::now();
@@ -1394,6 +1445,28 @@ pub async fn run_once_inner(
     };
 
     bot_cfg.ladder = ladder.iter().map(|tf| timeframe_label(*tf).to_string()).collect();
+    // Lab-deployed strategies vote alongside the built-in roster, and a stored
+    // per-bot execution config (hedge rule) overrides the environment.
+    let lab_specs = match db.as_ref() {
+        Some(database) => crate::platform_algo_lab::promoted_specs(database).await,
+        None => Vec::new(),
+    };
+    for spec in &lab_specs {
+        match bot_cfg.slaves.iter_mut().find(|existing| existing.id == spec.id) {
+            Some(existing) => {
+                // A promoted lab strategy is active by definition; the lab
+                // table is the source of truth, not the stored bot row.
+                existing.enabled = true;
+                existing.vote_eligible = spec.vote_eligible;
+            }
+            None => bot_cfg.slaves.push(platform_algo::adapters::dynamic::slave_spec(spec)),
+        }
+    }
+    if let (Some(database), Some(bot_id)) = (db.as_ref(), bot_id) {
+        if let Ok(stored) = db::platform_algo::bot_execution(database.pool(), bot_id).await {
+            apply_stored_execution(&mut exec_cfg, &stored);
+        }
+    }
     let live_gate_cfg = platform_algo::live::LiveGateConfig::from_env();
     let live_arm_state = if persist && matches!(bot_cfg.mode, platform_algo::BotMode::Live) {
         if let (Some(database), Some(bot_id)) = (state.db.as_ref(), bot_id) {
@@ -1417,6 +1490,8 @@ pub async fn run_once_inner(
         None
     };
     let mut live_orders_sent_this_run: u32 = 0;
+    let loop_llm = crate::platform_algo_llm::LoopLlmConfig::from_env();
+    let mut llm_calls_used: u32 = 0;
 
     let mut decisions = Vec::new();
     let mut telegram_activity = Vec::new();
@@ -1461,7 +1536,7 @@ pub async fn run_once_inner(
             Ok(series) => {
                 let trades = load_trades(&state, symbol, &ladder, &series);
                 let research = load_research(&state, symbol, &ladder, &series, now_ns).await;
-                let decision = analyze_in_worker(
+                let mut decision = analyze_in_worker(
                     &bot_cfg,
                     symbol,
                     now_ns,
@@ -1469,8 +1544,55 @@ pub async fn run_once_inner(
                     &trades,
                     &econ_events,
                     Some(&research),
+                    platform_algo::adapters::dynamic::from_specs(&lab_specs),
                     Some(&state.metrics),
                 ).await;
+                if let Some(llm) = loop_llm.as_ref() {
+                    if llm_calls_used < llm.max_calls_per_run {
+                        let has_open_position = portfolio
+                            .position_for(&symbol.to_uppercase())
+                            .is_some()
+                            || !deriv_owned_contract_ids.is_empty();
+                        let frames = crate::platform_algo_llm::price_frames(&series, &ladder);
+                        let brief = crate::platform_algo_llm::build_brief(
+                            symbol,
+                            &decision,
+                            &frames,
+                            has_open_position,
+                            None,
+                        );
+                        match llm.review(&brief).await {
+                            Ok(verdict) => {
+                                llm_calls_used += 1;
+                                let applied = crate::platform_algo_llm::apply_verdict(
+                                    &mut decision,
+                                    &verdict,
+                                    llm.min_confidence,
+                                    has_open_position,
+                                );
+                                tracing::info!(
+                                    %symbol,
+                                    ?applied,
+                                    model = %llm.label(),
+                                    "platform algo loop llm review applied"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %symbol,
+                                    %error,
+                                    "platform algo loop llm unavailable; deterministic decision kept"
+                                );
+                                if let Some(object) = decision.explanation.as_object_mut() {
+                                    object.insert(
+                                        "llm".to_string(),
+                                        serde_json::json!({"available": false, "error": error}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(price) = series
                     .iter()
                     .filter(|(tf, _)| ladder.contains(tf))
@@ -1561,6 +1683,7 @@ pub async fn run_once_inner(
                 };
 
                 let finest = series.iter().filter(|(tf, _)| ladder.contains(tf)).min_by_key(|(tf, _)| tf.nanos());
+                let mut hedge_bar: Option<PriceBar> = None;
                 let (outcome, execution_mode_label) = match finest.and_then(|(tf, candles)| {
                     candles.last().map(|candle| {
                         (
@@ -1576,6 +1699,7 @@ pub async fn run_once_inner(
                     })
                 }) {
                     Some((_, bar)) => {
+                        hedge_bar = Some(bar);
                         if bot_cfg.kill_switch || !matches!(bot_cfg.status, BotStatus::Active) {
                             (
                                 ExecutionOutcome::blocked("bot is not active or kill switch is engaged; execution skipped"),
@@ -1939,6 +2063,60 @@ pub async fn run_once_inner(
                     }
                 }
 
+                // The deterministic hedge rule runs on the same bar, after the
+                // primary decision, exactly as the backtester replays it.
+                let mut hedge_execution: Option<ExecutionOutcome> = None;
+                if execution_mode_label == "paper" {
+                    if let Some(bar) = hedge_bar {
+                        let hedge_outcome = manage_hedge_leg(
+                            &mut portfolio,
+                            &bot_cfg,
+                            &exec_cfg,
+                            &bot_key,
+                            symbol,
+                            &bar,
+                            now_ns,
+                        );
+                        record_execution(&state.metrics, &hedge_outcome);
+                        if let Some(position) = hedge_outcome.opened.as_ref() {
+                            telegram_activity.push(format!(
+                                "PAPER hedge opened {} {} qty {:.8} @ {:.8} · SL {:.8} · TP {:.8}",
+                                symbol, position.side.as_str(), position.quantity,
+                                position.entry_price, position.stop_loss, position.take_profit
+                            ));
+                        }
+                        if let Some(trade) = hedge_outcome.closed.as_ref() {
+                            telegram_activity.push(format!(
+                                "PAPER hedge closed {} {} qty {:.8} @ {:.8} · realized P/L {:+.2} · {}",
+                                symbol, trade.side.as_str(), trade.quantity, trade.exit_price,
+                                trade.realized_pnl, trade.exit_reason
+                            ));
+                        }
+                        if let (Some(database), Some(bot_id), Some(run_id)) = (db.as_ref(), bot_id, run_id) {
+                            if let Err(e) = persist_execution(
+                                database,
+                                bot_id,
+                                run_id,
+                                decision_id,
+                                &hedge_outcome,
+                            )
+                            .await
+                            {
+                                record_run_error(&state.metrics, "hedge_persist");
+                                record_execution_failure(&state.metrics, "hedge_persist");
+                                errors.push(serde_json::json!({
+                                    "symbol": symbol,
+                                    "stage": "hedge_persist",
+                                    "error": e
+                                }));
+                            }
+                        }
+                        if hedge_outcome.status != platform_algo::ExecutionStatus::NoAction {
+                            hedge_execution = Some(hedge_outcome);
+                        }
+                    }
+                }
+
                 decisions.push(serde_json::json!({
                     "symbol": symbol,
                     "decision": decision.decision,
@@ -1947,6 +2125,7 @@ pub async fn run_once_inner(
                     "decision_id": decision_id,
                     "execution": outcome,
                     "execution_mode": execution_mode_label,
+                    "hedge_execution": hedge_execution,
                 }));
             }
             Err(e) => {
@@ -2069,7 +2248,7 @@ pub async fn run_once_inner(
     })))
 }
 
-fn require_db(state: &AppState) -> Result<Arc<db::Database>, ApiError> {
+pub(crate) fn require_db(state: &AppState) -> Result<Arc<db::Database>, ApiError> {
     state
         .db
         .as_ref()
@@ -2085,7 +2264,7 @@ fn default_venue() -> String {
         .unwrap_or_else(|| "binance".to_string())
 }
 
-async fn resolve_bot(
+pub(crate) async fn resolve_bot(
     database: &db::Database,
     bot_id: Option<uuid::Uuid>,
     venue: Option<&str>,
@@ -4269,6 +4448,17 @@ pub fn spawn(state: AppState) {
                             Ok(Json(job)) => tracing::info!(result = %job, "autonomous strategy lab started"),
                             Err(error) => tracing::warn!(error = %error.message(), "autonomous strategy lab could not start"),
                         }
+                        // The LLM strategy lab: invent, research, backtest and
+                        // deploy new slaves. It never runs when the loop model
+                        // is not configured.
+                        if crate::platform_algo_llm::LoopLlmConfig::from_env().is_some() {
+                            match crate::platform_algo_lab::run_cycle(
+                                &lab_state, Some(bot.id), Some(venue.as_str()), None,
+                            ).await {
+                                Ok(result) => tracing::info!(result = %result, "autonomous llm strategy lab finished"),
+                                Err(error) => tracing::warn!(error = %error.message(), "autonomous llm strategy lab skipped"),
+                            }
+                        }
                     }
                     Ok(None) => tracing::info!("autonomous platform lab waiting for first platform bot cycle"),
                     Err(error) => tracing::warn!(%error, "autonomous platform lab could not load bot"),
@@ -5042,6 +5232,7 @@ pub async fn reconcile_live_orders_for_bot(
                                         bot_id: bot.id,
                                         symbol: order.symbol.clone(),
                                         side: "long".to_string(),
+                                        leg: "primary".to_string(),
                                         quantity: fill_qty,
                                         entry_price: fill_price,
                                         stop_loss: None,
@@ -5506,11 +5697,10 @@ async fn lab_controller_universe(state: &AppState, allowed: &[String]) -> Option
     (selected.len() >= 4).then_some(selected)
 }
 
-async fn apply_lab_candidate(
+/// Shared promotion gate for every automatic lab deployment.
+pub(crate) async fn ensure_promotion_allowed(
     database: &db::Database,
     bot: &db::platform_algo::PlatformAlgoBotRow,
-    candidate: &platform_algo::StrategyCandidate,
-    report: &platform_algo::BacktestReport,
 ) -> Result<(), String> {
     if bot.status != "active" || bot.kill_switch {
         return Err("automatic promotion requires an active bot with its kill switch clear".into());
@@ -5537,12 +5727,29 @@ async fn apply_lab_candidate(
     } else if bot.mode != "paper" {
         return Err("unsupported bot execution mode".into());
     }
+    Ok(())
+}
+
+async fn apply_lab_candidate(
+    database: &db::Database,
+    bot: &db::platform_algo::PlatformAlgoBotRow,
+    candidate: &platform_algo::StrategyCandidate,
+    report: &platform_algo::BacktestReport,
+) -> Result<(), String> {
+    ensure_promotion_allowed(database, bot).await?;
     let mut specs = config_from_row(bot, symbols_from_json(&bot.symbol_universe).unwrap_or_default()).slaves;
     let selected: HashSet<&str> = candidate.slave_ids.iter().map(String::as_str).collect();
     if selected.is_empty() || selected.iter().any(|id| !specs.iter().any(|spec| spec.id.as_str() == *id)) {
         return Err("candidate contains an empty or unknown slave selection".into());
     }
-    for spec in &mut specs { spec.enabled = selected.contains(spec.id.as_str()); }
+    for spec in &mut specs {
+        // Lab strategies are owned by the lab table (promoted/retired), not by
+        // the search candidate, so a search promotion must never switch them off.
+        if spec.id.starts_with(platform_algo::adapters::dynamic::ID_PREFIX) {
+            continue;
+        }
+        spec.enabled = selected.contains(spec.id.as_str());
+    }
     let updated = db::platform_algo::apply_strategy_candidate(
         database.pool(), bot.id,
         Some(serde_json::to_value(&specs).map_err(|e| e.to_string())?),
@@ -5564,7 +5771,7 @@ async fn apply_lab_candidate(
     Ok(())
 }
 
-async fn load_backtest_series(
+pub(crate) async fn load_backtest_series(
     state: &AppState,
     symbols: &[String],
     ladder: &[Timeframe],
@@ -5602,7 +5809,7 @@ async fn load_backtest_series(
     Ok(out)
 }
 
-fn resolve_backtest_symbols(
+pub(crate) fn resolve_backtest_symbols(
     bot: &db::platform_algo::PlatformAlgoBotRow,
     req_symbols: Option<Vec<String>>,
 ) -> Result<Vec<String>, ApiError> {
@@ -5625,7 +5832,7 @@ fn resolve_backtest_symbols(
     Ok(symbols)
 }
 
-fn resolve_backtest_ladder(bot: &db::platform_algo::PlatformAlgoBotRow, req: Option<String>) -> Result<Vec<Timeframe>, ApiError> {
+pub(crate) fn resolve_backtest_ladder(bot: &db::platform_algo::PlatformAlgoBotRow, req: Option<String>) -> Result<Vec<Timeframe>, ApiError> {
     let ladder_str = req.or_else(|| ladder_from_json(&bot.ladder)).unwrap_or_else(|| "4h,1h,15m,5m".to_string());
     parse_ladder(&ladder_str)
 }
@@ -5684,7 +5891,7 @@ fn simple_url_encode(input: &str) -> String {
     out
 }
 
-async fn web_search_snippets(query: &str, limit: usize) -> Vec<String> {
+pub(crate) async fn web_search_snippets(query: &str, limit: usize) -> Vec<String> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build();
     let Ok(client) = client else { return Vec::new(); };
     let url = format!("https://duckduckgo.com/html/?q={}", simple_url_encode(query));
@@ -6402,12 +6609,14 @@ async fn load_research(
 }
 
 /// Run CPU-intensive analysis off the async gateway executor.
+#[allow(clippy::too_many_arguments)]
 async fn analyze_in_worker(
     config: &PlatformBotConfig, symbol: &str, as_of_ns: i64,
     series: &[(Timeframe, Vec<Candle>)],
     trades: &[(Timeframe, Vec<analytics_core::types::Trade>)],
     events: &[market_data::concepts::ConceptEvent],
     research: Option<&platform_algo::runner::ResearchInputs>,
+    extra_slaves: Vec<Box<dyn platform_algo::Slave>>,
     metrics: Option<&Arc<observability::metrics::Registry>>,
 ) -> platform_algo::MasterDecision {
     let config = config.clone();
@@ -6417,9 +6626,9 @@ async fn analyze_in_worker(
     let events = events.to_vec();
     let research = research.cloned();
     let metrics = metrics.cloned();
-    match tokio::task::spawn_blocking(move || analyze_symbol_with_research(
+    match tokio::task::spawn_blocking(move || analyze_symbol_with_research_and_slaves(
         &config, &owned_symbol, as_of_ns, &series, &trades, &events,
-        research.as_ref(), metrics.as_deref(),
+        research.as_ref(), extra_slaves, metrics.as_deref(),
     )).await {
         Ok(decision) => decision,
         Err(error) => {

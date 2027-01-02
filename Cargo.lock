@@ -2174,6 +2174,7 @@ dependencies = [
  "market-data",
  "markov-intelligence",
  "observability",
+ "pine-lite",
  "serde",
  "serde_json",
 ]

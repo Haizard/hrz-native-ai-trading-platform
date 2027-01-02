@@ -6,6 +6,8 @@ pub mod alchemist;
 /// APA Trading Physiology setup adapter.
 pub mod apa;
 pub mod disciplines;
+/// Runtime-registered (data-defined) slaves.
+pub mod dynamic;
 pub mod flipping_markets;
 pub mod heatmap;
 pub mod kronos;

@@ -949,6 +949,19 @@ pub async fn insert_order(
     Ok(id)
 }
 
+/// The stored per-bot execution config (`{}` when never set).
+///
+/// Written by the strategy lab when it deploys a candidate, read by the run
+/// loop so a promoted hedge rule actually applies to the paper bot.
+pub async fn bot_execution(pool: &PgPool, id: Uuid) -> Result<serde_json::Value, DbError> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT execution FROM platform_algo_bots WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.unwrap_or_else(|| serde_json::json!({})))
+}
+
 /// New platform position record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewPlatformPosition {
@@ -958,6 +971,8 @@ pub struct NewPlatformPosition {
     pub symbol: String,
     /// long | short.
     pub side: String,
+    /// primary | hedge.
+    pub leg: String,
     /// Base quantity.
     pub quantity: f64,
     /// Entry fill price.
@@ -986,15 +1001,16 @@ pub async fn insert_position(
 ) -> Result<Option<Uuid>, DbError> {
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO platform_algo_positions \
-         (bot_id,symbol,side,status,quantity,entry_price,stop_loss,take_profit,entry_fee,\
+         (bot_id,symbol,side,leg,status,quantity,entry_price,stop_loss,take_profit,entry_fee,\
           opened_decision_id,open_order_id,opened_at,metadata) \
-         VALUES ($1,$2,$3,'open',$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+         VALUES ($1,$2,$3,$4,'open',$5,$6,$7,$8,$9,$10,$11,$12,$13) \
          ON CONFLICT DO NOTHING \
          RETURNING id",
     )
     .bind(new.bot_id)
     .bind(&new.symbol)
     .bind(&new.side)
+    .bind(&new.leg)
     .bind(new.quantity)
     .bind(new.entry_price)
     .bind(new.stop_loss)
@@ -1020,6 +1036,8 @@ pub struct PlatformPositionRow {
     pub symbol: String,
     /// long | short.
     pub side: String,
+    /// primary | hedge.
+    pub leg: String,
     /// open | closed.
     pub status: String,
     /// Quantity.
@@ -1060,6 +1078,7 @@ fn position_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformPositionRow,
         bot_id: row.try_get("bot_id")?,
         symbol: row.try_get("symbol")?,
         side: row.try_get("side")?,
+        leg: row.try_get("leg")?,
         status: row.try_get("status")?,
         quantity: row.try_get("quantity")?,
         entry_price: row.try_get("entry_price")?,
@@ -1081,7 +1100,7 @@ fn position_from_row(row: &sqlx::postgres::PgRow) -> Result<PlatformPositionRow,
     })
 }
 
-const POSITION_COLUMNS: &str = "id,bot_id,symbol,side,status,quantity,entry_price,stop_loss,\
+const POSITION_COLUMNS: &str = "id,bot_id,symbol,side,leg,status,quantity,entry_price,stop_loss,\
     take_profit,entry_fee,exit_price,exit_fee,realized_pnl,exit_reason,opened_decision_id,\
     open_order_id,close_order_id,opened_at,closed_at,metadata";
 
@@ -1098,19 +1117,30 @@ pub async fn list_open_positions(
     rows.iter().map(position_from_row).collect()
 }
 
-/// Get the open position for one symbol, if any.
+/// Get the open primary position for one symbol, if any.
 pub async fn get_open_position(
     pool: &PgPool,
     bot_id: Uuid,
     symbol: &str,
 ) -> Result<Option<PlatformPositionRow>, DbError> {
+    get_open_position_leg(pool, bot_id, symbol, "primary").await
+}
+
+/// Get the open position for one symbol and leg (`primary` or `hedge`).
+pub async fn get_open_position_leg(
+    pool: &PgPool,
+    bot_id: Uuid,
+    symbol: &str,
+    leg: &str,
+) -> Result<Option<PlatformPositionRow>, DbError> {
     let sql = format!(
         "SELECT {POSITION_COLUMNS} FROM platform_algo_positions \
-         WHERE bot_id = $1 AND symbol = $2 AND status = 'open' LIMIT 1"
+         WHERE bot_id = $1 AND symbol = $2 AND leg = $3 AND status = 'open' LIMIT 1"
     );
     let row = sqlx::query(&sql)
         .bind(bot_id)
         .bind(symbol)
+        .bind(leg)
         .fetch_optional(pool)
         .await?;
     row.as_ref().map(position_from_row).transpose()

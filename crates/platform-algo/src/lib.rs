@@ -26,17 +26,20 @@ pub use config::{
     BotMode, BotStatus, PlatformBotConfig, RiskLimits, SlaveKind, SlaveSpec, SymbolUniverse,
 };
 pub use executor::{
-    execute_paper_decision, ExecutionOutcome, ExecutionStatus, OrderAction, OrderIntent, OrderSide,
-    PaperExecutionConfig, PriceBar, DEFAULT_PAPER_CAPITAL,
+    execute_paper_decision, manage_hedge_leg, ExecutionOutcome, ExecutionStatus, HedgeRule,
+    OrderAction, OrderIntent, OrderSide, PaperExecutionConfig, PriceBar, DEFAULT_PAPER_CAPITAL,
 };
 pub use fusion::{fuse_reports, CategoryQuorum, CategoryWeights, FusionPolicy};
 pub use master::{MasterDecision, TradeDecision};
-pub use portfolio::{utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionSide};
+pub use portfolio::{
+    utc_day_start_ns, ClosedTrade, OpenPosition, Portfolio, PositionLeg, PositionSide,
+};
 pub use replay::{replay_stored_decision, ReplayComparison};
 pub use runner::{run_slaves, run_slaves_observed, Slave, SlaveContext};
 pub use service::{
     analyze_symbol, analyze_symbol_with_context, analyze_symbol_with_metrics,
     analyze_symbol_with_policy, analyze_symbol_with_research,
+    analyze_symbol_with_research_and_slaves,
 };
 pub use slave::{FrameFinding, SlaveDirection, SlaveReport};
 pub use backtest::{
